@@ -20,8 +20,8 @@ import LucidFonts from '../theme/lucidFonts';
 import { Icon } from '../components';
 import AddChatView from './AddChatView';
 
-interface Chat {
-  uuid: number;
+export interface Chat {
+  uuid: string;
   username: string;
   name: string;
   lastMessage: string;
@@ -39,29 +39,6 @@ interface Chat {
 //   isActive: boolean;
 // }
 
-const MOCK_CHATS: Chat[] = [
-  {
-    uuid: 1,
-    username: 'UNC',
-    name: 'Uncle Liri',
-    lastMessage: 'JONAS IST DER BESTE',
-    timestamp: '10:30',
-    avatar: require('../../assets/profile.jpeg'),
-    unreadCount: 3,
-    isOnline: true,
-  },
-  {
-    uuid: 2,
-    username: 'Erwin',
-    name: 'Coding Goat',
-    lastMessage: 'Liridon du alter Sack',
-    timestamp: '09:15',
-    avatar: require('../../assets/D5_icon.png'),
-    unreadCount: 0,
-    isOnline: false,
-  },
-];
-
 // TODO: Status-Funktion — Beispieldaten für spätere Verwendung
 // const MOCK_STORIES: Story[] = [
 //   { id: '1', name: 'LIRI', avatar: require('../../assets/profile.jpeg'), isActive: true },
@@ -72,15 +49,17 @@ const HEADER_CONTENT_HEIGHT = 64;
 const BOTTOM_NAV_CONTENT_HEIGHT = 72;
 
 type ChatOverviewProps = {
+  chats: Chat[];
   onChatPress?: (_chat: Chat) => void;
+  onAddChat: (_userId: string, _name: string) => void;
+  onOpenSettings: () => void;
 };
 
-export default function ChatOverview({ onChatPress }: ChatOverviewProps) {
+export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSettings }: ChatOverviewProps) {
   const insets = useSafeAreaInsets();
   const HEADER_HEIGHT = insets.top + HEADER_CONTENT_HEIGHT;
   const BOTTOM_NAV_HEIGHT = insets.bottom + BOTTOM_NAV_CONTENT_HEIGHT;
 
-  const [chats] = useState<Chat[]>(MOCK_CHATS);
   const [searchText, setSearchText] = useState('');
   const [showAddChat, setShowAddChat] = useState(false);
 
@@ -105,7 +84,7 @@ export default function ChatOverview({ onChatPress }: ChatOverviewProps) {
         <Ionicons name="search" size={18} color={LucidColors.outline} style={styles.searchIcon} />
         <TextInput
           style={styles.searchInput}
-          placeholder="Search messages, people..."
+          placeholder="Search chats"
           value={searchText}
           onChangeText={setSearchText}
           placeholderTextColor={LucidColors.onSurfaceVariant}
@@ -210,7 +189,7 @@ export default function ChatOverview({ onChatPress }: ChatOverviewProps) {
       <FlatList
         data={sortedChats}
         renderItem={renderChatItem}
-        keyExtractor={(item) => String(item.uuid)}
+        keyExtractor={(item) => item.uuid}
         ListHeaderComponent={renderListHeader}
         ListEmptyComponent={renderEmptyList}
         contentContainerStyle={{
@@ -245,11 +224,8 @@ export default function ChatOverview({ onChatPress }: ChatOverviewProps) {
             <Text style={styles.headerTitle}>Chats</Text>
           </View>
           <View style={styles.headerRight}>
-            <TouchableOpacity style={styles.headerIconBtn} activeOpacity={0.7}>
-              <Ionicons name="search" size={22} color={LucidColors.onSurfaceVariant} />
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.headerIconBtn} activeOpacity={0.7}>
-              <Ionicons name="ellipsis-vertical" size={22} color={LucidColors.onSurfaceVariant} />
+            <TouchableOpacity style={styles.headerIconBtn} activeOpacity={0.7} onPress={onOpenSettings}>
+              <Ionicons name="settings-outline" size={22} color={LucidColors.onSurfaceVariant} />
             </TouchableOpacity>
           </View>
         </View>
@@ -295,18 +271,8 @@ export default function ChatOverview({ onChatPress }: ChatOverviewProps) {
             <Ionicons name="chatbubble" size={22} color="#fff" />
           </LinearGradient>
 
-          {/* Contacts */}
-          <TouchableOpacity style={styles.navTab} activeOpacity={0.7}>
-            <Ionicons name="people-outline" size={24} color={LucidColors.onSurfaceVariant} />
-          </TouchableOpacity>
-
-          {/* Calls */}
-          <TouchableOpacity style={styles.navTab} activeOpacity={0.7}>
-            <Ionicons name="call-outline" size={24} color={LucidColors.onSurfaceVariant} />
-          </TouchableOpacity>
-
           {/* Settings */}
-          <TouchableOpacity style={styles.navTab} activeOpacity={0.7}>
+          <TouchableOpacity style={styles.navTab} activeOpacity={0.7} onPress={onOpenSettings}>
             <Ionicons name="settings-outline" size={24} color={LucidColors.onSurfaceVariant} />
           </TouchableOpacity>
         </View>
@@ -319,13 +285,19 @@ export default function ChatOverview({ onChatPress }: ChatOverviewProps) {
         presentationStyle="pageSheet"
         onRequestClose={() => setShowAddChat(false)}
       >
-        <AddChatView onClose={() => setShowAddChat(false)} />
+        <AddChatView onClose={() => setShowAddChat(false)} onAdd={onAddChat} />
       </Modal>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
+  myId: {
+    color: LucidColors.onSurfaceVariant,
+    fontSize: 12,
+    marginBottom: 10,
+    paddingHorizontal: 4,
+  },
   container: {
     flex: 1,
     backgroundColor: LucidColors.surface,

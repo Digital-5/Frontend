@@ -17,18 +17,27 @@ import LucidColors from '../theme/lucidColors';
 import LucidFonts from '../theme/lucidFonts';
 
 type SignupViewProps = {
-  onSubmit?: (_credentials: { username: string }) => void;
+  onSubmit?: (_credentials: { username: string }) => void | Promise<void>;
+  error?: string;
+  onOpenSettings?: () => void;
 };
 
-export default function SignupView({ onSubmit }: SignupViewProps) {
+export default function SignupView({ onSubmit, error, onOpenSettings }: SignupViewProps) {
   const insets = useSafeAreaInsets();
   const [username, setUsername] = useState('');
   const [getHelpBtn, setGetHelpBtn] = useState(false);
   const [showInfoModal, setShowInfoModal] = useState(false);
 
-  const handleSignup = () => {
-    console.log('Signup attempt with:', { username });
-    onSubmit?.({ username });
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleSignup = async () => {
+    if (!/^[a-z0-9]{4,30}$/.test(username)) return;
+    setSubmitting(true);
+    try {
+      await onSubmit?.({ username });
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -36,6 +45,17 @@ export default function SignupView({ onSubmit }: SignupViewProps) {
       style={styles.container}
       behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
+      {onOpenSettings && (
+        <TouchableOpacity
+          testID="signup-settings"
+          accessibilityLabel="Settings"
+          style={[styles.settingsButton, { top: insets.top + 12 }]}
+          onPress={onOpenSettings}
+          activeOpacity={0.7}
+        >
+          <Ionicons name="settings-outline" size={24} color={LucidColors.onSurfaceVariant} />
+        </TouchableOpacity>
+      )}
       <View style={[styles.inner, { paddingTop: insets.top + 32, paddingBottom: insets.bottom + 24 }]}>
         {/* Logo */}
         <Image
@@ -73,7 +93,7 @@ export default function SignupView({ onSubmit }: SignupViewProps) {
         <TouchableOpacity
           onPress={handleSignup}
           activeOpacity={0.85}
-          disabled={username === ''}
+          disabled={!/^[a-z0-9]{4,30}$/.test(username) || submitting}
         >
           <LinearGradient
             colors={
@@ -85,9 +105,10 @@ export default function SignupView({ onSubmit }: SignupViewProps) {
             end={{ x: 1, y: 1 }}
             style={styles.button}
           >
-            <Text style={styles.buttonText}>Request Access</Text>
+            <Text style={styles.buttonText}>{submitting ? 'Creating account...' : 'Create account'}</Text>
           </LinearGradient>
         </TouchableOpacity>
+        {!!error && <Text style={styles.errorText}>{error}</Text>}
 
         {/* Need help */}
         <TouchableOpacity
@@ -110,7 +131,7 @@ export default function SignupView({ onSubmit }: SignupViewProps) {
       <Modal
         visible={showInfoModal}
         title="Information"
-        message="You can't sign up on your own. Enter a desired username and request access. An administrator has to activate your account."
+        message="Choose a unique username using 4-30 lowercase letters or numbers. Your encryption keys are created and stored on this device."
         onClose={() => setShowInfoModal(false)}
         confirmText="Got it"
       />
@@ -122,6 +143,19 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: LucidColors.surface,
+  },
+  settingsButton: {
+    position: 'absolute',
+    right: 20,
+    zIndex: 1,
+    width: 40,
+    height: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  errorText: {
+    color: '#ff8080',
+    textAlign: 'center',
   },
   inner: {
     flex: 1,

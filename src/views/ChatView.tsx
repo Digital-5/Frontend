@@ -18,25 +18,29 @@ import { Ionicons } from '@expo/vector-icons';
 import LucidColors from '../theme/lucidColors';
 import LucidFonts from '../theme/lucidFonts';
 import { ChatHeader } from '../components';
+import type { ChatMessage } from '../service/Messenger';
 
 const HEADER_CONTENT_HEIGHT = 60;
 const INPUT_BAR_CONTENT_HEIGHT = 68;
-
-type ChatMessage = {
-  text: string;
-  isSent: boolean;
-};
 
 type ChatViewProps = {
   chatPartnerName?: string;
   profilePicture?: ImageSourcePropType;
   onBack?: () => void;
+  peerUserId: string;
+  messages: ChatMessage[];
+  onSend: (_text: string) => Promise<void>;
+  onPoll: () => Promise<void>;
 };
 
 export default function ChatView({
   chatPartnerName = 'Chat',
   profilePicture,
   onBack,
+  peerUserId,
+  messages,
+  onSend,
+  onPoll,
 }: ChatViewProps) {
   const insets = useSafeAreaInsets();
   const HEADER_HEIGHT = insets.top + HEADER_CONTENT_HEIGHT;
@@ -44,8 +48,10 @@ export default function ChatView({
 
   const [message, setMessage] = useState('');
   const [keyboardVisible, setKeyboardVisible] = useState(false);
-  const [chatLog, setChatLog] = useState<ChatMessage[]>([]);
+  const [sending, setSending] = useState(false);
   const flatListRef = useRef<FlatList<ChatMessage>>(null);
+  const pollRef = useRef(onPoll);
+  pollRef.current = onPoll;
 
   useEffect(() => {
     const show = Keyboard.addListener('keyboardDidShow', () => setKeyboardVisible(true));
@@ -56,10 +62,21 @@ export default function ChatView({
     };
   }, []);
 
-  const handleSend = () => {
-    if (message.trim()) {
-      setChatLog(prev => [...prev, { text: message.trim(), isSent: true }]);
+  useEffect(() => {
+    void pollRef.current().catch(() => undefined);
+  }, [peerUserId]);
+
+  const handleSend = async () => {
+    const text = message.trim();
+    if (!text || sending) return;
+    setSending(true);
+    try {
+      await onSend(text);
       setMessage('');
+    } catch {
+      // The parent displays the transport error; keep the draft available for retry.
+    } finally {
+      setSending(false);
     }
   };
 
@@ -81,7 +98,8 @@ export default function ChatView({
       >
         <FlatList
           style={{ flex: 1 }}
-          data={chatLog}
+          data={messages}
+          onContentSizeChange={() => flatListRef.current?.scrollToEnd({ animated: true })}
           ref={flatListRef}
           renderItem={({ item, index }) => {
             if (item.isSent) {
@@ -91,15 +109,15 @@ export default function ChatView({
                   style={{
                     backgroundColor: '#0078fe',
                     padding: 10,
-                    marginLeft: '45%',
+                    marginLeft: '20%',
                     borderRadius: 20,
                     marginTop: 5,
                     marginRight: '5%',
-                    maxWidth: '50%',
+                    maxWidth: '75%',
                     alignSelf: 'flex-end',
                   }}
                 >
-                  <Text style={{ fontSize: 16, color: '#fff' }}>{item.text}</Text>
+                  <Text style={{ fontSize: 16, color: '#fff' }}>{item.text}{item.failed ? ' (not sent)' : ''}</Text>
                   <View style={styles.rightArrow} />
                   <View style={styles.rightArrowOverlap} />
                 </View>
@@ -114,7 +132,7 @@ export default function ChatView({
                     borderRadius: 20,
                     marginTop: 5,
                     marginLeft: '5%',
-                    maxWidth: '50%',
+                    maxWidth: '75%',
                     alignSelf: 'flex-start',
                   }}
                 >
@@ -130,7 +148,7 @@ export default function ChatView({
       
 
         {/* Placeholder empty-state */}
-        {chatLog.length === 0 && (
+        {messages.length === 0 && (
           <View style={styles.emptyMessages}>
             <Text style={styles.emptyText}>No messages yet</Text>
             <Text style={styles.emptySubtext}>Send a message to start the conversation</Text>
@@ -170,7 +188,7 @@ export default function ChatView({
             multiline
             maxLength={2000}
           />
-          <TouchableOpacity onPress={handleSend} activeOpacity={0.85} disabled={!message.trim()}>
+          <TouchableOpacity onPress={() => void handleSend()} activeOpacity={0.85} disabled={!message.trim() || sending}>
             <LinearGradient
               colors={
                 message.trim()
@@ -263,6 +281,11 @@ leftArrowOverlap: {
     fontFamily: LucidFonts.interRegular,
     color: LucidColors.onSurfaceVariant,
     textAlign: 'center',
+  },
+  errorText: {
+    color: '#ff8080',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
   },
   inputBar: {
     position: 'absolute',

@@ -2,6 +2,8 @@
 
 Ein modernes **React Native** Projekt mit **Expo** für iOS, Android und Web.
 
+For the full-workspace architecture review, ratings, limitations, and prioritized improvements, see [Project assessment](PROJECT_ASSESSMENT.md).
+
 ---
 
 ## � Voraussetzungen
@@ -62,8 +64,8 @@ d5-frontend/
 ├── index.ts                # Expo Root Registration
 │
 ├── src/
-│   ├── views/              # UI Screens (LoginView, SignupView, etc.)
-│   │   ├── LoginView.tsx
+│   ├── views/              # UI Screens (ChatOverview, SignupView, etc.)
+│   │   ├── ChatOverview.tsx
 │   │   └── index.ts        # Export aller Views
 │   │
 │   └── theme/              # Design System
@@ -182,7 +184,6 @@ const styles = StyleSheet.create({
 Füge den Export in `src/views/index.ts` hinzu:
 
 ```typescript
-export { default as LoginView } from './LoginView';
 export { default as ProfileView } from './ProfileView';  // NEU
 ```
 

@@ -5,9 +5,6 @@ import {
   StyleSheet,
   TouchableOpacity,
   TextInput,
-  FlatList,
-  Image,
-  ImageSourcePropType,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -16,46 +13,22 @@ import LucidFonts from '../theme/lucidFonts';
 
 type AddChatViewProps = {
   onClose: () => void;
+  onAdd: (userId: string, name: string) => void;
 };
 
-interface User {
-  id: string;
-  avatar: ImageSourcePropType;
-}
-
-const MOCK_USERS: User[] = [
-  { id: 'UNC', avatar: require('../../assets/profile.jpeg') },
-  { id: 'Erwin', avatar: require('../../assets/profile.jpeg') },
-];
-
-export default function AddChatView({ onClose }: AddChatViewProps) {
+export default function AddChatView({ onClose, onAdd }: AddChatViewProps) {
   const insets = useSafeAreaInsets();
-  const [users] = useState<User[]>(MOCK_USERS);
-  const [searchText, setSearchText] = useState('');
+  const [userId, setUserId] = useState('');
+  const [name, setName] = useState('');
+  const valid = /^[0-9a-fA-F-]{36}$/.test(userId.trim());
 
-  const filteredUsers = users.filter((user) =>
-    user.id.toLowerCase().includes(searchText.toLowerCase())
-  );
-
-  const handleCreateNewChat = (user: User) => {
-    console.log('Neuer Chat wird hinzugefügt', user.id);
+  const handleCreateNewChat = () => {
+    onAdd(userId.trim(), name.trim());
     onClose();
   };
 
-  const renderUserItem = ({ item }: { item: User }) => (
-    <TouchableOpacity
-      style={styles.userItem}
-      onPress={() => handleCreateNewChat(item)}
-      activeOpacity={0.7}
-    >
-      <Image source={item.avatar} style={styles.avatar} />
-      <Text style={styles.userName}>{item.id}</Text>
-    </TouchableOpacity>
-  );
-
   return (
     <View style={[styles.container, { paddingTop: insets.top + 16 }]}>
-      {/* Header */}
       <View style={styles.header}>
         <Text style={styles.title}>New Chat</Text>
         <TouchableOpacity style={styles.closeButton} onPress={onClose} activeOpacity={0.7}>
@@ -63,37 +36,40 @@ export default function AddChatView({ onClose }: AddChatViewProps) {
         </TouchableOpacity>
       </View>
 
-      {/* Search */}
       <View style={styles.searchContainer}>
-        <Ionicons name="search" size={18} color={LucidColors.outline} style={styles.searchIcon} />
         <TextInput
+          testID="add-chat-user-id"
           style={styles.searchInput}
-          placeholder="Search for users..."
-          value={searchText}
-          onChangeText={setSearchText}
+          placeholder="User ID (UUID of your contact)"
+          value={userId}
+          onChangeText={setUserId}
+          autoCapitalize="none"
+          autoCorrect={false}
           placeholderTextColor={LucidColors.onSurfaceVariant}
         />
       </View>
-
-      {/* User list */}
-      {filteredUsers.length > 0 ? (
-        <FlatList
-          data={filteredUsers}
-          renderItem={renderUserItem}
-          keyExtractor={(item) => item.id}
-          contentContainerStyle={styles.listContent}
-          showsVerticalScrollIndicator={false}
+      <View style={styles.searchContainer}>
+        <TextInput
+          testID="add-chat-name"
+          style={styles.searchInput}
+          placeholder="Display name (optional)"
+          value={name}
+          onChangeText={setName}
+          placeholderTextColor={LucidColors.onSurfaceVariant}
         />
-      ) : (
-        <View style={styles.emptyContainer}>
-          <Text style={styles.emptyText}>No users found</Text>
-          <Text style={styles.emptySubtext}>Try a different search term</Text>
-        </View>
-      )}
+      </View>
+      <TouchableOpacity
+        testID="add-chat-submit"
+        style={[styles.userItem, { justifyContent: 'center', opacity: valid ? 1 : 0.4 }]}
+        onPress={handleCreateNewChat}
+        disabled={!valid}
+        activeOpacity={0.7}
+      >
+        <Text style={styles.userName}>Start chat</Text>
+      </TouchableOpacity>
     </View>
   );
 }
-
 const styles = StyleSheet.create({
   container: {
     flex: 1,
