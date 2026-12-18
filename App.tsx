@@ -27,7 +27,7 @@ import {
   Inter_600SemiBold,
   Inter_700Bold,
 } from '@expo-google-fonts/inter';
-import DebugViewSelector from './src/views/DebugViewSelector';
+import AppShell from './src/views/AppShell';
 
 
 // Prevent the splash screen from auto-hiding until fonts are ready
@@ -74,7 +74,7 @@ export default function App() {
 
   return (
     <SafeAreaProvider>
-      <DebugViewSelector />
+      <AppShell />
     </SafeAreaProvider>
   );
 }

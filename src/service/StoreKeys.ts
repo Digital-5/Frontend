@@ -2,20 +2,43 @@
 // Do not store private keys when running on web without additional encryption.
 import * as SecureStore from 'expo-secure-store';
 
+// SecureStore warns above ~2 KB per value and only allows [A-Za-z0-9._-] in keys.
+// ML-KEM private keys and sessions are larger, so values are split into chunks.
+const CHUNK_SIZE = 1800;
 
-// Function to save a value securely in Expo SecureStore using Androids Keystore system and iOS Keychain system
-// requireAuthentication ensures keys are only accessible with biometric/PIN (intentional for private key protection)
+const countKey = (key: string) => `${key}.n`;
+const chunkKey = (key: string, i: number) => `${key}.c${i}`;
+
+// Saves a value in Android Keystore / iOS Keychain backed storage.
+// No biometric prompt: the app reads keys in the background while polling for messages.
 export async function saveValue(key: string, value: string) {
-  await SecureStore.setItemAsync(key, value, { requireAuthentication: true });
+  const chunks = Math.max(1, Math.ceil(value.length / CHUNK_SIZE));
+  const previous = Number((await SecureStore.getItemAsync(countKey(key))) ?? 0);
+  for (let i = 0; i < chunks; i++) {
+    await SecureStore.setItemAsync(chunkKey(key, i), value.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE));
+  }
+  await SecureStore.setItemAsync(countKey(key), String(chunks));
+  for (let i = chunks; i < previous; i++) {
+    await SecureStore.deleteItemAsync(chunkKey(key, i));
+  }
 }
 
-// Function to get a value securely in Expo SecureStore using Androids Keystore system and iOS Keychain system
-export async function getValue(key: string) {
-  const result = await SecureStore.getItemAsync(key);
-  return result;
+export async function getValue(key: string): Promise<string | null> {
+  const count = await SecureStore.getItemAsync(countKey(key));
+  if (count === null) return null;
+  let value = '';
+  for (let i = 0; i < Number(count); i++) {
+    const part = await SecureStore.getItemAsync(chunkKey(key, i));
+    if (part === null) return null;
+    value += part;
+  }
+  return value;
 }
 
-//Function to delete a value securely in Expo SecureStore using Androids Keystore system and iOS Keychain system
 export async function deleteValue(key: string) {
-  await SecureStore.deleteItemAsync(key);
+  const count = Number((await SecureStore.getItemAsync(countKey(key))) ?? 0);
+  for (let i = 0; i < count; i++) {
+    await SecureStore.deleteItemAsync(chunkKey(key, i));
+  }
+  await SecureStore.deleteItemAsync(countKey(key));
 }
