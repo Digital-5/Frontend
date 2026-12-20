@@ -149,3 +149,30 @@ export const pendingEnvelopes = (token: string) =>
   request<(Envelope & { senderUsername?: string | null })[]>('GET', '/messages', token);
 
 export const acknowledge = (token: string, id: number) => request<void>('DELETE', `/messages/${id}`, token);
+
+// --- moving an account to a new phone (see Backend AccountTransferService) ---
+
+/** Pending messages must be fetched before the old phone may approve a transfer. */
+export const PENDING_MESSAGES = 'PENDING_MESSAGES';
+
+export type TransferChallenge = { transferId: string; nonce: string; expiresAt: number };
+
+/** Old phone: starts a transfer. The account is locked until it completes, is cancelled or expires. */
+export const transferChallenge = (token: string) =>
+  request<TransferChallenge>('POST', '/account/transfer/challenge', token, {});
+
+/** Old phone: approves the new phone's identity key with a signature from the current identity key. */
+export const approveTransfer = (
+  token: string,
+  approval: { transferId: string; newIdentityKey: string; signature: string },
+) => request<void>('POST', '/account/transfer/approve', token, approval);
+
+/** Old phone: aborts the transfer and unlocks the account. */
+export const cancelTransfer = (token: string) => request<void>('DELETE', '/account/transfer', token);
+
+/** New phone, no token yet: takes over the account once the old phone approved this identity key (404 until then). */
+export const completeTransfer = (upload: PublicKeyUpload) =>
+  request<{ userId: string; username: string }>('POST', '/account/transfer/complete', null, upload);
+
+/** Any authenticated call; used by the old phone to notice that its keys were replaced. */
+export const accountStatus = (token: string) => request<unknown>('GET', '/account/status', token);

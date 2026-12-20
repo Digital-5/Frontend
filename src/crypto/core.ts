@@ -29,7 +29,9 @@ import {
   serializeOneTimePreKey,
   serializeSession,
   serializeSignedPreKey,
+  signBytes,
   toPublicUpload,
+  UInt8ArrayToHexString,
 } from 'signal-protocol-react-lib';
 import type { InitialMessage, PreKeyBundle, RatchetMessage, Session } from 'signal-protocol-react-lib';
 
@@ -109,6 +111,15 @@ export const ops = {
       oneTimeKemPreKeys: kemOtks.map((k): StoredKey => ({ id: k.id, value: serializeKemPreKey(k) })),
       upload: { oneTimePreKeys: upload.oneTimePreKeys, oneTimeKemPreKeys: upload.oneTimeKemPreKeys },
     };
+  },
+
+  // Approves moving the account to a new phone: XEdDSA over the server's exact payload.
+  async signTransfer(p: { identity: string; payload: string }) {
+    const identity = deserializeIdentity(p.identity);
+    const hex = signBytes(UInt8ArrayToHexString(identity.privateKey), encoder.encode(p.payload));
+    const signature = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < signature.length; i++) signature[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    return toB64(signature);
   },
 
   async authToken(p: { identity: string; userId: string; ttlSeconds: number }) {

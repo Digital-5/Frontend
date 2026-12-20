@@ -37,6 +37,11 @@
         "photosPermission": false,
         "cameraPermission": false,
         "microphonePermission": false
+      }],
+      ["expo-camera", {
+        "cameraPermission": "D5 uses the camera only to scan the QR code when you move your account to a new phone.",
+        "microphonePermission": false,
+        "recordAudioAndroid": false
       }]
     ]
   }

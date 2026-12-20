@@ -7,6 +7,8 @@ import ChatView from './ChatView';
 import { pickChatPhoto } from './photoPicker';
 import SettingsView from './SettingsView';
 import ProfileView from './ProfileView';
+import TransferSendView from './TransferSendView';
+import TransferReceiveView from './TransferReceiveView';
 import { palettes, type ThemeMode } from '../theme/lucidColors';
 import { ThemeContext, useTheme } from '../theme/useTheme';
 import { loadApiUrl, loadThemeMode, POLL_INTERVAL_MS, saveThemeMode } from '../service/config';
@@ -16,7 +18,7 @@ import * as Messenger from '../service/Messenger';
 import type { Account, ChatMessage, Contact, Profile } from '../service/Messenger';
 import type { Chat } from './ChatOverview';
 
-type ViewName = 'chats' | 'chat' | 'settings' | 'profile';
+type ViewName = 'chats' | 'chat' | 'settings' | 'profile' | 'transfer';
 
 // How long the chat list marks a contact who moved to a new phone.
 const MOVED_CHIP_MS = 3 * 24 * 60 * 60 * 1000;
@@ -236,9 +238,23 @@ function AppContent({ initialError, onChangeTheme }: {
     );
   }
 
+  if (!account && currentView === 'transfer') {
+    return (
+      <TransferReceiveView
+        onBack={() => setCurrentView('chats')}
+        onDone={(moved) => {
+          setAccount(moved);
+          setCurrentView('chats');
+          void refresh().catch((e: unknown) => recordError('Load app data', e));
+        }}
+      />
+    );
+  }
+
   if (!account) {
     return (
       <SignupView
+        onMoveFromOldPhone={() => setCurrentView('transfer')}
         error={signupError}
         onOpenSettings={() => setCurrentView('settings')}
         onSubmit={async ({ username }) => {
@@ -255,6 +271,24 @@ function AppContent({ initialError, onChangeTheme }: {
     );
   }
 
+  if (currentView === 'transfer') {
+    return (
+      <TransferSendView
+        account={account}
+        onBack={() => setCurrentView('profile')}
+        onMoved={() => {
+          setAccount(null);
+          setContacts([]);
+          setMessages([]);
+          setSelectedChat(null);
+          setProfile({ displayName: '', status: '' });
+          setCurrentView('chats');
+          Alert.alert('Account moved', 'Your account now lives on your new phone. This phone has been signed out.');
+        }}
+      />
+    );
+  }
+
   if (currentView === 'profile') {
     return (
       <ProfileView
@@ -262,6 +296,7 @@ function AppContent({ initialError, onChangeTheme }: {
         profile={profile}
         avatar={require('../../assets/profile.jpeg')}
         onBack={() => setCurrentView('chats')}
+        onMoveToNewPhone={() => setCurrentView('transfer')}
         onSave={async (changes) => {
           try {
             setProfile(await Messenger.updateProfile(changes));

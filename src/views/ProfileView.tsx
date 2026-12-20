@@ -25,9 +25,10 @@ type Props = {
   avatar: ImageSourcePropType;
   onSave: (profile: Profile) => Promise<void>;
   onBack: () => void;
+  onMoveToNewPhone: () => void;
 };
 
-export default function ProfileView({ account, profile, avatar, onSave, onBack }: Props) {
+export default function ProfileView({ account, profile, avatar, onSave, onBack, onMoveToNewPhone }: Props) {
   const mode = useTheme();
   const colors = palettes[mode];
   const styles = useStyles();
@@ -149,6 +150,22 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack }
             </>
           )}
         </View>
+
+        <Text style={styles.sectionLabel}>Device</Text>
+        <TouchableOpacity
+          accessibilityRole="button"
+          accessibilityHint="Moves your account to another phone"
+          onPress={onMoveToNewPhone}
+          style={[styles.card, styles.lockedRow]}
+          activeOpacity={0.8}
+        >
+          <Ionicons name="phone-portrait-outline" size={22} color={colors.primary} />
+          <View style={styles.lockedText}>
+            <Text style={styles.rowValue}>Move to a new phone</Text>
+            <Text style={styles.hint}>Scan a code on your new phone to take your account with you.</Text>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color={colors.onSurfaceVariant} />
+        </TouchableOpacity>
       </ScrollView>
     </KeyboardAvoidingView>
   );

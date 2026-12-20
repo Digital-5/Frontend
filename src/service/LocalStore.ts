@@ -151,3 +151,16 @@ export async function write(name: string, value: unknown): Promise<void> {
     }
   });
 }
+
+/**
+ * Deletes every local record and the vault key, e.g. after the account moved to a new phone.
+ * Waits for pending writes first so none of them recreates a file afterwards.
+ */
+export async function wipe(): Promise<void> {
+  await Promise.allSettled([...tails.values()]);
+  cache.clear();
+  for (const folder of [dir, legacyDir]) await FS.deleteAsync(folder, { idempotent: true });
+  await Store.deleteValue(VAULT_KEY);
+  keyPromise = undefined;
+  dirReady = undefined;
+}
