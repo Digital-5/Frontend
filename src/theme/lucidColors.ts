@@ -76,6 +76,7 @@ export const LucidColors = {
 };
 
 export type ThemeMode = 'light' | 'dark';
+export type ThemePreference = 'system' | ThemeMode;
 export type ThemeColors = typeof LucidColors;
 
 export const palettes: Record<ThemeMode, ThemeColors> = {

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Alert, AppState, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { palettes, type ThemeMode } from '../theme/lucidColors';
+import { palettes, type ThemePreference } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
 import { checkServer, type ServerCheck } from '../service/api';
@@ -18,7 +18,8 @@ type Props = {
   lastError: string;
   onClearError: () => void;
   onError: (operation: string, error: unknown) => void;
-  onChangeTheme: (mode: ThemeMode) => Promise<void>;
+  themePreference: ThemePreference;
+  onChangeTheme: (preference: ThemePreference) => Promise<void>;
   onBack: () => void;
   notifications?: { enabled: boolean; error: string; onEnable: () => Promise<void> };
 };
@@ -88,7 +89,7 @@ function ServerStatus({ baseUrl }: { baseUrl: string }) {
   );
 }
 
-export default function SettingsView({ account, lastError, onClearError, onError, onChangeTheme, onBack, notifications }: Props) {
+export default function SettingsView({ account, lastError, onClearError, onError, themePreference, onChangeTheme, onBack, notifications }: Props) {
   const mode = useTheme();
   const colors = palettes[mode];
   const styles = useStyles();
@@ -123,11 +124,11 @@ export default function SettingsView({ account, lastError, onClearError, onError
     }
   };
 
-  const changeTheme = async (nextMode: ThemeMode) => {
-    if (nextMode === mode || savingTheme) return;
+  const changeTheme = async (nextPreference: ThemePreference) => {
+    if (nextPreference === themePreference || savingTheme) return;
     setSavingTheme(true);
     try {
-      await onChangeTheme(nextMode);
+      await onChangeTheme(nextPreference);
     } catch (e) {
       onError('Save appearance', e);
       Alert.alert('Could not save appearance', errorText(e));
@@ -153,21 +154,24 @@ export default function SettingsView({ account, lastError, onClearError, onError
         <View style={styles.card}>
           <Text style={styles.rowLabel}>Color mode</Text>
           <View style={styles.buttonRow}>
-            {(['light', 'dark'] as const).map((option) => (
+            {(['system', 'light', 'dark'] as const).map((option) => (
               <TouchableOpacity
                 key={option}
                 accessibilityRole="radio"
-                accessibilityState={{ checked: mode === option, disabled: savingTheme }}
+                accessibilityState={{ checked: themePreference === option, disabled: savingTheme }}
                 disabled={savingTheme}
-                style={mode === option ? styles.primaryBtn : [styles.secondaryBtn, styles.themeOption]}
+                style={themePreference === option ? styles.primaryBtn : [styles.secondaryBtn, styles.themeOption]}
                 onPress={() => void changeTheme(option)}
               >
-                <Text style={mode === option ? styles.primaryText : styles.secondaryText}>
-                  {option === 'light' ? 'Light' : 'Dark'}
+                <Text style={themePreference === option ? styles.primaryText : styles.secondaryText}>
+                  {THEME_LABELS[option]}
                 </Text>
               </TouchableOpacity>
             ))}
           </View>
+          {themePreference === 'system' && (
+            <Text style={styles.hint}>Currently: {THEME_LABELS[mode]}</Text>
+          )}
         </View>
 
         {account && (
@@ -268,6 +272,8 @@ export default function SettingsView({ account, lastError, onClearError, onError
     </View>
   );
 }
+
+const THEME_LABELS: Record<ThemePreference, string> = { system: 'System', light: 'Light', dark: 'Dark' };
 
 const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   container: { flex: 1, backgroundColor: LucidColors.surface },

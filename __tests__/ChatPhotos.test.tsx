@@ -3,7 +3,7 @@ import AppShell from '../src/views/AppShell';
 import * as Messenger from '../src/service/Messenger';
 import { pickChatPhoto, PhotoAccessError } from '../src/views/photoPicker';
 import { Alert, Platform } from 'react-native';
-import { loadThemeMode } from '../src/service/config';
+import { loadThemePreference } from '../src/service/config';
 import { palettes } from '../src/theme/lucidColors';
 
 // This project runs Jest in Node: replace native host views, not chat UI or hooks.
@@ -16,11 +16,12 @@ jest.mock('react-native', () => {
       React.createElement(React.Fragment, { key: item.id }, renderItem({ item })))),
     StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s }, Platform: { OS: 'android' },
     Keyboard: { addListener: () => ({ remove() {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) },
-    AppState: { addEventListener: () => ({ remove() {} }) }, Alert: { alert: jest.fn() },
+    AppState: { addEventListener: () => ({ remove() {} }) }, Alert: { alert: jest.fn() }, useColorScheme: () => 'dark',
   };
 });
 jest.mock('expo-blur', () => ({ BlurView: 'View' }));
 jest.mock('expo-status-bar', () => ({ StatusBar: () => null }));
+jest.mock('expo-system-ui', () => ({ setBackgroundColorAsync: async () => {} }));
 jest.mock('react-native-svg', () => ({ __esModule: true, default: 'Svg', Path: 'Path' }));
 jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
@@ -36,7 +37,7 @@ jest.mock('../src/views/SignupView', () => () => null);
 jest.mock('../src/views/SettingsView', () => () => null);
 jest.mock('../src/views/TransferSendView', () => () => null);
 jest.mock('../src/views/TransferReceiveView', () => () => null);
-jest.mock('../src/service/config', () => ({ loadApiUrl: async () => {}, loadThemeMode: jest.fn(), POLL_INTERVAL_MS: 60000 }));
+jest.mock('../src/service/config', () => ({ loadApiUrl: async () => {}, loadThemePreference: jest.fn(), POLL_INTERVAL_MS: 60000 }));
 jest.mock('../src/service/Notifications', () => ({ pushAvailable: false }));
 jest.mock('../src/service/Messenger', () => ({
   getAccount: async () => ({ userId: 'me' }), getContacts: async () => [{ userId: 'peer', name: 'Friend' }],
@@ -58,7 +59,7 @@ async function openChat() {
 }
 beforeEach(() => {
   jest.resetAllMocks();
-  jest.mocked(loadThemeMode).mockResolvedValue('dark');
+  jest.mocked(loadThemePreference).mockResolvedValue('dark');
   jest.mocked(Messenger.subscribe).mockImplementation(listener => { notify = listener; return () => {}; });
   jest.mocked(Messenger.getMessages).mockResolvedValue([]);
 });
@@ -104,7 +105,7 @@ const message = (state: State, isSent = true): Messenger.ChatMessage => ({
 });
 
 test.each(['light', 'dark'] as const)('photo status uses the chat bubble colors in %s mode', async mode => {
-  jest.mocked(loadThemeMode).mockResolvedValue(mode);
+  jest.mocked(loadThemePreference).mockResolvedValue(mode);
   jest.mocked(Messenger.getMessages).mockResolvedValue([
     message('failed'), { ...message('waiting', false), id: 'incoming' },
   ]);
