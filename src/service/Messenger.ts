@@ -27,9 +27,17 @@ export type ChatMessage = {
   text: string;
   isSent: boolean;
   timestamp: number;
+  senderId?: string;
+  senderName?: string;
   pending?: boolean;
   failed?: boolean;
 };
+
+export type IncomingFrameHandler = (
+  _senderUserId: string,
+  _senderUsername: string | null | undefined,
+  _rawText: string,
+) => Promise<boolean>;
 
 type Counters = { ec: number; kem: number };
 
@@ -45,6 +53,7 @@ const K = {
   kem: (id: number) => `kem_${id}`,
   otk: (id: number) => `opk_${id}`,
   session: (peer: string) => `session_${peer}`,
+  session2: (peer: string) => `session2_${peer}`,
   chat: (peer: string) => `chat_${peer}`,
 };
 
@@ -77,6 +86,20 @@ let identityCache: string | null = null;
 let accountCache: Account | null = null;
 let tokenCache: { userId: string; expiresAt: number; token: Promise<string> } | null = null;
 const sessionCache = new Map<string, string | null>();
+const session2Cache = new Map<string, string | null>();
+let incomingFrameHandler: IncomingFrameHandler | null = null;
+
+export function registerFrameHandler(handler: IncomingFrameHandler | null) {
+  incomingFrameHandler = handler;
+}
+
+export function notifyChange() {
+  notify();
+}
+
+export async function getAuthToken(): Promise<string> {
+  return authToken();
+}
 
 async function getIdentity(): Promise<string> {
   if (!identityCache) {
@@ -220,6 +243,54 @@ async function deleteSession(peer: string) {
   await Store.deleteValue(K.session(peer));
 }
 
+async function loadSecondarySession(peer: string): Promise<string | null> {
+  if (!session2Cache.has(peer)) session2Cache.set(peer, await Store.getValue(K.session2(peer)));
+  return session2Cache.get(peer) ?? null;
+}
+
+async function saveSecondarySession(peer: string, session: string | null) {
+  session2Cache.set(peer, session);
+  if (session === null) await Store.deleteValue(K.session2(peer));
+  else await Store.saveValue(K.session2(peer), session);
+}
+
+/**
+ * Encrypts and delivers a raw payload string to a single peer over the
+ * pairwise PQXDH + Double Ratchet session without adding a DM chat bubble.
+ * Used by GroupService for group messages, invites, and profile-key shares.
+ */
+export async function sendRawPayload(peer: string, text: string): Promise<string> {
+  return exclusive(async () => {
+    let isNewSession = false;
+    try {
+      const token = await authToken();
+      let session = await loadSession(peer);
+      isNewSession = session === null;
+      const out = session
+        ? await call('encrypt', { session, text })
+        : await call('initiate', {
+          identity: await getIdentity(),
+          bundle: await api.fetchBundle(token, peer, DEVICE_ID),
+          text,
+        });
+      session = out.session;
+      await saveSession(peer, session);
+      await api.sendEnvelope(token, {
+        recipientUserId: peer,
+        recipientDeviceId: DEVICE_ID,
+        type: out.type,
+        content: out.content,
+      });
+      return out.fingerprint;
+    } catch (e) {
+      if (isNewSession && e instanceof api.ApiError && e.status >= 400 && e.status < 500) {
+        await deleteSession(peer);
+      }
+      throw e;
+    }
+  });
+}
+
 const newId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
 // Shows the message immediately, then encrypts and sends it in the background.
@@ -272,11 +343,26 @@ export async function sendText(peer: string, text: string): Promise<void> {
 type Received = { session: string; text: string; fingerprint: string };
 
 async function receive(identity: string, peer: string, content: string): Promise<Received> {
-  const session = await loadSession(peer);
-  if (session) {
-    const result = await call('decrypt', { session, content });
-    await saveSession(peer, result.session);
-    return result;
+  const primary = await loadSession(peer);
+  if (primary) {
+    try {
+      const result = await call('decrypt', { session: primary, content });
+      await saveSession(peer, result.session);
+      return result;
+    } catch {
+      // Fall through to secondary session or crossed-INITIAL handshake
+    }
+  }
+
+  const secondary = await loadSecondarySession(peer);
+  if (secondary) {
+    try {
+      const result = await call('decrypt', { session: secondary, content });
+      await saveSecondarySession(peer, result.session);
+      return result;
+    } catch {
+      // Fall through to INITIAL check
+    }
   }
 
   const info = await call('inspect', { content });
@@ -289,7 +375,18 @@ async function receive(identity: string, peer: string, content: string): Promise
     oneTimePreKey: otk ?? undefined,
     content,
   });
-  await saveSession(peer, result.session);
+
+  if (!primary) {
+    await saveSession(peer, result.session);
+  } else if (result.ourInitiationPreferred) {
+    // Crossed INITIAL: our initiated session stays primary; retain responder session as secondary.
+    await saveSecondarySession(peer, result.session);
+  } else {
+    // Crossed INITIAL: peer's initiated session wins; demote our old session to secondary.
+    await saveSecondarySession(peer, primary);
+    await saveSession(peer, result.session);
+  }
+
   // Only now are the consumed one-time private keys safe to delete.
   if (result.usedOneTimePreKeyId !== undefined) await Store.deleteValue(K.otk(result.usedOneTimePreKeyId));
   if (result.usedOneTimeKemPreKeyId !== undefined) await Store.deleteValue(K.kem(result.usedOneTimeKemPreKeyId));
@@ -321,20 +418,27 @@ export async function pollMessages(): Promise<number> {
           console.warn(`Envelope ${envelope.id} could not be processed`, e);
           continue;
         }
+        const handledAsFrame = incomingFrameHandler
+          ? await incomingFrameHandler(peer, envelope.senderUsername, result.text)
+          : false;
         const now = Date.now();
         // Everything must be on disk before the server copy is deleted.
-        await Promise.all([
-          editMessages(peer, (messages) => {
-            messages.push({ id: newId(), text: result.text, isSent: false, timestamp: now });
-          }),
-          upsertContact(peer, {
-            ...(envelope.senderUsername ? { username: envelope.senderUsername } : {}),
-            lastMessage: result.text,
-            updatedAt: now,
-            fingerprint: result.fingerprint,
-          }, true).then(({ saved }) => saved),
-          Local.write(K.processed, [...processed, envelope.id].slice(-500)),
-        ]);
+        if (handledAsFrame) {
+          await Local.write(K.processed, [...processed, envelope.id].slice(-500));
+        } else {
+          await Promise.all([
+            editMessages(peer, (messages) => {
+              messages.push({ id: newId(), text: result.text, isSent: false, timestamp: now });
+            }),
+            upsertContact(peer, {
+              ...(envelope.senderUsername ? { username: envelope.senderUsername } : {}),
+              lastMessage: result.text,
+              updatedAt: now,
+              fingerprint: result.fingerprint,
+            }, true).then(({ saved }) => saved),
+            Local.write(K.processed, [...processed, envelope.id].slice(-500)),
+          ]);
+        }
         received++;
       }
       await api.acknowledge(token, envelope.id);

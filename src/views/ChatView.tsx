@@ -24,12 +24,22 @@ import LucidColors from '../theme/lucidColors';
 import LucidFonts from '../theme/lucidFonts';
 import { ChatHeader } from '../components';
 import type { ChatMessage } from '../service/Messenger';
+import type { GroupChat } from '../service/GroupService';
 
 const HEADER_CONTENT_HEIGHT = 60;
 const INPUT_BAR_CONTENT_HEIGHT = 68;
 const SENT_BUBBLE_COLOR = '#0078fe';
 const RECEIVED_BUBBLE_COLOR = '#dedede';
 const BUBBLE_TAIL_PATH = 'M0 0 H2 C2 9 5 14 10 16 C12 16.8 12 18 10 18 H0 Z';
+
+type GroupInfoProps = {
+  group: GroupChat;
+  selfUserId: string;
+  onAcceptInvite: () => Promise<void>;
+  onDeclineOrLeave: () => Promise<void>;
+  onAddOrInvite: (_username: string) => Promise<void>;
+  onRemoveMember: (_uid: string) => Promise<void>;
+};
 
 type ChatViewProps = {
   chatPartnerName?: string;
@@ -40,6 +50,7 @@ type ChatViewProps = {
   loadingMessages: boolean;
   onSend: (_text: string) => void;
   onRename: (_name: string) => Promise<void>;
+  groupInfo?: GroupInfoProps;
 };
 
 export default function ChatView({
@@ -51,6 +62,7 @@ export default function ChatView({
   loadingMessages,
   onSend,
   onRename,
+  groupInfo,
 }: ChatViewProps) {
   const insets = useSafeAreaInsets();
   const HEADER_HEIGHT = insets.top + HEADER_CONTENT_HEIGHT;
@@ -64,6 +76,9 @@ export default function ChatView({
   const [alias, setAlias] = useState('');
   const [renameError, setRenameError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [inviteUsername, setInviteUsername] = useState('');
+  const [groupError, setGroupError] = useState('');
+  const [groupBusy, setGroupBusy] = useState(false);
 
   useEffect(() => {
     const show = Keyboard.addListener('keyboardDidShow', () => setKeyboardVisible(true));
@@ -148,6 +163,11 @@ export default function ChatView({
                     transform={isSent ? undefined : 'translate(12 0) scale(-1 1)'}
                   />
                 </Svg>
+                {!isSent && !!item.senderName && (
+                  <Text style={{ fontSize: 12, fontWeight: '600', color: '#333', marginBottom: 2 }}>
+                    {item.senderName}
+                  </Text>
+                )}
                 <Text style={{ fontSize: 16, color: isSent ? '#fff' : '#000' }}>
                   {item.text}{isSent && item.failed ? ' (not sent)' : ''}
                 </Text>
@@ -159,6 +179,39 @@ export default function ChatView({
       
 
         {/* Placeholder empty-state */}
+        {groupInfo?.group.selfInvited && (
+          <View style={{ margin: 16, padding: 14, borderRadius: 14, backgroundColor: LucidColors.surfaceContainerHigh }}>
+            <Text style={[styles.emptyText, { fontSize: 15 }]}>You were invited to this private group</Text>
+            <Text style={[styles.emptySubtext, { marginTop: 4, marginBottom: 10 }]}>
+              Accept to publish your encrypted profile key and receive messages.
+            </Text>
+            {!!groupError && <Text style={styles.renameError}>{groupError}</Text>}
+            <View style={{ flexDirection: 'row', gap: 12 }}>
+              <TouchableOpacity
+                disabled={groupBusy}
+                onPress={async () => {
+                  setGroupBusy(true);
+                  setGroupError('');
+                  try { await groupInfo.onAcceptInvite(); } catch (e) { setGroupError(e instanceof Error ? e.message : String(e)); } finally { setGroupBusy(false); }
+                }}
+                style={{ flex: 1, paddingVertical: 10, borderRadius: 10, backgroundColor: LucidColors.primary, alignItems: 'center' }}
+              >
+                <Text style={{ color: '#fff', fontFamily: LucidFonts.interMedium }}>Accept</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                disabled={groupBusy}
+                onPress={async () => {
+                  setGroupBusy(true);
+                  setGroupError('');
+                  try { await groupInfo.onDeclineOrLeave(); } catch (e) { setGroupError(e instanceof Error ? e.message : String(e)); } finally { setGroupBusy(false); }
+                }}
+                style={{ flex: 1, paddingVertical: 10, borderRadius: 10, backgroundColor: LucidColors.surfaceContainer, alignItems: 'center' }}
+              >
+                <Text style={{ color: '#ff6b6b', fontFamily: LucidFonts.interMedium }}>Decline</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        )}
         {loadingMessages && <ActivityIndicator color={LucidColors.primary} />}
         {!loadingMessages && messages.length === 0 && (
           <View style={styles.emptyMessages}>
@@ -215,6 +268,82 @@ export default function ChatView({
                 </View>
               )}
               {!!username && <Text style={styles.emptySubtext}>@{username}</Text>}
+              {groupInfo && activeModal === 'profile' && (
+                <View style={{ width: '100%', marginTop: 12 }}>
+                  <Text style={[styles.emptySubtext, { marginBottom: 6 }]}>
+                    Members ({groupInfo.group.members.length})
+                  </Text>
+                  {groupInfo.group.members.map((m) => (
+                    <View key={m.uid} style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 6 }}>
+                      <Text style={{ color: LucidColors.onSurface, fontFamily: LucidFonts.interRegular, flex: 1 }}>
+                        {m.name ?? m.uid.slice(0, 8)} · {m.role}{m.invited ? ' (Invited)' : ''}
+                      </Text>
+                      {!groupInfo.group.selfInvited && groupInfo.group.selfRole === 'ADMIN' && m.uid !== groupInfo.selfUserId && (
+                        <TouchableOpacity
+                          disabled={groupBusy}
+                          onPress={async () => {
+                            setGroupBusy(true);
+                            setGroupError('');
+                            try { await groupInfo.onRemoveMember(m.uid); } catch (e) { setGroupError(e instanceof Error ? e.message : String(e)); } finally { setGroupBusy(false); }
+                          }}
+                        >
+                          <Text style={{ color: '#ff6b6b', fontSize: 13 }}>Remove</Text>
+                        </TouchableOpacity>
+                      )}
+                    </View>
+                  ))}
+                  {!groupInfo.group.selfInvited && groupInfo.group.selfRole === 'ADMIN' && (
+                    <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+                      <TextInput
+                        placeholder="Add/invite username"
+                        placeholderTextColor={LucidColors.onSurfaceVariant}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        value={inviteUsername}
+                        onChangeText={setInviteUsername}
+                        style={[styles.renameInput, { flex: 1, marginTop: 0 }]}
+                      />
+                      <TouchableOpacity
+                        disabled={groupBusy || !inviteUsername.trim()}
+                        onPress={async () => {
+                          setGroupBusy(true);
+                          setGroupError('');
+                          try {
+                            await groupInfo.onAddOrInvite(inviteUsername);
+                            setInviteUsername('');
+                          } catch (e) {
+                            setGroupError(e instanceof Error ? e.message : String(e));
+                          } finally {
+                            setGroupBusy(false);
+                          }
+                        }}
+                        style={{ paddingHorizontal: 14, justifyContent: 'center', borderRadius: 10, backgroundColor: LucidColors.primary }}
+                      >
+                        <Text style={{ color: '#fff', fontFamily: LucidFonts.interMedium }}>Add</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
+                  {!!groupError && <Text style={[styles.renameError, { marginTop: 6 }]}>{groupError}</Text>}
+                  <TouchableOpacity
+                    disabled={groupBusy}
+                    onPress={async () => {
+                      setGroupBusy(true);
+                      setGroupError('');
+                      try {
+                        setActiveModal(null);
+                        await groupInfo.onDeclineOrLeave();
+                      } catch (e) {
+                        setGroupError(e instanceof Error ? e.message : String(e));
+                      } finally {
+                        setGroupBusy(false);
+                      }
+                    }}
+                    style={{ marginTop: 12, paddingVertical: 8, alignItems: 'center' }}
+                  >
+                    <Text style={{ color: '#ff6b6b', fontFamily: LucidFonts.interMedium }}>Leave group</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
               {activeModal === 'rename' ? (
                 <View style={styles.renameActions}>
                   <TouchableOpacity accessibilityRole="button" disabled={saving} onPress={closeProfile} style={styles.profileAction}>

@@ -88,3 +88,105 @@ export const pendingEnvelopes = (token: string) =>
   request<(Envelope & { senderUsername?: string | null })[]>('GET', '/messages', token);
 
 export const acknowledge = (token: string, id: number) => request<void>('DELETE', `/messages/${id}`, token);
+
+// ---------------------------------------------------------------------------
+// Anonymous Credentials & Private Groups API
+// ---------------------------------------------------------------------------
+
+export type ServerPublicParamsResponse = {
+  v: number;
+  auth: { cw: string; i: string };
+  profileKey: { cw: string; i: string };
+};
+
+export type GroupRosterResponse = {
+  groupId: string;
+  revision: number;
+  members: { uidCiphertext: string; profileKeyCiphertext: string | null; role: 'ADMIN' | 'MEMBER' }[];
+};
+
+export type GroupRevisionResponse = {
+  groupId: string;
+  revision: number;
+  deleted: boolean;
+};
+
+/** Authenticated: register user's 128-byte ProfileKeyCommitment. */
+export const commitProfileKey = (token: string, version: string, commitment: string) =>
+  request<void>('PUT', '/credentials/profile-key-commitment', token, { version, commitment });
+
+/** Authenticated: fetch daily time-limited AuthCredential. */
+export const fetchAuthCredential = (token: string, day?: number) =>
+  request<Record<string, unknown>>(
+    'GET',
+    day === undefined ? '/credentials/auth' : `/credentials/auth?day=${day}`,
+    token,
+  );
+
+/** Unauthenticated (NO JWT): fetch server KVAC issuer public parameters. */
+export const fetchServerParams = () =>
+  request<ServerPublicParamsResponse>('GET', '/credentials/params', null);
+
+/** Unauthenticated (NO JWT): blind issuance of ProfileKeyCredential. */
+export const requestProfileKeyCredential = (
+  userId: string,
+  version: string,
+  reqBody: Record<string, string>,
+) => request<Record<string, unknown>>('POST', '/credentials/profile-key', null, {
+  userId,
+  version,
+  request: reqBody,
+});
+
+/** Unauthenticated (NO JWT): create a private group. */
+export const createGroup = (body: {
+  groupPublicParams: string;
+  auth: Record<string, unknown>;
+  members: { presentation: Record<string, string>; role: 'ADMIN' | 'MEMBER' }[];
+}) => request<{ groupId: string; revision: number }>('POST', '/groups', null, body);
+
+/** Unauthenticated (NO JWT): fetch encrypted group roster. */
+export const fetchGroupMembers = (groupId: string, auth: Record<string, unknown>) =>
+  request<GroupRosterResponse>('POST', `/groups/${encodeURIComponent(groupId)}/members/fetch`, null, { auth });
+
+/** Unauthenticated (NO JWT): add a full member with ProfileKeyCredentialPresentation. */
+export const addGroupMember = (
+  groupId: string,
+  body: {
+    expectedRevision: number;
+    auth: Record<string, unknown>;
+    member: Record<string, string>;
+    role: 'ADMIN' | 'MEMBER';
+  },
+) => request<GroupRevisionResponse>('POST', `/groups/${encodeURIComponent(groupId)}/members`, null, body);
+
+/** Unauthenticated (NO JWT): invite a member without their ProfileKey. */
+export const inviteGroupMember = (
+  groupId: string,
+  body: {
+    expectedRevision: number;
+    auth: Record<string, unknown>;
+    uidCiphertext: string;
+    role: 'ADMIN' | 'MEMBER';
+  },
+) => request<GroupRevisionResponse>('POST', `/groups/${encodeURIComponent(groupId)}/invites`, null, body);
+
+/** Unauthenticated (NO JWT): update own ProfileKeyCiphertext / accept invite. */
+export const updateGroupProfileKey = (
+  groupId: string,
+  body: {
+    expectedRevision: number;
+    auth: Record<string, unknown>;
+    profileKey: Record<string, string>;
+  },
+) => request<GroupRevisionResponse>('PUT', `/groups/${encodeURIComponent(groupId)}/profile-key`, null, body);
+
+/** Unauthenticated (NO JWT): delete target member or leave/decline. */
+export const deleteGroupMember = (
+  groupId: string,
+  body: {
+    expectedRevision: number;
+    auth: Record<string, unknown>;
+    targetUidCiphertext: string;
+  },
+) => request<GroupRevisionResponse>('DELETE', `/groups/${encodeURIComponent(groupId)}/members`, null, body);

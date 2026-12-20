@@ -19,6 +19,8 @@ import LucidColors from '../theme/lucidColors';
 import LucidFonts from '../theme/lucidFonts';
 import { Icon } from '../components';
 import AddChatView from './AddChatView';
+import CreateGroupView from './CreateGroupView';
+import type { Contact } from '../service/Messenger';
 
 export interface Chat {
   uuid: string;
@@ -28,6 +30,8 @@ export interface Chat {
   timestamp: string;
   avatar: ImageSourcePropType;
   unreadCount: number;
+  isGroup?: boolean;
+  invited?: boolean;
 }
 
 // TODO: Status-Funktion — kann später reaktiviert werden
@@ -48,17 +52,22 @@ const HEADER_CONTENT_HEIGHT = 64;
 
 type ChatOverviewProps = {
   chats: Chat[];
+  contacts: Contact[];
   onChatPress?: (_chat: Chat) => void;
   onAddChat: (_username: string) => Promise<void>;
+  onCreateGroup: (_name: string, _memberIds: string[]) => Promise<void>;
   onOpenSettings: () => void;
 };
 
-export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSettings }: ChatOverviewProps) {
+export default function ChatOverview({
+  chats, contacts, onChatPress, onAddChat, onCreateGroup, onOpenSettings,
+}: ChatOverviewProps) {
   const insets = useSafeAreaInsets();
   const HEADER_HEIGHT = insets.top + HEADER_CONTENT_HEIGHT;
 
   const [searchText, setSearchText] = useState('');
   const [showAddChat, setShowAddChat] = useState(false);
+  const [showCreateGroup, setShowCreateGroup] = useState(false);
 
   const query = searchText.trim().toLowerCase();
   const filteredChats = chats.filter((chat) =>
@@ -130,13 +139,21 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
       activeOpacity={0.7}
     >
       <View style={styles.avatarContainer}>
-        <Image source={item.avatar} style={styles.avatarNoHalo} />
+        {item.isGroup ? (
+          <View style={[styles.avatarNoHalo, { backgroundColor: LucidColors.surfaceContainerHigh, alignItems: 'center', justifyContent: 'center' }]}>
+            <Ionicons name="people-outline" size={24} color={LucidColors.primary} />
+          </View>
+        ) : (
+          <Image source={item.avatar} style={styles.avatarNoHalo} />
+        )}
       </View>
 
       {/* Chat info */}
       <View style={styles.chatContent}>
         <View style={styles.chatMeta}>
-          <Text style={styles.chatName} numberOfLines={1}>{item.name}</Text>
+          <Text style={styles.chatName} numberOfLines={1}>
+            {item.name}{item.invited ? ' (Invited)' : ''}
+          </Text>
           <Text
             style={[
               styles.timestamp,
@@ -215,6 +232,14 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
             <Text style={styles.headerTitle}>Chats</Text>
           </View>
           <View style={styles.headerRight}>
+            <TouchableOpacity
+              accessibilityLabel="New group"
+              style={styles.headerIconBtn}
+              activeOpacity={0.7}
+              onPress={() => setShowCreateGroup(true)}
+            >
+              <Ionicons name="people-outline" size={22} color={LucidColors.onSurfaceVariant} />
+            </TouchableOpacity>
             <TouchableOpacity accessibilityLabel="Settings" style={styles.headerIconBtn} activeOpacity={0.7} onPress={onOpenSettings}>
               <Ionicons name="settings-outline" size={22} color={LucidColors.onSurfaceVariant} />
             </TouchableOpacity>
@@ -247,6 +272,20 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
         onRequestClose={() => setShowAddChat(false)}
       >
         <AddChatView onClose={() => setShowAddChat(false)} onAdd={onAddChat} />
+      </Modal>
+
+      {/* ── Create Private Group Modal ────────────────────────────────────── */}
+      <Modal
+        visible={showCreateGroup}
+        animationType="slide"
+        presentationStyle="pageSheet"
+        onRequestClose={() => setShowCreateGroup(false)}
+      >
+        <CreateGroupView
+          contacts={contacts}
+          onClose={() => setShowCreateGroup(false)}
+          onCreate={onCreateGroup}
+        />
       </Modal>
     </View>
   );

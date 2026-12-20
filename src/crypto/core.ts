@@ -3,34 +3,74 @@
 // import anything from React Native.
 import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
 import {
+  authCredentialResponseFromWire,
+  authPresentationToWire,
+  buildRequestContext,
+  computeProfileKeyCommitment,
+  computeProfileKeyVersion,
+  createAuthCredentialPresentation,
   createAuthToken,
+  createProfileKeyCredentialPresentation,
+  createProfileKeyCredentialRequest,
   decrypt,
+  decryptProfileKey,
+  decryptUid,
+  deriveGroupIdentifier,
+  deriveGroupPublicParams,
+  deriveGroupSecretParams,
+  deserializeAuthCredential,
   deserializeIdentity,
   deserializeKemPreKey,
   deserializeMessage,
   deserializeOneTimePreKey,
+  deserializeProfileKeyCredential,
+  deserializeProfileKeyRequestContext,
+  deserializeServerPublicParams,
   deserializeSession,
   deserializeSignedPreKey,
   encrypt,
+  encryptUid,
   fingerprint,
+  generateGroupMasterKey,
   generateIdentity,
   generateLastResortKemPreKey,
   generateOneTimeKemPreKeys,
   generateOneTimePreKeys,
+  generateProfileKey,
   generateSignedPreKey,
   isInitialMessage,
+  isOurInitiationPreferred,
   messageType,
   pqxdhInitiate,
   pqxdhRespond,
+  profileKeyCiphertextFromBytes,
+  profileKeyCommitmentToBytes,
+  profileKeyPresentationToWire,
+  profileKeyRequestToWire,
+  profileKeyResponseFromWire,
+  receiveAuthCredential,
+  receiveProfileKeyCredential,
+  serializeAuthCredential,
   serializeIdentity,
   serializeKemPreKey,
   serializeMessage,
   serializeOneTimePreKey,
+  serializeProfileKeyCredential,
+  serializeProfileKeyRequestContext,
+  serializeServerPublicParams,
   serializeSession,
   serializeSignedPreKey,
   toPublicUpload,
+  uidCiphertextFromBytes,
+  uidCiphertextToBytes,
 } from 'signal-protocol-react-lib';
-import type { InitialMessage, PreKeyBundle, RatchetMessage, Session } from 'signal-protocol-react-lib';
+import type {
+  GroupRole,
+  InitialMessage,
+  PreKeyBundle,
+  RatchetMessage,
+  Session,
+} from 'signal-protocol-react-lib';
 
 export type StoredKey = { id: number; value: string };
 
@@ -129,10 +169,11 @@ export const ops = {
   },
 
   async respond(p: { identity: string; signedPreKey: string; kemPreKey: string; oneTimePreKey?: string; content: string }) {
+    const identity = deserializeIdentity(p.identity);
     const message = deserializeMessage(p.content);
     if (!isInitialMessage(message)) throw new Error('RATCHET message without a session');
     const result = await pqxdhRespond(
-      deserializeIdentity(p.identity),
+      identity,
       {
         signedPreKey: deserializeSignedPreKey(p.signedPreKey),
         kemPreKey: deserializeKemPreKey(p.kemPreKey),
@@ -144,9 +185,200 @@ export const ops = {
       session: serializeSession(result.session),
       text: decoder.decode(result.plaintext),
       fingerprint: fingerprint(result.session.remoteIdentityKey),
+      ourInitiationPreferred: isOurInitiationPreferred(identity.publicKey, message.identityKey),
       usedOneTimePreKeyId: result.usedOneTimePreKeyId,
       usedOneTimeKemPreKeyId: result.usedOneTimeKemPreKeyId,
     };
+  },
+
+  // -------------------------------------------------------------------------
+  // Private Groups & Anonymous Credentials (Ristretto255 KVAC)
+  // -------------------------------------------------------------------------
+
+  async parseServerPublicParams(p: {
+    auth: { cw: string; i: string };
+    profileKey: { cw: string; i: string };
+  }) {
+    return serializeServerPublicParams({
+      version: 1,
+      auth: { cw: fromB64(p.auth.cw), i: fromB64(p.auth.i) },
+      profileKey: { cw: fromB64(p.profileKey.cw), i: fromB64(p.profileKey.i) },
+    });
+  },
+
+  async newProfileKey(_args: object) {
+    return toB64(generateProfileKey());
+  },
+
+  async profileKeyCommitment(p: { uid: string; profileKey: string }) {
+    const commitment = computeProfileKeyCommitment(p.uid, fromB64(p.profileKey));
+    return {
+      version: computeProfileKeyVersion(commitment),
+      commitment: toB64(profileKeyCommitmentToBytes(commitment)),
+    };
+  },
+
+  async verifyAuthCredential(p: {
+    serverPublic: string;
+    uid: string;
+    response: Record<string, unknown>;
+  }) {
+    const cred = receiveAuthCredential(
+      deserializeServerPublicParams(p.serverPublic),
+      p.uid,
+      authCredentialResponseFromWire(p.response),
+    );
+    return serializeAuthCredential(cred);
+  },
+
+  async createProfileKeyRequest(p: { uid: string; profileKey: string }) {
+    const ctx = createProfileKeyCredentialRequest(p.uid, fromB64(p.profileKey));
+    return {
+      context: serializeProfileKeyRequestContext(ctx),
+      request: profileKeyRequestToWire(ctx.request),
+    };
+  },
+
+  async finishProfileKeyCredential(p: {
+    serverPublic: string;
+    context: string;
+    response: Record<string, unknown>;
+  }) {
+    const cred = receiveProfileKeyCredential(
+      deserializeServerPublicParams(p.serverPublic),
+      deserializeProfileKeyRequestContext(p.context),
+      profileKeyResponseFromWire(p.response),
+    );
+    return serializeProfileKeyCredential(cred);
+  },
+
+  async createGroup(p: {
+    serverPublic: string;
+    authCredential: string;
+    members: { profileKeyCredential: string; role: GroupRole }[];
+  }) {
+    const serverPub = deserializeServerPublicParams(p.serverPublic);
+    const gmk = generateGroupMasterKey();
+    const secret = deriveGroupSecretParams(gmk);
+    const groupPub = deriveGroupPublicParams(secret);
+    const groupId = deriveGroupIdentifier(groupPub);
+    const ctx = buildRequestContext('CREATE_GROUP', groupId, 0);
+
+    const authPres = createAuthCredentialPresentation(
+      serverPub,
+      secret,
+      deserializeAuthCredential(p.authCredential),
+      ctx,
+    );
+    const members = p.members.map((m) => ({
+      presentation: profileKeyPresentationToWire(
+        createProfileKeyCredentialPresentation(
+          serverPub,
+          secret,
+          deserializeProfileKeyCredential(m.profileKeyCredential),
+          ctx,
+        ),
+      ),
+      role: m.role,
+    }));
+    return {
+      groupMasterKey: toB64(gmk),
+      groupPublicParams: toB64(groupPub),
+      groupId,
+      auth: authPresentationToWire(authPres),
+      members,
+    };
+  },
+
+  async groupAuthPresentation(p: {
+    serverPublic: string;
+    groupMasterKey: string;
+    authCredential: string;
+    action: string;
+    groupId: string;
+    expectedRevision: number;
+    payloadB64?: string;
+  }) {
+    const serverPub = deserializeServerPublicParams(p.serverPublic);
+    const secret = deriveGroupSecretParams(fromB64(p.groupMasterKey));
+    const ctx = buildRequestContext(
+      p.action,
+      p.groupId,
+      p.expectedRevision,
+      p.payloadB64 ? fromB64(p.payloadB64) : new Uint8Array(0),
+    );
+    const pres = createAuthCredentialPresentation(
+      serverPub,
+      secret,
+      deserializeAuthCredential(p.authCredential),
+      ctx,
+    );
+    return {
+      auth: authPresentationToWire(pres),
+      selfUidCiphertext: toB64(uidCiphertextToBytes(pres.uidCiphertext)),
+    };
+  },
+
+  async groupProfileKeyPresentation(p: {
+    serverPublic: string;
+    groupMasterKey: string;
+    profileKeyCredential: string;
+    action: string;
+    groupId: string;
+    expectedRevision: number;
+    payloadB64?: string;
+  }) {
+    const serverPub = deserializeServerPublicParams(p.serverPublic);
+    const secret = deriveGroupSecretParams(fromB64(p.groupMasterKey));
+    const ctx = buildRequestContext(
+      p.action,
+      p.groupId,
+      p.expectedRevision,
+      p.payloadB64 ? fromB64(p.payloadB64) : new Uint8Array(0),
+    );
+    const pres = createProfileKeyCredentialPresentation(
+      serverPub,
+      secret,
+      deserializeProfileKeyCredential(p.profileKeyCredential),
+      ctx,
+    );
+    return {
+      presentation: profileKeyPresentationToWire(pres),
+      uidCiphertext: toB64(uidCiphertextToBytes(pres.uidCiphertext)),
+    };
+  },
+
+  async encryptGroupUid(p: { groupMasterKey: string; uid: string }) {
+    const secret = deriveGroupSecretParams(fromB64(p.groupMasterKey));
+    const groupPub = deriveGroupPublicParams(secret);
+    return {
+      groupId: deriveGroupIdentifier(groupPub),
+      uidCiphertext: toB64(uidCiphertextToBytes(encryptUid(secret, p.uid))),
+    };
+  },
+
+  async decryptGroupMembers(p: {
+    groupMasterKey: string;
+    members: { uidCiphertext: string; profileKeyCiphertext: string | null; role: GroupRole }[];
+  }) {
+    const secret = deriveGroupSecretParams(fromB64(p.groupMasterKey));
+    const groupId = deriveGroupIdentifier(deriveGroupPublicParams(secret));
+    const out: { uid: string; role: GroupRole; profileKey: string | null; invited: boolean }[] = [];
+    for (const m of p.members) {
+      try {
+        const uid = decryptUid(secret, uidCiphertextFromBytes(fromB64(m.uidCiphertext)));
+        let profileKey: string | null = null;
+        if (m.profileKeyCiphertext) {
+          profileKey = toB64(
+            decryptProfileKey(secret, uid, profileKeyCiphertextFromBytes(fromB64(m.profileKeyCiphertext))),
+          );
+        }
+        out.push({ uid, role: m.role, profileKey, invited: profileKey === null });
+      } catch {
+        // Ignore entries failing deterministic verification per paper §1/§5.10
+      }
+    }
+    return { groupId, members: out };
   },
 
   // At-rest encryption for chat history and contacts.
