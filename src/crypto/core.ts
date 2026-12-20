@@ -11,6 +11,7 @@ import {
   deserializeOneTimePreKey,
   deserializeSession,
   deserializeSignedPreKey,
+  encodeEC,
   encrypt,
   fingerprint,
   generateIdentity,
@@ -58,6 +59,8 @@ function outgoing(session: Session, message: RatchetMessage | InitialMessage) {
     content: serializeMessage(message),
     type: messageType(message),
     fingerprint: fingerprint(session.remoteIdentityKey),
+    // Same encoding as PreKeyBundle.identityKey, so the server can compare it with the current key.
+    remoteIdentityKey: toB64(encodeEC(session.remoteIdentityKey)),
   };
 }
 
