@@ -59,7 +59,7 @@ The client computes and stores a peer fingerprint, but the reviewed UI does not 
 
 The workspace project guide currently describes the Frontend as a mock-data prototype that does not call the backend, while the current working tree contains a client API and messaging service. Correct this mismatch before sharing the project. The frontend README also has older setup instructions and dependency versions.
 
-Frontend CI runs its placeholder test twice, does not type-check, and depends on a sibling local package that is not available in a standalone Frontend checkout. The library and backend are separate Git repositories, complicating a one-command clean checkout and combined CI. The Backend workflow deploys on pushes to `main`, so production deployment should be kept separate from normal verification and protected with explicit review and release controls.
+Frontend CI runs its placeholder test twice, does not type-check, and depends on a sibling local package that is not available in a standalone Frontend checkout. The library and backend are separate Git repositories, complicating a one-command clean checkout and combined CI. The Backend workflow no longer deploys; production is deployed by hand (see the Backend README).
 
 **Recommendation:** publish one concise overview with a working architecture diagram, the two-client demo, exact limitations, and reproducible setup instructions. Pin or publish the library dependency in a reproducible way, then make type-checking, focused client tests, library tests, backend tests, and the real HTTP interoperability test required CI checks. Separate deploy from test workflows.
 
