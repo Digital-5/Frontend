@@ -147,13 +147,13 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
           <Text style={[styles.chatName, item.movedRecently && styles.chatNameWithChip]} numberOfLines={1}>{item.name}</Text>
           {item.movedRecently && (
             <LinearGradient
-              colors={['rgba(126, 81, 255, 0.35)', 'rgba(0, 212, 236, 0.25)']}
+              colors={[LucidColors.accentChipStart, LucidColors.accentChipEnd]}
               start={{ x: 0, y: 0 }}
               end={{ x: 1, y: 0 }}
               style={styles.movedChip}
               accessibilityLabel="Moved to a new phone"
             >
-              <Ionicons name="phone-portrait-outline" size={10} color={LucidColors.tertiary} />
+              <Ionicons name="phone-portrait-outline" size={10} color={LucidColors.tertiaryText} />
               <Text style={styles.movedChipText}>New phone</Text>
             </LinearGradient>
           )}
@@ -403,9 +403,9 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     marginRight: 'auto',
     borderRadius: 9999,
     borderWidth: 1,
-    borderColor: 'rgba(129, 236, 255, 0.35)',
+    borderColor: LucidColors.accentChipBorder,
   },
-  movedChipText: { fontSize: 10, fontFamily: LucidFonts.interRegular, color: LucidColors.tertiary },
+  movedChipText: { fontSize: 10, fontFamily: LucidFonts.interRegular, color: LucidColors.tertiaryText },
   timestamp: {
     fontSize: 11,
     fontFamily: LucidFonts.interMedium,
