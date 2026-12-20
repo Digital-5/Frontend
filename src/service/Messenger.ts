@@ -8,7 +8,7 @@ import * as Store from './StoreKeys';
 const ONE_TIME_TARGET = 10;
 // Refill to ONE_TIME_TARGET once the server-side pool drops below this.
 const ONE_TIME_LOW_WATERMARK = 5;
-const TOKEN_TTL_SECONDS = 3600;
+const TOKEN_TTL_SECONDS = 600;
 
 export type Account = { userId: string; username: string };
 
