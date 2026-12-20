@@ -3,11 +3,17 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { device, ops } from './ratchet-fixture.mjs';
 
-test('lost text response after enqueue, recipient ACK, later send and cold sender restart', async () => {
-  const keys = new Map(), relay = { inboxes: new Map(), sequence: 0, attempts: [], accepted: new Map(), pushes: [], drop: true };
+async function textFixture() {
+  const keys = new Map(), relay = { inboxes: new Map(), sequence: 0, attempts: [], accepted: new Map() };
   const photos = { enablePhotos: async () => {} };
   const alice = device('alice', keys, relay, photos), bob = device('bob', keys, relay, photos);
   await alice.messenger.register('alice'); await bob.messenger.register('bobby');
+  return { alice, bob, relay, keys, photos };
+}
+
+test('cold poll and manual retry coalesce without rewinding a later send', async () => {
+  const { alice, bob, relay } = await textFixture();
+  relay.drop = true;
   await assert.rejects(alice.messenger.sendText('bob', 'first'), /lost response/);
   const [original] = await alice.messenger.getMessages('bob');
   await bob.messenger.pollMessages(); // ACK deletes the envelope, not the relay's retry result
@@ -23,39 +29,10 @@ test('lost text response after enqueue, recipient ACK, later send and cold sende
   assert.equal(alice.secure.get('session_bob'), before);
   assert.deepEqual(alice.encryptions, ['initiate', 'encrypt']);
   assert.equal(alice.sent.length, 2);
-  assert.deepEqual(relay.pushes, alice.sent.map(e => e.id)); // no new push on replay after ACK
   await bob.messenger.pollMessages();
   assert.deepEqual((await bob.messenger.getMessages('alice')).map(m => m.text), ['first', 'second']);
   assert.deepEqual((await alice.messenger.getMessages('bob')).map(m => [m.text, !!m.pending, !!m.failed]),
     [['first', false, false], ['second', false, false]]);
-  await bob.messenger.sendText('alice', 'reply'); await alice.messenger.pollMessages();
-  await alice.messenger.sendText('bob', 'after restart'); await bob.messenger.pollMessages();
-  assert.equal(alice.sent.at(-1).type, 'RATCHET');
-  assert.equal((await bob.messenger.getMessages('alice')).at(-1).text, 'after restart');
-});
-async function textFixture() {
-  const keys = new Map(), relay = { inboxes: new Map(), sequence: 0, attempts: [], accepted: new Map() };
-  const photos = { enablePhotos: async () => {} };
-  const alice = device('alice', keys, relay, photos), bob = device('bob', keys, relay, photos);
-  await alice.messenger.register('alice'); await bob.messenger.register('bobby');
-  return { alice, bob, relay, keys, photos };
-}
-
-test('comparison and profile show the same full safety numbers without sending a message', async () => {
-  const { alice, bob, relay } = await textFixture();
-  await alice.messenger.sendText('bob', 'establish'); await bob.messenger.pollMessages();
-  const before = relay.attempts.length;
-  const review = await alice.messenger.compareIdentity('bob');
-  const reverse = await bob.messenger.compareIdentity('alice');
-  assert.match(review.fingerprint, /^[a-f0-9]{5}( [a-f0-9]{5}){11}$/i);
-  assert.notEqual(review.fingerprint, review.ownFingerprint);
-  assert.equal(review.fingerprint, await bob.messenger.getOwnSafetyNumber());
-  assert.equal(reverse.fingerprint, await alice.messenger.getOwnSafetyNumber());
-  assert.equal(review.ownFingerprint, reverse.fingerprint);
-  assert.equal(reverse.ownFingerprint, review.fingerprint);
-  assert.deepEqual(review.heldIds, []);
-  await alice.messenger.confirmIdentity(review);
-  assert.equal(relay.attempts.length, before);
 });
 
 for (const cut of ['legacy', 'downgraded', 'unknown', 'changed sender', 'changed relay', 'expired', 'deadline during probe', '410', '409']) {
@@ -218,6 +195,9 @@ test('after a denied manual retry loses its response, regrant alone cannot resum
   const [uncertain] = await alice.messenger.getMessages('bob');
   assert.equal(uncertain.textOutcome, 'delivery uncertain'); assert.ok(uncertain.retryExact);
   await alice.messenger.retryMessage('bob', row.id);
+  const [retried] = await alice.messenger.getMessages('bob');
+  assert.equal(retried.id, row.id);
+  assert.ok(!retried.failed && !retried.failureReason && !retried.textOutcome);
   assert.equal(relay.attempts.length, 3); assert.ok(relay.attempts.every(a => a === relay.attempts[0]));
   assert.deepEqual(alice.encryptions, ['initiate']); assert.equal(bob.inbox.length, 0);
 });

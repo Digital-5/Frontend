@@ -209,8 +209,20 @@ test('the safety notice and stopped photo render as distinct rows; the old photo
   expect(screen.getByText('(not sent)')).toBeTruthy();
   expect(screen.queryByHintText('Double tap to retry sending')).toBeNull();
 });
+
+test('reopening a held draft restores the composer without offering send or retry', async () => {
+  jest.mocked(Messenger.getMessages).mockResolvedValue([{ id: 'held', text: 'held draft', isSent: true, timestamp: 1, held: true }]);
+  await openChat();
+  expect(screen.getByDisplayValue('held draft')).toBeTruthy();
+  expect(screen.getByLabelText(`held draft, ${time}, Not sent — awaiting verification`)).toBeTruthy();
+  expect(icon('checkmark')).toBe(false);
+  expect(screen.queryByHintText('Double tap to retry sending')).toBeNull();
+  await tap(screen.getByLabelText('Send message'));
+  expect(Messenger.sendText).not.toHaveBeenCalled();
+});
+
 test.each([
-  [{ held: true }, 'Not sent — awaiting verification'], [{ cancelled: true }, 'Not sent — cancelled'],
+  [{ cancelled: true }, 'Not sent — cancelled'],
   [{ textOutcome: 'delivery uncertain' }, 'delivery uncertain'], [{ textOutcome: 'not sent' }, 'not sent'],
 ] as const)('an unsent or unconfirmed text never gets a checkmark or ordinary retry: %j', async (flags, label) => {
   jest.mocked(Messenger.getMessages).mockResolvedValue([{ id: 'draft', text: 'hello', isSent: true, timestamp: 1, ...flags }]);

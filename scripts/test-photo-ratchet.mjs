@@ -148,6 +148,10 @@ test('an old photo cannot follow a peer to a replacement device; a fresh session
   await alice.messenger.sendText(bob.id, 'new phone only');
   assert.equal(bob.inbox.length, 0, 'replacement received held text before comparison');
   const a = await alice.messenger.compareIdentity(bob.id), b = await bob.messenger.compareIdentity(alice.id);
+  assert.match(a.fingerprint, /^[a-f0-9]{5}( [a-f0-9]{5}){11}$/i);
+  assert.notEqual(a.fingerprint, a.ownFingerprint);
+  assert.equal(a.fingerprint, await bob.messenger.getOwnSafetyNumber());
+  assert.equal(b.fingerprint, await alice.messenger.getOwnSafetyNumber());
   assert.equal(a.fingerprint, b.ownFingerprint);
   assert.equal(b.fingerprint, a.ownFingerprint);
   await alice.messenger.confirmIdentity(a); await bob.messenger.pollMessages();

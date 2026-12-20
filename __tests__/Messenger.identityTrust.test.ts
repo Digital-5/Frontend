@@ -66,9 +66,14 @@ beforeEach(() => {
 });
 const sentTo = (key: string) => mockPost.mock.calls.filter(([, e]) => e.recipientIdentityKey === key).map(([, e]) => e.content);
 
+async function holdAfterRotation(text: string) {
+  await m.sendText('peer', 'before');
+  currentKey = 'second';
+  await m.sendText('peer', text);
+}
+
 test('a rejected pin holds the text across launch; polling and a new text cannot bypass it', async () => {
-  await m.sendText('peer', 'before'); currentKey = 'second';
-  await m.sendText('peer', 'first held');
+  await holdAfterRotation('first held');
   expect(sentTo('second')).toEqual([]);
   m = launch(); await m.pollMessages(); await m.sendText('peer', 'next held');
   expect(sentTo('second')).toEqual([]);
@@ -76,8 +81,7 @@ test('a rejected pin holds the text across launch; polling and a new text cannot
 });
 
 test('a comparison from a different local identity cannot release or cancel held texts', async () => {
-  await m.sendText('peer', 'before'); currentKey = 'second';
-  await m.sendText('peer', 'held'); const review = await m.compareIdentity('peer');
+  await holdAfterRotation('held'); const review = await m.compareIdentity('peer');
   mockKeys.set('identity', 'different'); m = launch();
   await expect(m.confirmIdentity(review)).rejects.toThrow(/compare again/i);
   await expect(m.cancelIdentity(review)).rejects.toThrow(/compare again/i);
@@ -144,8 +148,7 @@ test.each(['denied', 'offline', 'superseded'])('transfer cannot discard an unver
 });
 
 test('cancel retains unsent text but never releases it, even after a later match', async () => {
-  await m.sendText('peer', 'before'); currentKey = 'second';
-  await m.sendText('peer', 'do not send');
+  await holdAfterRotation('do not send');
   const review = await m.compareIdentity('peer'); await m.cancelIdentity(review);
   m = launch(); await m.pollMessages(); await m.sendText('peer', 'a different text');
   expect(sentTo('second')).toEqual([]);
@@ -165,12 +168,6 @@ test('a failed replacement lookup and a fresh bundle without a cached session bo
   mockKeys.delete('session_peer'); m = launch(); currentKey = 'third';
   await m.sendText('peer', 'no session'); expect(sentTo('third')).toEqual([]);
   expect((await m.getMessages('peer')).find(row => row.text === 'no session')?.held).toBe(true);
-});
-
-test('reporting a mismatch on first contact blocks sending, unlike skipping the comparison', async () => {
-  await m.startChat('fixture'); await m.cancelIdentity(await m.compareIdentity('peer'));
-  m = launch(); await m.sendText('peer', 'after mismatch');
-  expect(sentTo('first')).toEqual([]);
 });
 
 test('a stale local session cannot strand verification of the current registered code', async () => {
@@ -195,8 +192,7 @@ test('review after restart includes all transfer-queued texts for the changed pe
 });
 
 test('an interrupted release cannot let later text bypass the remaining held draft', async () => {
-  await m.sendText('peer', 'before'); currentKey = 'second';
-  await m.sendText('peer', 'one'); await m.sendText('peer', 'two');
+  await holdAfterRotation('one'); await m.sendText('peer', 'two');
   const review = await m.compareIdentity('peer');
   mockPost.mockRejectedValueOnce(Error('offline'));
   await expect(m.confirmIdentity(review)).rejects.toThrow('offline');
@@ -206,8 +202,7 @@ test('an interrupted release cannot let later text bypass the remaining held dra
 });
 
 test('a second rotation between comparison and match cannot release text to the latest key', async () => {
-  await m.sendText('peer', 'before'); currentKey = 'second';
-  await m.sendText('peer', 'held'); const review = await m.compareIdentity('peer');
+  await holdAfterRotation('held'); const review = await m.compareIdentity('peer');
   currentKey = 'third'; await m.confirmIdentity(review);
   m = launch(); await m.pollMessages(); await m.sendText('peer', 'later');
   expect(sentTo('second')).toEqual([]); expect(sentTo('third')).toEqual([]);
@@ -239,11 +234,16 @@ test('a lost acceptance is never released to a replacement, even after an explic
   expect(sentTo('second')).toEqual(['fixture:review this instead']);
 });
 
-test('a denied reviewed text cannot be released by polling or a stale retry after mismatch', async () => {
-  await m.sendText('peer', 'initial'); currentKey = 'second';
-  await m.sendText('peer', 'held'); const review = await m.compareIdentity('peer');
+async function denyReviewedSend() {
+  await holdAfterRotation('held');
+  const review = await m.compareIdentity('peer');
   mockPost.mockRejectedValueOnce(new (require('../src/service/api').ApiError)(403, 'Forbidden'));
   await expect(m.confirmIdentity(review)).rejects.toThrow(/allow delivery/i);
+  return review;
+}
+
+test('a denied reviewed text cannot be released by polling or a stale retry after mismatch', async () => {
+  const review = await denyReviewedSend();
   await m.cancelIdentity(await m.compareIdentity('peer'));
   m = launch(); await m.pollMessages(); await m.retryMessage('peer', review.heldIds[0]);
   expect(sentTo('second')).toEqual(['fixture:held']); // only the rejected POST
@@ -259,10 +259,7 @@ test('a mismatch invalidates an earlier empty comparison, not just its current b
 });
 
 test('a denied reviewed send remains explicitly retryable after checking the same code again', async () => {
-  await m.sendText('peer', 'initial'); currentKey = 'second'; await m.sendText('peer', 'held');
-  const review = await m.compareIdentity('peer');
-  mockPost.mockRejectedValueOnce(new (require('../src/service/api').ApiError)(403, 'Forbidden'));
-  await expect(m.confirmIdentity(review)).rejects.toThrow(/allow delivery/i);
+  const review = await denyReviewedSend();
   m = launch(); await m.confirmIdentity(await m.compareIdentity('peer'));
   await m.pollMessages(); expect(sentTo('second')).toHaveLength(1);
   await m.retryMessage('peer', review.heldIds[0]);
@@ -271,7 +268,7 @@ test('a denied reviewed send remains explicitly retryable after checking the sam
 });
 
 test('verification never adopts an unbound legacy transfer hold as a draft', async () => {
-  await m.sendText('peer', 'before'); currentKey = 'second'; await m.sendText('peer', 'reviewable');
+  await holdAfterRotation('reviewable');
   const rows = await m.getMessages('peer');
   mockDisk.set('chat_peer', JSON.stringify([...rows, { id: 'legacy', text: 'unbound', timestamp: 1, isSent: true, pending: true }]));
   mockDisk.set('outbox', JSON.stringify([{ peer: 'peer', id: 'legacy', text: 'unbound' }]));

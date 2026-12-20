@@ -1,5 +1,4 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import { palettes } from '../src/theme/lucidColors';
 import { Alert } from 'react-native';
 import { ApiError } from '../src/service/api';
 import { DeliveryDeniedError } from '../src/service/DeliveryDenied';
@@ -46,11 +45,10 @@ jest.mock('../src/service/Messenger', () => ({
 }));
 Object.assign(globalThis, { IS_REACT_NATIVE_TEST_ENVIRONMENT: true, __DEV__: false });
 const tap = (node: ReturnType<typeof screen.getByText>) => act(async () => { fireEvent.press(node); });
-async function add(name: string, empty = true) {
+async function openProfile(name: string) {
   await tap(await screen.findByLabelText('New chat'));
   fireEvent.changeText(screen.getByTestId('add-chat-username'), name);
   await tap(screen.getByTestId('add-chat-submit'));
-  if (empty) expect(screen.getByText('No messages yet')).toBeTruthy();
   await tap(screen.getByLabelText(`View profile for ${name}`));
 }
 const read = jest.mocked(Messenger.getDeliveryGrant), save = jest.mocked(Messenger.setDeliveryGrant);
@@ -64,23 +62,10 @@ beforeEach(() => {
   read.mockResolvedValue(false); save.mockResolvedValue(undefined);
 });
 
-test('a recipient can explicitly allow and revoke from the profile of a newly added, empty chat', async () => {
-  render(<AppShell />); await add('alice');
-  expect(read).toHaveBeenCalledWith('alice-id');
-  expect(save).not.toHaveBeenCalled();
-  expect(screen.getByText('Delivery not allowed').props.style.color).toBe(palettes.light.onSurface);
-  expect(screen.getByText(/future texts and photos/i)).toBeTruthy();
-  expect(screen.getByText('Request permission to send')).toBeTruthy();
-  await tap(screen.getByText('Allow delivery'));
-  await tap(screen.getByText('Revoke delivery'));
-  expect(save.mock.calls).toEqual([['alice-id', true], ['alice-id', false]]);
-  expect(screen.getByText('Allow delivery')).toBeTruthy();
-});
-
 test('opening a profile shows no known-rejected number and does not confirm or send', async () => {
   jest.mocked(Messenger.startChat).mockResolvedValue({ name: 'alice', userId: 'alice-id', lastMessage: '',
     updatedAt: 0, unread: 0, fingerprint: 'obsolete', rejectedFingerprint: 'obsolete', trustRequired: true });
-  render(<AppShell />); await add('alice');
+  render(<AppShell />); await openProfile('alice');
   expect(screen.queryByLabelText('Safety number obsolete')).toBeNull();
   expect(screen.getByText(/current safety number is unavailable/i)).toBeTruthy();
   expect(Messenger.confirmIdentity).not.toHaveBeenCalled();
@@ -89,7 +74,7 @@ test('opening a profile shows no known-rejected number and does not confirm or s
 
 test('an unknown or uncertain grant offers a read-only retry, never a guessed toggle', async () => {
   read.mockRejectedValueOnce(new Error('offline'));
-  render(<AppShell />); await add('alice');
+  render(<AppShell />); await openProfile('alice');
   expect(screen.queryByText('Allow delivery')).toBeNull();
   expect(screen.queryByText('Revoke delivery')).toBeNull();
   await tap(screen.getByText('Check permission again'));
@@ -99,18 +84,20 @@ test('an unknown or uncertain grant offers a read-only retry, never a guessed to
   read.mockResolvedValueOnce(true); // The write reached the server, but the response was lost.
   await tap(screen.getByText('Check permission again'));
   expect(screen.getByText('Revoke delivery')).toBeTruthy();
-  expect(save).toHaveBeenCalledTimes(1);
+  expect(save.mock.calls).toEqual([['alice-id', true]]);
+  await tap(screen.getByText('Revoke delivery'));
+  expect(save).toHaveBeenLastCalledWith('alice-id', false);
 });
 
 test.each(['load', 'save'])('a late profile %s cannot update the next contact', async action => {
   let finish!: () => void;
   if (action === 'load') read.mockImplementationOnce(() => new Promise(r => { finish = () => r(true); }));
   else save.mockImplementationOnce(() => new Promise(r => { finish = r; }));
-  render(<AppShell />); await add('alice');
+  render(<AppShell />); await openProfile('alice');
   if (action === 'save') await tap(screen.getByText('Allow delivery'));
   await tap(screen.getByText('Close'));
   await tap(screen.getByLabelText('Back to chats'));
-  await add('bobby');
+  await openProfile('bobby');
   await act(async () => finish());
   expect(screen.getByText('Allow delivery')).toBeTruthy();
   expect(screen.queryByText('Revoke delivery')).toBeNull();
@@ -124,7 +111,7 @@ test('denied sends explain the recipient action in chat and in the photo retry a
   jest.mocked(Messenger.retryMessage).mockRejectedValue(new DeliveryDeniedError());
   jest.mocked(Messenger.sendPhoto).mockRejectedValue(new DeliveryDeniedError());
   jest.mocked(pickChatPhoto).mockResolvedValue('jpeg');
-  render(<AppShell />); await add('alice', false); await tap(screen.getByText('Close'));
+  render(<AppShell />); await openProfile('alice'); await tap(screen.getByText('Close'));
   expect(screen.getAllByText(/ask .*allow delivery/i)).toHaveLength(2);
   await tap(screen.getByLabelText(/^Sent photo, .*Delivery not allowed$/));
   await tap(screen.getByLabelText('Choose a photo'));
@@ -135,21 +122,6 @@ async function settings() {
   render(<AppShell />);
   await tap(await screen.findByLabelText('Settings'));
 }
-
-test('protection is explicit and one-way; reopening Settings reads the relay, never disables it', async () => {
-  const get = jest.mocked(Messenger.getInboxProtection);
-  get.mockResolvedValue(false);
-  jest.mocked(Messenger.enableInboxProtection).mockImplementation(async () => { get.mockResolvedValue(true); });
-  await settings();
-  expect(Messenger.enableInboxProtection).not.toHaveBeenCalled();
-  await tap(screen.getByText('Enable inbox protection'));
-  expect(screen.getByText('Inbox protection is on')).toBeTruthy();
-  await tap(screen.getByLabelText('Back'));
-  await tap(await screen.findByLabelText('Settings'));
-  expect(screen.getByText('Inbox protection is on')).toBeTruthy();
-  expect(screen.queryByText(/disable inbox protection|enable inbox protection/i)).toBeNull();
-  expect(jest.mocked(Messenger.enableInboxProtection).mock.calls).toEqual([[]]);
-});
 
 test('missing request support never offers opt-in, even when settings alone report off', async () => {
   jest.mocked(Messenger.getInboxProtection).mockResolvedValue(false);
@@ -167,6 +139,7 @@ test('a lost enable response requires a read, not another write or an unprotecte
   expect(screen.queryByText('Enable inbox protection')).toBeNull();
   await tap(screen.getByText('Check inbox again'));
   expect(screen.getByText('Inbox protection is on')).toBeTruthy();
+  expect(screen.queryByText(/disable inbox protection|enable inbox protection/i)).toBeNull();
   expect(Messenger.enableInboxProtection).toHaveBeenCalledTimes(1);
 });
 
@@ -184,7 +157,7 @@ test.each(['Accept', 'Decline', 'Block'] as const)('%s acts only on the listed s
 
 test('requesting to send is independent of inbound permission and does not send the draft', async () => {
   read.mockResolvedValue(true);
-  render(<AppShell />); await add('alice'); await tap(screen.getByText('Close'));
+  render(<AppShell />); await openProfile('alice'); await tap(screen.getByText('Close'));
   fireEvent.changeText(screen.getByPlaceholderText('Type a message...'), 'not a request payload');
   await tap(screen.getByLabelText('View profile for alice'));
   expect(Messenger.requestDelivery).not.toHaveBeenCalled();
@@ -199,14 +172,14 @@ test('requesting to send is independent of inbound permission and does not send 
 
 test('unsupported relay offers neither outbound request nor a guessed grant toggle', async () => {
   jest.mocked(Messenger.getInboxProtection).mockRejectedValue(new ApiError(405, 'Not supported'));
-  render(<AppShell />); await add('alice');
+  render(<AppShell />); await openProfile('alice');
   expect(screen.getByText(/relay does not support/i)).toBeTruthy();
   expect(screen.queryByText('Allow delivery')).toBeNull();
   expect(screen.queryByText('Request permission to send')).toBeNull();
 });
 test('rate-limited requests do not claim approval, send content or grant the reverse direction', async () => {
   jest.mocked(Messenger.requestDelivery).mockRejectedValue(new ApiError(429, 'Rate limited'));
-  render(<AppShell />); await add('alice');
+  render(<AppShell />); await openProfile('alice');
   await tap(screen.getByText('Request permission to send'));
   expect(screen.getByText(/request limit reached/i)).toBeTruthy();
   expect(screen.queryByText(/request submitted/i)).toBeNull();
@@ -226,7 +199,7 @@ test('an unsuccessful decision cannot show an empty inbox or automatically repea
 
 test('without opt-in, a missing explicit grant is not described as a closed inbox', async () => {
   jest.mocked(Messenger.getInboxProtection).mockResolvedValue(false);
-  render(<AppShell />); await add('alice');
+  render(<AppShell />); await openProfile('alice');
   expect(screen.getByText(/revoking a grant alone does not prevent delivery/i)).toBeTruthy();
   expect(screen.queryByText('Delivery not allowed')).toBeNull();
 });

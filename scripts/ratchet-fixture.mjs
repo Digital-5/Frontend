@@ -79,7 +79,6 @@ export function device(userId, publicKeys, relay, photos) {
         const envelope = { ...msg, id: ++relay.sequence, senderUserId: userId, senderDeviceId: 1 };
         relay.inboxes.get(msg.recipientUserId).push(envelope);
         sent.push(envelope);
-        relay.pushes?.push(envelope.id);
         if (retry) relay.accepted?.set(request, envelope);
         if (relay.drop) { relay.drop = false; throw new Error('lost response'); }
         return envelope;

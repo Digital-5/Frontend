@@ -624,3 +624,104 @@ test('if the session is lost between upload and descriptor preparation, do not e
   expect(mockRelay.sendEnvelope).not.toHaveBeenCalled();
   expect((await messenger.getMessages('peer')).map(m => m.kind ?? m.photo?.state)).toEqual(['cancelled', 'identity-changed']);
 });
+describe('photo delivery denied', () => {
+  const denied = () => new mockRelay.ApiError(403, 'Forbidden');
+  const guidance = /ask .*allow .*profile/i;
+
+  async function restartAndPoll() {
+    messenger = launch();
+    await messenger.pollMessages();
+  }
+
+  async function rejectDescriptor(error: Error) {
+    mockRelay.sendEnvelope.mockRejectedValueOnce(error);
+    const feedback = error instanceof mockRelay.ApiError ? guidance : /could not send photo/i;
+    await expect(messenger.sendPhoto('peer', jpeg)).rejects.toThrow(feedback);
+    const [photo] = await messenger.getMessages('peer');
+    return photo;
+  }
+
+  test('a denied blob upload spends no chain position and waits for an explicit retry after regrant', async () => {
+    mockSecure.delete('session_peer');
+    mockApi.uploadPhoto.mockRejectedValueOnce(denied());
+    await expect(messenger.sendPhoto('peer', jpeg)).rejects.toThrow(guidance);
+    const [photo] = await messenger.getMessages('peer'); expect(photo.photo?.state).toBe('permissionRequired');
+    await restartAndPoll(); expect(mockApi.uploadPhoto).toHaveBeenCalledTimes(1);
+    expect(mockRelay.sendEnvelope).not.toHaveBeenCalled(); expect(mockSecure.has('session_peer')).toBe(false);
+    await messenger.retryPhoto('peer', photo.id);
+    expect(mockRelay.sendEnvelope.mock.calls[0][1].type).toBe('INITIAL');
+    expect((await messenger.getMessages('peer'))[0].photo?.state).toBe('queued');
+  });
+
+  test('retry reuses the denied RATCHET envelope even after an independent send advances the session', async () => {
+    const photo = await rejectDescriptor(denied());
+    const envelope = mockRelay.sendEnvelope.mock.calls[0][1];
+    expect(envelope).toMatchObject({ type: 'RATCHET', recipientIdentityKey: 'peer-key' });
+    messenger = launch(); await messenger.sendText('peer', 'after regrant');
+    expect(mockSecure.get('session_peer')).toBe('start++');
+    await messenger.retryPhoto('peer', photo.id);
+    expect(mockRelay.sendEnvelope).toHaveBeenNthCalledWith(3, 'auth', envelope);
+    expect(mockCrypto.mock.calls.filter(([op]) => op === 'encrypt' || op === 'initiate')).toHaveLength(2);
+    expect(mockApi.uploadPhoto).toHaveBeenCalledTimes(1);
+    expect(mockSecure.get('session_peer')).toBe('start++');
+  });
+
+  test('an expired blocked blob is replaced, not posted, on explicit retry after regrant', async () => {
+    const photo = await rejectDescriptor(denied());
+    mockApi.photoStatus.mockResolvedValue({ ...queued, state: 'EXPIRED' });
+    await messenger.sendText('peer', 'after regrant'); await messenger.retryPhoto('peer', photo.id);
+    const [retried] = await messenger.getMessages('peer');
+    expect(retried.id).toBe(photo.id); expect(retried.photo?.transfer).not.toBe(photo.photo?.transfer);
+    expect(mockApi.uploadPhoto).toHaveBeenCalledTimes(2); expect(mockSecure.get('session_peer')).toBe('start+++');
+    await restartAndPoll(); expect(mockRelay.sendEnvelope).toHaveBeenCalledTimes(3);
+  });
+
+  test('403 stops a superseded, uncertain envelope retry without deleting or rewinding the current session', async () => {
+    const photo = await rejectDescriptor(Error('lost response'));
+    await messenger.retryPhoto('peer', photo.id);
+    mockRelay.sendEnvelope.mockRejectedValueOnce(denied());
+    await restartAndPoll();
+    expect(mockRelay.sendEnvelope).toHaveBeenCalledTimes(3);
+    await restartAndPoll(); expect(mockRelay.sendEnvelope).toHaveBeenCalledTimes(3);
+    await messenger.sendText('peer', 'after'); expect(mockSecure.get('session_peer')).toBe('start+++');
+  });
+
+  test('if the failed bubble write is lost, polling restores a retryable bubble without another POST', async () => {
+    const row = await rejectDescriptor(denied());
+    // Cold-launch snapshot between the durable pause and the subsequent chat-file write.
+    mockDisk.set('chat_peer', [{ ...row, photo: { ...row.photo, state: 'uploading' } }]);
+    await restartAndPoll();
+    expect((await messenger.getMessages('peer'))[0].photo?.state).toBe('permissionRequired');
+    expect(mockRelay.sendEnvelope).toHaveBeenCalledTimes(1);
+  });
+
+  test('a paused POST reconciles a late receipt for an earlier uncertain acceptance, never an unverified one', async () => {
+    const row = await rejectDescriptor(Error('response lost'));
+    mockRelay.sendEnvelope.mockRejectedValueOnce(denied());
+    await restartAndPoll();
+    mockApi.photoStatus.mockResolvedValue({ ...queued, state: 'DELIVERED', receipt: 'wrong' });
+    await restartAndPoll();
+    expect((await messenger.getMessages('peer'))[0].photo?.state).toBe('permissionRequired');
+    mockApi.photoStatus.mockResolvedValue({ ...queued, state: 'DELIVERED', receipt: 'proof-' + row.photo!.transfer });
+    await restartAndPoll();
+    expect((await messenger.getMessages('peer'))[0].photo?.state).toBe('delivered');
+    expect(mockRelay.sendEnvelope).toHaveBeenCalledTimes(2);
+  });
+
+  test('a late proof for the superseded photo must not schedule its denied replacement for replay', async () => {
+    const first = await rejectDescriptor(Error('response lost'));
+    mockRelay.sendEnvelope.mockRejectedValueOnce(denied()); await expect(messenger.retryPhoto('peer', first.id)).rejects.toThrow(guidance);
+    mockApi.photoStatus.mockImplementation(async (_token, transfer) => transfer === first.photo?.transfer
+      ? { ...queued, state: 'DELIVERED', receipt: 'proof-' + first.photo!.transfer } : queued);
+    messenger = launch(); await messenger.retryPhoto('peer', first.id);
+    expect((await messenger.getMessages('peer'))[0].photo?.state).toBe('delivered');
+    mockRelay.sendEnvelope.mockClear(); await messenger.pollMessages(); expect(mockRelay.sendEnvelope).not.toHaveBeenCalled();
+  });
+
+  test('a 403 fetching a photo prekey explains how to request delivery without uploading anything', async () => {
+    mockSecure.delete('session_peer');
+    mockRelay.fetchBundle.mockRejectedValueOnce(denied());
+    await expect(messenger.sendPhoto('peer', jpeg)).rejects.toThrow(guidance);
+    expect(mockApi.uploadPhoto).not.toHaveBeenCalled(); expect(mockRelay.sendEnvelope).not.toHaveBeenCalled();
+  });
+});
