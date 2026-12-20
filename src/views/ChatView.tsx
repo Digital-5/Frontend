@@ -130,6 +130,8 @@ export default function ChatView({
     <KeyboardAvoidingView
       style={styles.container}
       behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      // Edge-to-edge Android leaves a stale offset after the keyboard hides, so only avoid while it is shown.
+      enabled={Platform.OS === 'ios' || keyboardVisible}
       keyboardVerticalOffset={0}
     >
       {/* Messages area — padded so content isn't hidden under overlays */}
