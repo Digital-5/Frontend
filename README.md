@@ -79,7 +79,7 @@ Backend as usual. Push delivery is best effort; messaging also works without it.
 
 Open the updated app on both devices at least once so the recipient advertises support. In a one-to-one chat, choose a photo from the gallery. The sender resizes and re-encodes it as a still JPEG, then encrypts it on-device. Only ciphertext is uploaded: the file key and receipt proof travel in a separate end-to-end encrypted chat message. The sender and recipient do not need to be online at the same time.
 
-“Queued” is not “delivered.” The recipient confirms only after it has verified and saved the picture. If 14 days pass without confirmation, use **Retry sending** on the original bubble while the local photo is still available. This creates a fresh encrypted transfer, not a duplicate chat message. Expiry applies to the server transfer, not local chat history or the next text in the conversation.
+A clock icon (uploading or queued) is not “delivered”; the checkmark appears only after the recipient has verified and saved the picture. If 14 days pass without confirmation, the bubble turns grey with “(not sent – tap to retry)”; tap it while the local photo is still available. This creates a fresh encrypted transfer, not a duplicate chat message. Expiry applies to the server transfer, not local chat history or the next text in the conversation.
 
 If a contact moves to a new phone, old photo jobs stop rather than forwarding an old file key or retrying the photo for the new identity. Check the new safety number in the chat and choose the photo again if you still want to send it. The matching backend must check `X-Recipient-Identity-Key` on blob uploads and `recipientIdentityKey` on descriptor envelopes under its account-transfer lock.
 
