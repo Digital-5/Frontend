@@ -13,6 +13,7 @@ export const LucidColors = {
   surfaceBright:            '#2b2848',   // Header bg (solid fallback)
   surfaceVariant:           '#25223f',   // Glass bg base color (#25223f @ 60%)
   surfaceTint:              '#b6a0ff',
+  glassSurface:             'rgba(37, 34, 63, 0.65)',
 
   // ─── Background ───────────────────────────────────────────────────────────
   background:     '#0e0c20',
@@ -29,6 +30,10 @@ export const LucidColors = {
   onPrimaryFixedVariant:  '#32008a',
   onPrimaryContainer:     '#280072',
   inversePrimary:         '#6834eb',
+  actionGradientStart:   '#b6a0ff',
+  onAction:              '#ffffff',
+  receivedBubble:        '#dedede',
+  onReceivedBubble:      '#000000',
 
   // ─── Secondary (blue) ─────────────────────────────────────────────────────
   secondary:                '#6e9bff',
@@ -66,6 +71,42 @@ export const LucidColors = {
   errorContainer:  '#a70138',
   onError:         '#490013',
   onErrorContainer: '#ffb2b9',
+  errorText:        '#ff8080',
+};
+
+export type ThemeMode = 'light' | 'dark';
+export type ThemeColors = typeof LucidColors;
+
+export const palettes: Record<ThemeMode, ThemeColors> = {
+  dark: LucidColors,
+  light: {
+    ...LucidColors,
+    surface: '#faf8ff',
+    surfaceDim: '#e3def2',
+    surfaceContainerLowest: '#ffffff',
+    surfaceContainerLow: '#f2eefb',
+    surfaceContainer: '#ebe6f8',
+    surfaceContainerHigh: '#e5dff4',
+    surfaceContainerHighest: '#dfd8ef',
+    surfaceBright: '#faf8ff',
+    surfaceVariant: '#e5dff4',
+    surfaceTint: '#6042bc',
+    glassSurface: 'rgba(250, 248, 255, 0.85)',
+    background: '#faf8ff',
+    onBackground: '#211a36',
+    primary: '#6042bc',
+    primaryDim: '#5139a7',
+    primaryFixedDim: '#6042bc',
+    actionGradientStart: '#6a47ca',
+    receivedBubble: '#ebe6f8',
+    onReceivedBubble: '#211a36',
+    onSurface: '#211a36',
+    onSurfaceVariant: '#554d68',
+    outline: '#716982',
+    outlineVariant: '#c9c0dc',
+    error: '#a70138',
+    errorText: '#a70138',
+  },
 };
 
 export default LucidColors;

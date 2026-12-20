@@ -114,6 +114,21 @@ test('does not rename an unknown contact', async () => {
   await expect(Messenger.renameContact('missing', 'Nobody')).rejects.toThrow('Contact not found.');
 });
 
+test('own profile edits are saved locally while the username stays fixed', async () => {
+  await expect(Messenger.getProfile()).resolves.toEqual({ displayName: '', status: '' });
+  await Messenger.updateProfile({ displayName: '  Alice A.  ', status: ' Out hiking ' });
+  await Messenger.updateProfile({ status: 'Back home', username: 'mallory' } as Partial<Messenger.Profile>);
+  await expect(Messenger.getProfile()).resolves.toEqual({ displayName: 'Alice A.', status: 'Back home' });
+  await expect(Messenger.getAccount()).resolves.toMatchObject({ username: 'alice' });
+  expect(storeValues.get('account')).toBe(JSON.stringify({ userId: 'self', username: 'alice' }));
+});
+
+test('rejects profile values that are too long', async () => {
+  await expect(Messenger.updateProfile({ displayName: 'x'.repeat(61) })).rejects.toThrow('display name');
+  await expect(Messenger.updateProfile({ status: 'x'.repeat(141) })).rejects.toThrow('status');
+  await expect(Messenger.getProfile()).resolves.toEqual({ displayName: 'Alice A.', status: 'Back home' });
+});
+
 // --- contacts moving to a new phone ---
 
 type CallArgs = { session?: string; content?: string };
@@ -139,7 +154,7 @@ const initialAware = (op: string, args: CallArgs) =>
 test('a contact who moved to a new phone gets a fresh handshake and a visible notice', async () => {
   await Messenger.startChat('bob123');
   jest.mocked(api.sendEnvelope)
-    .mockRejectedValueOnce(new api.ApiError(409, 'moved', api.IDENTITY_CHANGED))
+    .mockRejectedValueOnce(new api.ApiError(409, 'moved', { code: api.IDENTITY_CHANGED }))
     .mockResolvedValueOnce({} as never);
   jest.mocked(api.fetchBundle).mockResolvedValueOnce({ identityKey: 'new-key' } as never);
   mockCall((op) => (op === 'initiate'
@@ -159,7 +174,7 @@ test('a contact who moved to a new phone gets a fresh handshake and a visible no
 });
 
 test('messages to a contact who is moving stay pending and are sent on a later poll', async () => {
-  jest.mocked(api.sendEnvelope).mockRejectedValueOnce(new api.ApiError(423, 'moving', api.TRANSFER_IN_PROGRESS));
+  jest.mocked(api.sendEnvelope).mockRejectedValueOnce(new api.ApiError(423, 'moving', { code: api.TRANSFER_IN_PROGRESS }));
   const held = async () => (await Messenger.getMessages('peer')).find((m) => m.text === 'later please');
   await expect(Messenger.sendText('peer', 'later please')).resolves.toBeUndefined();
   expect(await held()).toMatchObject({ pending: true });

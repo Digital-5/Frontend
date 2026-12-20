@@ -1,7 +1,8 @@
 import { View, Text, TouchableOpacity, StyleSheet, ImageSourcePropType, Image } from 'react-native';
 import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
-import LucidColors from '../theme/lucidColors';
+import { palettes } from '../theme/lucidColors';
+import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
 
 type ChatHeaderProps = {
@@ -23,16 +24,19 @@ export default function ChatHeader({
   onOpenProfile,
   topInset = 0,
 }: ChatHeaderProps) {
+  const mode = useTheme();
+  const LucidColors = palettes[mode];
+  const styles = useStyles();
   return (
     <BlurView
       intensity={50}
-      tint="dark"
+      tint={mode}
       style={[
         styles.container,
         {
           height: topInset + HEADER_CONTENT_HEIGHT,
           paddingTop: topInset,
-          backgroundColor: 'rgba(37, 34, 63, 0.65)',
+          backgroundColor: LucidColors.glassSurface,
         },
       ]}
     >
@@ -60,7 +64,7 @@ export default function ChatHeader({
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   container: {
     position: 'absolute',
     top: 0,
@@ -111,4 +115,4 @@ const styles = StyleSheet.create({
     fontFamily: LucidFonts.interRegular,
     color: LucidColors.onSurfaceVariant,
   },
-});
+}));
