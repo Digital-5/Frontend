@@ -5,16 +5,17 @@ import ChatOverview from './ChatOverview';
 import SignupView from './SignupView';
 import ChatView from './ChatView';
 import SettingsView from './SettingsView';
+import ProfileView from './ProfileView';
 import { palettes, type ThemeMode } from '../theme/lucidColors';
 import { ThemeContext, useTheme } from '../theme/useTheme';
 import { loadApiUrl, loadThemeMode, POLL_INTERVAL_MS, saveThemeMode } from '../service/config';
 import { errorDetails, errorText } from '../service/errorDetails';
 import { pushAvailable, syncPushToken, watchPush } from '../service/Notifications';
 import * as Messenger from '../service/Messenger';
-import type { Account, ChatMessage, Contact } from '../service/Messenger';
+import type { Account, ChatMessage, Contact, Profile } from '../service/Messenger';
 import type { Chat } from './ChatOverview';
 
-type ViewName = 'chats' | 'chat' | 'settings';
+type ViewName = 'chats' | 'chat' | 'settings' | 'profile';
 
 // How long the chat list marks a contact who moved to a new phone.
 const MOVED_CHIP_MS = 3 * 24 * 60 * 60 * 1000;
@@ -64,6 +65,7 @@ function AppContent({ initialError, onChangeTheme }: {
   const [currentView, setCurrentView] = useState<ViewName>('chats');
   const [selectedChat, setSelectedChat] = useState<Contact | null>(null);
   const [account, setAccount] = useState<Account | null>(null);
+  const [profile, setProfile] = useState<Profile>({ displayName: '', status: '' });
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
@@ -80,12 +82,14 @@ function AppContent({ initialError, onChangeTheme }: {
   }, []);
 
   const refresh = async () => {
-    const [savedAccount, savedContacts] = await Promise.all([
+    const [savedAccount, savedContacts, savedProfile] = await Promise.all([
       Messenger.getAccount(),
       Messenger.getContacts(),
+      Messenger.getProfile(),
     ]);
     setAccount(savedAccount);
     setContacts(savedContacts);
+    setProfile(savedProfile);
   };
 
   useEffect(() => {
@@ -238,6 +242,25 @@ function AppContent({ initialError, onChangeTheme }: {
     );
   }
 
+  if (currentView === 'profile') {
+    return (
+      <ProfileView
+        account={account}
+        profile={profile}
+        avatar={require('../../assets/profile.jpeg')}
+        onBack={() => setCurrentView('chats')}
+        onSave={async (changes) => {
+          try {
+            setProfile(await Messenger.updateProfile(changes));
+          } catch (e) {
+            recordError('Save profile', e);
+            throw e;
+          }
+        }}
+      />
+    );
+  }
+
   return (
     <View style={{ flex: 1, backgroundColor: LucidColors.surface }}>
       {currentView === 'chat' && selectedChat && (
@@ -295,6 +318,7 @@ function AppContent({ initialError, onChangeTheme }: {
             }
           }}
           onOpenSettings={() => setCurrentView('settings')}
+          onOpenProfile={() => setCurrentView('profile')}
         />
       )}
     </View>

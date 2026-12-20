@@ -114,6 +114,21 @@ test('does not rename an unknown contact', async () => {
   await expect(Messenger.renameContact('missing', 'Nobody')).rejects.toThrow('Contact not found.');
 });
 
+test('own profile edits are saved locally while the username stays fixed', async () => {
+  await expect(Messenger.getProfile()).resolves.toEqual({ displayName: '', status: '' });
+  await Messenger.updateProfile({ displayName: '  Alice A.  ', status: ' Out hiking ' });
+  await Messenger.updateProfile({ status: 'Back home', username: 'mallory' } as Partial<Messenger.Profile>);
+  await expect(Messenger.getProfile()).resolves.toEqual({ displayName: 'Alice A.', status: 'Back home' });
+  await expect(Messenger.getAccount()).resolves.toMatchObject({ username: 'alice' });
+  expect(storeValues.get('account')).toBe(JSON.stringify({ userId: 'self', username: 'alice' }));
+});
+
+test('rejects profile values that are too long', async () => {
+  await expect(Messenger.updateProfile({ displayName: 'x'.repeat(61) })).rejects.toThrow('display name');
+  await expect(Messenger.updateProfile({ status: 'x'.repeat(141) })).rejects.toThrow('status');
+  await expect(Messenger.getProfile()).resolves.toEqual({ displayName: 'Alice A.', status: 'Back home' });
+});
+
 // --- contacts moving to a new phone ---
 
 type CallArgs = { session?: string; content?: string };

@@ -54,9 +54,10 @@ type ChatOverviewProps = {
   onChatPress?: (_chat: Chat) => void;
   onAddChat: (_username: string) => Promise<void>;
   onOpenSettings: () => void;
+  onOpenProfile: () => void;
 };
 
-export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSettings }: ChatOverviewProps) {
+export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSettings, onOpenProfile }: ChatOverviewProps) {
   const mode = useTheme();
   const LucidColors = palettes[mode];
   const styles = useStyles();
@@ -225,12 +226,18 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
       >
         <View style={styles.headerInner}>
           <View style={styles.headerLeft}>
-            <View style={styles.headerAvatarWrapper}>
+            <TouchableOpacity
+              accessibilityLabel="My profile"
+              accessibilityRole="button"
+              style={styles.headerAvatarWrapper}
+              activeOpacity={0.7}
+              onPress={onOpenProfile}
+            >
               <Image
                 source={require('../../assets/profile.jpeg')}
                 style={styles.headerAvatar}
               />
-            </View>
+            </TouchableOpacity>
             <Text style={styles.headerTitle}>Chats</Text>
           </View>
           <View style={styles.headerRight}>
