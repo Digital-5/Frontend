@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Animated, Easing, LayoutAnimation, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
-import LucidColors from '../theme/lucidColors';
+import { palettes } from '../theme/lucidColors';
+import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
 
 type Props = {
@@ -20,6 +21,8 @@ const formatDate = (timestamp: number) =>
  * Tapping it reveals the new safety number so it can be compared in person.
  */
 export default function IdentityChangedNotice({ name, fingerprint, timestamp }: Props) {
+  const LucidColors = palettes[useTheme()];
+  const styles = useStyles();
   const [expanded, setExpanded] = useState(false);
   const appear = useRef(new Animated.Value(0)).current;
   const pulse = useRef(new Animated.Value(0)).current;
@@ -109,7 +112,7 @@ export default function IdentityChangedNotice({ name, fingerprint, timestamp }: 
                 <Text style={styles.explainer}>The new safety number is not available yet.</Text>
               )}
               <View style={styles.footer}>
-                <Ionicons name="lock-closed" size={11} color={LucidColors.tertiary} />
+                <Ionicons name="lock-closed" size={11} color={LucidColors.tertiaryText} />
                 <Text style={styles.footerText}>Older messages stay on the old phone</Text>
               </View>
             </View>
@@ -120,7 +123,7 @@ export default function IdentityChangedNotice({ name, fingerprint, timestamp }: 
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   wrapper: {
     alignSelf: 'center',
     width: '92%',
@@ -181,5 +184,5 @@ const styles = StyleSheet.create({
     fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' }),
   },
   footer: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 },
-  footerText: { fontSize: 11, fontFamily: LucidFonts.interRegular, color: LucidColors.tertiary },
-});
+  footerText: { fontSize: 11, fontFamily: LucidFonts.interRegular, color: LucidColors.tertiaryText },
+}));

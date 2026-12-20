@@ -57,6 +57,10 @@ export const LucidColors = {
   onTertiaryContainer:    '#004d57',
   onTertiaryFixed:        '#003840',
   onTertiaryFixedVariant: '#005762',
+  tertiaryText:           '#81ecff',    // Cyan accent for text/icons on surface
+  accentChipStart:        'rgba(126, 81, 255, 0.35)',
+  accentChipEnd:          'rgba(0, 212, 236, 0.25)',
+  accentChipBorder:       'rgba(129, 236, 255, 0.35)',
 
   // ─── On-Surface ───────────────────────────────────────────────────────────
   onSurface:        '#e7e2ff',   // Primary text — NOT pure white
@@ -99,6 +103,10 @@ export const palettes: Record<ThemeMode, ThemeColors> = {
     primaryDim: '#5139a7',
     primaryFixedDim: '#6042bc',
     actionGradientStart: '#6a47ca',
+    tertiaryText: '#005762',
+    accentChipStart: 'rgba(96, 66, 188, 0.12)',
+    accentChipEnd: 'rgba(0, 212, 236, 0.16)',
+    accentChipBorder: 'rgba(0, 87, 98, 0.3)',
     receivedBubble: '#ebe6f8',
     onReceivedBubble: '#211a36',
     onSurface: '#211a36',
