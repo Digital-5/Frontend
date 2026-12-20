@@ -20,9 +20,10 @@ type SignupViewProps = {
   onSubmit?: (_credentials: { username: string }) => void | Promise<void>;
   error?: string;
   onOpenSettings?: () => void;
+  onMoveFromOldPhone?: () => void;
 };
 
-export default function SignupView({ onSubmit, error, onOpenSettings }: SignupViewProps) {
+export default function SignupView({ onSubmit, error, onOpenSettings, onMoveFromOldPhone }: SignupViewProps) {
   const mode = useTheme();
   const LucidColors = palettes[mode];
   const styles = useStyles();
@@ -107,6 +108,18 @@ export default function SignupView({ onSubmit, error, onOpenSettings }: SignupVi
           </LinearGradient>
         </TouchableOpacity>
         {!!error && <Text style={styles.errorText}>{error}</Text>}
+        {onMoveFromOldPhone && (
+          <TouchableOpacity
+            accessibilityRole="button"
+            onPress={onMoveFromOldPhone}
+            disabled={submitting}
+            style={styles.moveButton}
+            activeOpacity={0.7}
+          >
+            <Ionicons name="phone-portrait-outline" size={18} color={LucidColors.primary} />
+            <Text style={styles.moveText}>Already have an account? Move from my old phone</Text>
+          </TouchableOpacity>
+        )}
 
       </View>
     </KeyboardAvoidingView>
@@ -126,6 +139,20 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     height: 40,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  moveButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 10,
+  },
+  moveText: {
+    color: LucidColors.primary,
+    fontFamily: LucidFonts.interSemiBold,
+    fontSize: 14,
+    textAlign: 'center',
+    flexShrink: 1,
   },
   errorText: {
     color: LucidColors.errorText,

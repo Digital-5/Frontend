@@ -34,6 +34,8 @@ jest.mock('../src/views/ChatOverview', () => ({ __esModule: true, default: ({ ch
   require('react').createElement('Text', { onPress: () => onChatPress(chats[0]) }, 'Open chat') }));
 jest.mock('../src/views/SignupView', () => () => null);
 jest.mock('../src/views/SettingsView', () => () => null);
+jest.mock('../src/views/TransferSendView', () => () => null);
+jest.mock('../src/views/TransferReceiveView', () => () => null);
 jest.mock('../src/service/config', () => ({ loadApiUrl: async () => {}, loadThemeMode: jest.fn(), POLL_INTERVAL_MS: 60000 }));
 jest.mock('../src/service/Notifications', () => ({ pushAvailable: false }));
 jest.mock('../src/service/Messenger', () => ({

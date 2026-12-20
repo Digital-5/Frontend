@@ -1,5 +1,6 @@
 import { call } from '../crypto/engine';
 import type { StoredKey } from '../crypto/core';
+import type { PublicKeyUpload } from 'signal-protocol-react-lib';
 import * as api from './api';
 import { DEVICE_ID } from './config';
 import * as Local from './LocalStore';
@@ -69,6 +70,7 @@ const K = {
   archived: (peer: string, i: number) => `sessionold_${peer}_${i}`,
   outbox: 'outbox',
   profile: 'profile',
+  pendingTransfer: 'pendingTransfer',
   chat: (peer: string) => `chat_${peer}`,
 };
 
@@ -141,17 +143,23 @@ const saveKeys = async (keys: StoredKey[], name: (id: number) => string) => {
   for (const k of keys) await Store.saveValue(name(k.id), k.value);
 };
 
-// Generates all key material, saves it locally, and only then registers the public half.
-export async function register(username: string): Promise<Account> {
+// Generates all key material and saves the private half locally.
+async function createKeys() {
   const keys = await call('register', { oneTimeCount: ONE_TIME_TARGET });
-
   await Store.saveValue(K.identity, keys.identity);
   await Store.saveValue(K.signed(keys.signedPreKey.id), keys.signedPreKey.value);
   await Store.saveValue(K.kem(keys.lastResort.id), keys.lastResort.value);
   await saveKeys(keys.oneTimePreKeys, K.otk);
   await saveKeys(keys.oneTimeKemPreKeys, K.kem);
   await Local.write(K.counters, { ec: 2 + ONE_TIME_TARGET, kem: 2 + ONE_TIME_TARGET } satisfies Counters);
+  return keys;
+}
 
+// Saves the keys locally first and only then registers the public half.
+export async function register(username: string): Promise<Account> {
+  // These keys replace any half-finished move from an old phone.
+  await Local.write(K.pendingTransfer, null);
+  const keys = await createKeys();
   const userId = await api.register(username, keys.upload);
   const account = { userId, username };
   await Store.saveValue(K.account, JSON.stringify(account));
@@ -964,4 +972,164 @@ async function replenish(): Promise<void> {
   await saveKeys(keys.oneTimeKemPreKeys, K.kem);
   await Local.write(K.counters, { ec: counters.ec + ecMissing, kem: counters.kem + kemMissing });
   await api.uploadOneTimes(token, keys.upload);
+}
+// --- moving the account to a new phone ---------------------------------------------------------
+// New phone: generates keys and shows its public identity key as a QR code, then polls
+// /account/transfer/complete. Old phone: scans the code, locks the account, fetches the last
+// messages, signs the approval with its identity key and waits until the new phone took over.
+
+const TRANSFER_QR_PREFIX = 'd5-transfer:1:';
+const TRANSFER_CONTEXT = 'D5-ACCOUNT-TRANSFER-v1';
+const DRAIN_ROUNDS = 3;
+
+type PendingTransfer = { identity: string; upload: PublicKeyUpload };
+
+/** What the new phone shows: the QR payload and a safety code to compare on both screens. */
+export type TransferOffer = { qr: string; identityKey: string; safetyCode: string };
+
+/** First four fingerprint groups: easy to compare by eye, enough to catch a wrong scan. */
+const safetyCodeOf = async (identityKey: string) =>
+  (await call('bundlePeer', { identityKey })).fingerprint.split(' ').slice(0, 4).join(' ');
+
+/** Returns the new phone's identity key from a scanned QR code, or null if it isn't one of ours. */
+export function parseTransferQr(data: string): string | null {
+  if (!data.startsWith(TRANSFER_QR_PREFIX)) return null;
+  const key = data.slice(TRANSFER_QR_PREFIX.length);
+  // EncodeEC: 33 bytes (0x05 prefix) in canonical base64, i.e. 44 characters without padding.
+  return /^B[A-Za-z0-9+/]{43}$/.test(key) ? key : null;
+}
+
+/** Old phone: validates a scanned key and computes the safety code to compare with the new phone. */
+export async function describeTransferKey(identityKey: string): Promise<{ safetyCode: string }> {
+  return { safetyCode: await safetyCodeOf(identityKey) };
+}
+
+/** New phone: creates (or resumes) the keys it will take the account over with. */
+export async function startReceivingTransfer(): Promise<TransferOffer> {
+  if (await getAccount()) throw new Error('This phone already has an account.');
+  let pending = await Local.read<PendingTransfer | null>(K.pendingTransfer, null);
+  if (!pending) {
+    const keys = await createKeys();
+    pending = { identity: keys.identity, upload: keys.upload };
+    await Local.write(K.pendingTransfer, pending);
+  }
+  const identityKey = pending.upload.identityKey;
+  return { qr: TRANSFER_QR_PREFIX + identityKey, identityKey, safetyCode: await safetyCodeOf(identityKey) };
+}
+
+/** New phone: takes over the account once the old phone approved it; null while still waiting. */
+export async function completeReceivingTransfer(): Promise<Account | null> {
+  const pending = await Local.read<PendingTransfer | null>(K.pendingTransfer, null);
+  if (!pending) throw new Error('No transfer in progress.');
+  let moved: { userId: string; username: string };
+  try {
+    moved = await api.completeTransfer(pending.upload);
+  } catch (e) {
+    if (e instanceof api.ApiError && e.status === 404) return null;
+    throw e;
+  }
+  const account = { userId: moved.userId, username: moved.username };
+  await Store.saveValue(K.account, JSON.stringify(account));
+  await Local.write(K.pendingTransfer, null);
+  identityCache = pending.identity;
+  accountCache = account;
+  tokenCache = null;
+  notify();
+  return account;
+}
+
+/** New phone: gives up waiting. The generated keys are simply replaced by the next attempt. */
+export async function cancelReceivingTransfer(): Promise<void> {
+  await Local.write(K.pendingTransfer, null);
+}
+
+export type TransferStep = 'locking' | 'fetching' | 'approving';
+
+/**
+ * Old phone: locks the account, fetches every waiting message and approves `newIdentityKey`.
+ * Returns when the approval expires; the new phone has to complete before then.
+ * On any failure the transfer is cancelled and the account unlocked again.
+ */
+export async function approveTransfer(
+  newIdentityKey: string,
+  onStep: (step: TransferStep) => void = () => {},
+): Promise<{ expiresAt: number }> {
+  const account = await getAccount();
+  if (!account) throw new Error('Not registered');
+  onStep('locking');
+  const token = await authToken();
+  const challenge = await api.transferChallenge(token);
+  try {
+    onStep('fetching');
+    await drainInbox(token);
+    onStep('approving');
+    const payload = [TRANSFER_CONTEXT, account.userId, challenge.transferId, challenge.nonce, newIdentityKey].join('\n');
+    const signature = await call('signTransfer', { identity: await getIdentity(), payload });
+    await api.approveTransfer(token, { transferId: challenge.transferId, newIdentityKey, signature });
+  } catch (e) {
+    await api.cancelTransfer(token).catch(() => undefined);
+    throw e;
+  }
+  return { expiresAt: challenge.expiresAt };
+}
+
+// The server only approves with an empty queue. Messages that still can't be decrypted after a
+// few rounds never will be (the next phone can't either), so they are acknowledged and dropped.
+async function drainInbox(token: string) {
+  for (let round = 1; ; round++) {
+    // Sending is locked now; failures here only concern our own outgoing photos.
+    await pollMessages().catch((e: unknown) => console.warn('Polling before the transfer failed', e));
+    const left = await api.pendingEnvelopes(token);
+    if (left.length === 0) return;
+    if (round >= DRAIN_ROUNDS) {
+      for (const envelope of left) await api.acknowledge(token, envelope.id);
+      return;
+    }
+  }
+}
+
+/** Old phone: aborts an approved transfer that the new phone hasn't completed yet. */
+export async function cancelTransfer(): Promise<void> {
+  await api.cancelTransfer(await authToken());
+}
+
+/**
+ * Old phone, after approving: 'moved' once the new phone took over (our keys stop working),
+ * 'expired' if it never did (nothing changed), otherwise 'waiting'.
+ */
+export async function transferState(expiresAt: number): Promise<'waiting' | 'moved' | 'expired'> {
+  try {
+    await api.accountStatus(await authToken());
+  } catch (e) {
+    // The server rejects our signature once it holds the new phone's identity key.
+    if (e instanceof api.ApiError && (e.status === 400 || e.status === 401)) return 'moved';
+    throw e;
+  }
+  return Date.now() > expiresAt ? 'expired' : 'waiting';
+}
+
+/** Old phone, after the move: deletes the account, its keys, sessions, chats and contacts. */
+export async function forgetMovedAccount(): Promise<void> {
+  // Without an account, polling stops before touching any of the data deleted below.
+  await Store.deleteValue(K.account);
+  accountCache = null;
+  tokenCache = null;
+  notify();
+  await exclusive(async () => {
+    const contacts = await loadContacts().catch((): Contact[] => []);
+    const counters = await Local.read<Counters>(K.counters, { ec: 2 + ONE_TIME_TARGET, kem: 2 + ONE_TIME_TARGET })
+      .catch(() => ({ ec: 2 + ONE_TIME_TARGET, kem: 2 + ONE_TIME_TARGET }));
+    const secrets = [K.identity, K.signed(1), K.kem(1)];
+    for (let id = 2; id < counters.ec; id++) secrets.push(K.otk(id));
+    for (let id = 2; id < counters.kem; id++) secrets.push(K.kem(id));
+    for (const { userId } of contacts) {
+      secrets.push(K.session(userId), K.crossed(userId));
+      for (let i = 0; i < ARCHIVED_SESSIONS; i++) secrets.push(K.archived(userId, i));
+    }
+    for (const key of secrets) await Store.deleteValue(key);
+    await Local.wipe();
+    identityCache = null;
+    sessionCache.clear();
+  });
+  notify();
 }
