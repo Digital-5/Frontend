@@ -28,6 +28,7 @@ import {
   Inter_700Bold,
 } from '@expo-google-fonts/inter';
 import AppShell from './src/views/AppShell';
+import CryptoHost from './src/crypto/CryptoHost';
 
 
 // Prevent the splash screen from auto-hiding until fonts are ready
@@ -68,13 +69,15 @@ export default function App() {
     }
   }, [fontsLoaded, onLayoutRootView]);
 
-  if (!fontsLoaded) {
-    return null;
-  }
-
+  // The crypto engine starts immediately so it is warm before the first screen needs it.
   return (
-    <SafeAreaProvider>
-      <AppShell />
-    </SafeAreaProvider>
+    <>
+      <CryptoHost />
+      {fontsLoaded && (
+        <SafeAreaProvider>
+          <AppShell />
+        </SafeAreaProvider>
+      )}
+    </>
   );
 }

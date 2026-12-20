@@ -12,12 +12,14 @@ type Props = {
   lastError: string;
   onClearError: () => void;
   onBack: () => void;
+  notifications?: { enabled: boolean; error: string; onEnable: () => Promise<void> };
 };
 
-export default function SettingsView({ account, lastError, onClearError, onBack }: Props) {
+export default function SettingsView({ account, lastError, onClearError, onBack, notifications }: Props) {
   const insets = useSafeAreaInsets();
   const [url, setUrl] = useState(getApiUrl());
   const [saved, setSaved] = useState(false);
+  const [enabling, setEnabling] = useState(false);
 
   const save = async (value: string) => {
     try {
@@ -45,9 +47,35 @@ export default function SettingsView({ account, lastError, onClearError, onBack 
             <Text style={styles.sectionLabel}>Account</Text>
             <View style={styles.card}>
               <Text style={styles.rowLabel}>Username</Text>
-              <Text style={styles.rowValue}>{account.username}</Text>
-              <Text style={[styles.rowLabel, styles.rowGap]}>User ID</Text>
-              <Text selectable style={styles.rowValueSmall}>{account.userId}</Text>
+              <Text selectable style={styles.rowValue}>{account.username}</Text>
+            </View>
+          </>
+        )}
+
+        {notifications && (
+          <>
+            <Text style={styles.sectionLabel}>Notifications</Text>
+            <View style={styles.card}>
+              <Text style={styles.rowValueSmall}>Alerts never show the sender or message text.</Text>
+              {notifications.enabled && !notifications.error ? (
+                <Text style={[styles.rowLabel, styles.rowGap]}>Enabled on this device</Text>
+              ) : (
+                <TouchableOpacity
+                  style={[styles.secondaryBtn, styles.rowGap]}
+                  disabled={enabling}
+                  onPress={async () => {
+                    setEnabling(true);
+                    try {
+                      await notifications.onEnable();
+                    } finally {
+                      setEnabling(false);
+                    }
+                  }}
+                >
+                  <Text style={styles.secondaryText}>{enabling ? 'Enabling...' : 'Enable notifications'}</Text>
+                </TouchableOpacity>
+              )}
+              {!!notifications.error && <Text style={[styles.rowValueSmall, styles.error]}>{notifications.error}</Text>}
             </View>
           </>
         )}

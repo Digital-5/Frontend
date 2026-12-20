@@ -28,7 +28,6 @@ export interface Chat {
   timestamp: string;
   avatar: ImageSourcePropType;
   unreadCount: number;
-  isOnline: boolean;
 }
 
 // TODO: Status-Funktion — kann später reaktiviert werden
@@ -46,25 +45,24 @@ export interface Chat {
 // ];
 
 const HEADER_CONTENT_HEIGHT = 64;
-const BOTTOM_NAV_CONTENT_HEIGHT = 72;
 
 type ChatOverviewProps = {
   chats: Chat[];
   onChatPress?: (_chat: Chat) => void;
-  onAddChat: (_userId: string, _name: string) => void;
+  onAddChat: (_username: string) => Promise<void>;
   onOpenSettings: () => void;
 };
 
 export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSettings }: ChatOverviewProps) {
   const insets = useSafeAreaInsets();
   const HEADER_HEIGHT = insets.top + HEADER_CONTENT_HEIGHT;
-  const BOTTOM_NAV_HEIGHT = insets.bottom + BOTTOM_NAV_CONTENT_HEIGHT;
 
   const [searchText, setSearchText] = useState('');
   const [showAddChat, setShowAddChat] = useState(false);
 
+  const query = searchText.trim().toLowerCase();
   const filteredChats = chats.filter((chat) =>
-    chat.name.toLowerCase().includes(searchText.toLowerCase())
+    chat.name.toLowerCase().includes(query) || chat.username.toLowerCase().includes(query)
   );
 
   const sortedChats = [...filteredChats].sort((a, b) => {
@@ -131,15 +129,8 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
       onPress={() => handleChatPress(item)}
       activeOpacity={0.7}
     >
-      {/* Avatar with optional online halo */}
       <View style={styles.avatarContainer}>
-        {item.isOnline ? (
-          <View style={styles.onlineHalo}>
-            <Image source={item.avatar} style={styles.avatar} />
-          </View>
-        ) : (
-          <Image source={item.avatar} style={styles.avatarNoHalo} />
-        )}
+        <Image source={item.avatar} style={styles.avatarNoHalo} />
       </View>
 
       {/* Chat info */}
@@ -176,7 +167,7 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
 
   const renderEmptyList = () => (
     <View style={styles.emptyContainer}>
-      <Text style={styles.emptyText}>No chats yet</Text>
+      <Text style={styles.emptyText}>{query ? 'No matching chats' : 'No chats yet'}</Text>
       <Text style={styles.emptySubtext}>
         {searchText ? 'Try a different search term' : 'Start a new conversation'}
       </Text>
@@ -190,11 +181,12 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
         data={sortedChats}
         renderItem={renderChatItem}
         keyExtractor={(item) => item.uuid}
-        ListHeaderComponent={renderListHeader}
+        ListHeaderComponent={renderListHeader()}
+        keyboardShouldPersistTaps="handled"
         ListEmptyComponent={renderEmptyList}
         contentContainerStyle={{
           paddingTop: HEADER_HEIGHT + 12,
-          paddingBottom: BOTTOM_NAV_HEIGHT + 16,
+          paddingBottom: insets.bottom + 92,
         }}
         showsVerticalScrollIndicator={false}
       />
@@ -219,12 +211,11 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
                 source={require('../../assets/profile.jpeg')}
                 style={styles.headerAvatar}
               />
-              <View style={styles.headerAvatarOnline} />
             </View>
             <Text style={styles.headerTitle}>Chats</Text>
           </View>
           <View style={styles.headerRight}>
-            <TouchableOpacity style={styles.headerIconBtn} activeOpacity={0.7} onPress={onOpenSettings}>
+            <TouchableOpacity accessibilityLabel="Settings" style={styles.headerIconBtn} activeOpacity={0.7} onPress={onOpenSettings}>
               <Ionicons name="settings-outline" size={22} color={LucidColors.onSurfaceVariant} />
             </TouchableOpacity>
           </View>
@@ -233,7 +224,8 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
 
       {/* ── FAB ──────────────────────────────────────────────────────────── */}
       <TouchableOpacity
-        style={[styles.fabWrapper, { bottom: BOTTOM_NAV_HEIGHT + 16 }]}
+        accessibilityLabel="New chat"
+        style={[styles.fabWrapper, { bottom: insets.bottom + 16 }]}
         onPress={() => setShowAddChat(true)}
         activeOpacity={0.85}
       >
@@ -246,37 +238,6 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
           <Icon name="chat-plus-outline" size={26} color="#fff" />
         </LinearGradient>
       </TouchableOpacity>
-
-      {/* ── Glassmorphism Bottom Navigation ──────────────────────────────── */}
-      <BlurView
-        intensity={50}
-        tint="dark"
-        style={[
-          styles.bottomNav,
-          {
-            height: BOTTOM_NAV_HEIGHT,
-            paddingBottom: insets.bottom,
-            backgroundColor: 'rgba(37, 34, 63, 0.65)',
-          },
-        ]}
-      >
-        <View style={styles.bottomNavInner}>
-          {/* Chats — active */}
-          <LinearGradient
-            colors={[LucidColors.primary, LucidColors.primaryDim]}
-            start={{ x: 0, y: 0 }}
-            end={{ x: 1, y: 1 }}
-            style={styles.navTabActive}
-          >
-            <Ionicons name="chatbubble" size={22} color="#fff" />
-          </LinearGradient>
-
-          {/* Settings */}
-          <TouchableOpacity style={styles.navTab} activeOpacity={0.7} onPress={onOpenSettings}>
-            <Ionicons name="settings-outline" size={24} color={LucidColors.onSurfaceVariant} />
-          </TouchableOpacity>
-        </View>
-      </BlurView>
 
       {/* ── Add Chat Modal ────────────────────────────────────────────────── */}
       <Modal
@@ -292,12 +253,6 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
 }
 
 const styles = StyleSheet.create({
-  myId: {
-    color: LucidColors.onSurfaceVariant,
-    fontSize: 12,
-    marginBottom: 10,
-    paddingHorizontal: 4,
-  },
   container: {
     flex: 1,
     backgroundColor: LucidColors.surface,
@@ -390,18 +345,6 @@ const styles = StyleSheet.create({
   },
   avatarContainer: {
     flexShrink: 0,
-  },
-  onlineHalo: {
-    padding: 2,
-    borderRadius: 9999,
-    backgroundColor: LucidColors.tertiary,
-  },
-  avatar: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    borderWidth: 2,
-    borderColor: LucidColors.surfaceDim,
   },
   avatarNoHalo: {
     width: 56,
@@ -510,17 +453,6 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: LucidColors.primary,
   },
-  headerAvatarOnline: {
-    position: 'absolute',
-    bottom: 0,
-    right: 0,
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    backgroundColor: LucidColors.tertiary,
-    borderWidth: 2,
-    borderColor: LucidColors.surfaceDim,
-  },
   headerTitle: {
     fontSize: 24,
     fontFamily: LucidFonts.manropeSemiBold,
@@ -557,35 +489,5 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.45,
     shadowRadius: 12,
     elevation: 10,
-  },
-
-  // ── Bottom navigation ─────────────────────────────────────────────────────
-  bottomNav: {
-    position: 'absolute',
-    bottom: 0,
-    left: 0,
-    right: 0,
-    zIndex: 10,
-  },
-  bottomNavInner: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-around',
-    paddingHorizontal: 24,
-  },
-  navTabActive: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  navTab: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
 });

@@ -1,7 +1,9 @@
 import { useState, useEffect, useRef } from 'react';
 import {
   FlatList,
+  ActivityIndicator,
   KeyboardAvoidingView,
+  Modal,
   StyleSheet,
   Text,
   TextInput,
@@ -26,21 +28,23 @@ const INPUT_BAR_CONTENT_HEIGHT = 68;
 type ChatViewProps = {
   chatPartnerName?: string;
   profilePicture?: ImageSourcePropType;
-  onBack?: () => void;
-  peerUserId: string;
+  onBack: () => void;
+  username?: string;
   messages: ChatMessage[];
-  onSend: (_text: string) => Promise<void>;
-  onPoll: () => Promise<void>;
+  loadingMessages: boolean;
+  onSend: (_text: string) => void;
+  onRename: (_name: string) => Promise<void>;
 };
 
 export default function ChatView({
   chatPartnerName = 'Chat',
   profilePicture,
   onBack,
-  peerUserId,
+  username,
   messages,
+  loadingMessages,
   onSend,
-  onPoll,
+  onRename,
 }: ChatViewProps) {
   const insets = useSafeAreaInsets();
   const HEADER_HEIGHT = insets.top + HEADER_CONTENT_HEIGHT;
@@ -48,10 +52,11 @@ export default function ChatView({
 
   const [message, setMessage] = useState('');
   const [keyboardVisible, setKeyboardVisible] = useState(false);
-  const [sending, setSending] = useState(false);
   const flatListRef = useRef<FlatList<ChatMessage>>(null);
-  const pollRef = useRef(onPoll);
-  pollRef.current = onPoll;
+  const [renaming, setRenaming] = useState(false);
+  const [alias, setAlias] = useState('');
+  const [renameError, setRenameError] = useState('');
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     const show = Keyboard.addListener('keyboardDidShow', () => setKeyboardVisible(true));
@@ -62,22 +67,25 @@ export default function ChatView({
     };
   }, []);
 
-  useEffect(() => {
-    void pollRef.current().catch(() => undefined);
-  }, [peerUserId]);
-
-  const handleSend = async () => {
-    const text = message.trim();
-    if (!text || sending) return;
-    setSending(true);
+  const saveName = async () => {
+    if (!alias.trim() || saving) return;
+    setSaving(true);
+    setRenameError('');
     try {
-      await onSend(text);
-      setMessage('');
-    } catch {
-      // The parent displays the transport error; keep the draft available for retry.
+      await onRename(alias);
+      setRenaming(false);
+    } catch (e) {
+      setRenameError(e instanceof Error ? e.message : String(e));
     } finally {
-      setSending(false);
+      setSaving(false);
     }
+  };
+
+  const handleSend = () => {
+    const text = message.trim();
+    if (!text) return;
+    setMessage('');
+    onSend(text);
   };
 
   return (
@@ -101,11 +109,10 @@ export default function ChatView({
           data={messages}
           onContentSizeChange={() => flatListRef.current?.scrollToEnd({ animated: true })}
           ref={flatListRef}
-          renderItem={({ item, index }) => {
+          renderItem={({ item }) => {
             if (item.isSent) {
               return (
                 <View
-                  key={index}
                   style={{
                     backgroundColor: '#0078fe',
                     padding: 10,
@@ -115,6 +122,7 @@ export default function ChatView({
                     marginRight: '5%',
                     maxWidth: '75%',
                     alignSelf: 'flex-end',
+                    opacity: item.pending ? 0.6 : 1,
                   }}
                 >
                   <Text style={{ fontSize: 16, color: '#fff' }}>{item.text}{item.failed ? ' (not sent)' : ''}</Text>
@@ -125,7 +133,6 @@ export default function ChatView({
             } else {
               return (
                 <View
-                  key={index}
                   style={{
                     backgroundColor: '#dedede',
                     padding: 10,
@@ -143,12 +150,13 @@ export default function ChatView({
               );
             }
           }}
-          keyExtractor={(_item, index) => index.toString()}
+          keyExtractor={(item) => item.id}
         />
       
 
         {/* Placeholder empty-state */}
-        {messages.length === 0 && (
+        {loadingMessages && <ActivityIndicator color={LucidColors.primary} />}
+        {!loadingMessages && messages.length === 0 && (
           <View style={styles.emptyMessages}>
             <Text style={styles.emptyText}>No messages yet</Text>
             <Text style={styles.emptySubtext}>Send a message to start the conversation</Text>
@@ -160,10 +168,42 @@ export default function ChatView({
       <ChatHeader
         profilePicture={profilePicture ?? require('../../assets/profile.jpeg')}
         chatPartnerName={chatPartnerName}
-        onlineStatus="online"
-        onBack={onBack ?? (() => {})}
+        username={username}
+        onBack={onBack}
+        onRename={() => {
+          setAlias(chatPartnerName);
+          setRenameError('');
+          setRenaming(true);
+        }}
         topInset={insets.top}
       />
+      <Modal visible={renaming} transparent animationType="fade" onRequestClose={() => !saving && setRenaming(false)}>
+        <KeyboardAvoidingView style={styles.renameOverlay} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+          <View style={styles.renameCard}>
+            <Text style={styles.emptyText}>Rename contact</Text>
+            <Text style={styles.emptySubtext}>Only you will see this name.</Text>
+            <TextInput
+              accessibilityLabel="Contact name"
+              autoFocus
+              editable={!saving}
+              maxLength={60}
+              value={alias}
+              onChangeText={setAlias}
+              onSubmitEditing={() => void saveName()}
+              style={styles.renameInput}
+            />
+            {!!renameError && <Text style={styles.renameError}>{renameError}</Text>}
+            <View style={styles.renameActions}>
+              <TouchableOpacity disabled={saving} onPress={() => setRenaming(false)}>
+                <Text style={styles.emptySubtext}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity disabled={saving || !alias.trim()} onPress={() => void saveName()}>
+                <Text style={[styles.renameSave, !alias.trim() && { opacity: 0.5 }]}>{saving ? 'Saving...' : 'Save'}</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
 
       {/* ── Glass Input Bar ───────────────────────────────────────────────── */}
       <BlurView
@@ -172,7 +212,7 @@ export default function ChatView({
         style={[
           styles.inputBar,
           {
-            height: INPUT_BAR_HEIGHT,
+            height: keyboardVisible ? INPUT_BAR_CONTENT_HEIGHT + 8 : INPUT_BAR_HEIGHT,
             paddingBottom: keyboardVisible ? 8 : insets.bottom + 8,
             backgroundColor: 'rgba(37, 34, 63, 0.65)',
           },
@@ -188,7 +228,7 @@ export default function ChatView({
             multiline
             maxLength={2000}
           />
-          <TouchableOpacity onPress={() => void handleSend()} activeOpacity={0.85} disabled={!message.trim() || sending}>
+          <TouchableOpacity accessibilityLabel="Send message" onPress={handleSend} activeOpacity={0.85} disabled={!message.trim()}>
             <LinearGradient
               colors={
                 message.trim()
@@ -209,6 +249,12 @@ export default function ChatView({
 }
 
 const styles = StyleSheet.create({
+  renameOverlay: { flex: 1, justifyContent: 'center', padding: 24, backgroundColor: 'rgba(0, 0, 0, 0.55)' },
+  renameCard: { padding: 20, gap: 12, borderRadius: 16, backgroundColor: LucidColors.surfaceContainerLow },
+  renameInput: { padding: 12, borderRadius: 8, backgroundColor: LucidColors.surfaceContainerHigh, color: LucidColors.onSurface },
+  renameActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 24, paddingTop: 8 },
+  renameSave: { color: LucidColors.primary, fontFamily: LucidFonts.interSemiBold },
+  renameError: { color: '#ff8080' },
 
   rightArrow: {
   position: "absolute",

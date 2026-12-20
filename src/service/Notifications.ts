@@ -1,19 +1,48 @@
-import * as Notifications from 'expo-notifications';
+import Constants, { ExecutionEnvironment } from 'expo-constants';
+import { Platform } from 'react-native';
+import { registerPushToken } from './Messenger';
 
-export async function requestUserPermission() {
-  const { status } = await Notifications.requestPermissionsAsync();
-  
-  if (status === 'granted') {
-    //Get Expo Push Token for Push Notifications
-    const token = (await Notifications.getExpoPushTokenAsync()).data;
-    console.log('Push Token:', token);
-    //send token to server or store it securely
-    return token;
-  } 
+export const pushAvailable = Platform.OS === 'android'
+  && Constants.executionEnvironment !== ExecutionEnvironment.StoreClient
+  && Constants.expoConfig?.extra?.pushConfigured === true;
 
-  /*
-  Token kann nun an den Server gesendet und dort gespeichert werden, um Push-Benachrichtigungen zu ermöglichen.
-  Token sollte noch verschlüsselt werden, bevor er an den Server gesendet wird.
-  */
+const CHANNEL = 'messages';
+
+export async function syncPushToken(requestPermission = false): Promise<boolean> {
+  if (!pushAvailable) return false;
+  const notifications = await import('expo-notifications');
+  await notifications.setNotificationChannelAsync(CHANNEL, {
+    name: 'Messages',
+    importance: notifications.AndroidImportance.DEFAULT,
+    lockscreenVisibility: notifications.AndroidNotificationVisibility.PRIVATE,
+  });
+  const permission = await notifications.getPermissionsAsync();
+  if (!permission.granted) {
+    if (!requestPermission || !(await notifications.requestPermissionsAsync()).granted) return false;
+  }
+  const token = await notifications.getDevicePushTokenAsync();
+  if (token.type !== 'android' || typeof token.data !== 'string' || !token.data) {
+    throw new Error('Could not get a Firebase device token.');
+  }
+  await registerPushToken(token.data);
+  return true;
 }
 
+export async function watchPush(onMessage: () => void, onError: (error: unknown) => void) {
+  const notifications = await import('expo-notifications');
+  const refresh = notifications.addPushTokenListener((token) => {
+    if (token.type === 'android' && typeof token.data === 'string') {
+      const deviceToken = token.data;
+      void notifications.getPermissionsAsync().then(async (permission) => {
+        if (permission.granted) await registerPushToken(deviceToken);
+      }).catch(onError);
+    }
+  });
+  const received = notifications.addNotificationReceivedListener(onMessage);
+  const opened = notifications.addNotificationResponseReceivedListener(onMessage);
+  return () => {
+    refresh.remove();
+    received.remove();
+    opened.remove();
+  };
+}

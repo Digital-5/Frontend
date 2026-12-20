@@ -1,34 +1,8 @@
-import {
-  createAuthToken,
-  decrypt,
-  deserializeIdentity,
-  deserializeKemPreKey,
-  deserializeMessage,
-  deserializeOneTimePreKey,
-  deserializeSession,
-  deserializeSignedPreKey,
-  encrypt,
-  fingerprint,
-  generateIdentity,
-  generateLastResortKemPreKey,
-  generateOneTimeKemPreKeys,
-  generateOneTimePreKeys,
-  generateSignedPreKey,
-  isInitialMessage,
-  messageType,
-  pqxdhInitiate,
-  pqxdhRespond,
-  serializeIdentity,
-  serializeKemPreKey,
-  serializeMessage,
-  serializeOneTimePreKey,
-  serializeSession,
-  serializeSignedPreKey,
-  toPublicUpload,
-} from 'signal-protocol-react-lib';
-import type { Identity, Session } from 'signal-protocol-react-lib';
+import { call } from '../crypto/engine';
+import type { StoredKey } from '../crypto/core';
 import * as api from './api';
 import { DEVICE_ID } from './config';
+import * as Local from './LocalStore';
 import * as Store from './StoreKeys';
 
 const ONE_TIME_TARGET = 10;
@@ -41,6 +15,7 @@ export type Account = { userId: string; username: string };
 export type Contact = {
   userId: string;
   name: string;
+  username?: string;
   fingerprint?: string;
   lastMessage: string;
   updatedAt: number;
@@ -52,15 +27,14 @@ export type ChatMessage = {
   text: string;
   isSent: boolean;
   timestamp: number;
+  pending?: boolean;
   failed?: boolean;
 };
 
 type Counters = { ec: number; kem: number };
 
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
-
-// SecureStore key names (only [A-Za-z0-9._-] allowed).
+// SecureStore keys (only [A-Za-z0-9._-] allowed) hold private key material.
+// Chats, contacts and bookkeeping live in the faster LocalStore.
 const K = {
   account: 'account',
   identity: 'identity',
@@ -73,12 +47,6 @@ const K = {
   session: (peer: string) => `session_${peer}`,
   chat: (peer: string) => `chat_${peer}`,
 };
-
-async function loadJson<T>(key: string, fallback: T): Promise<T> {
-  const raw = await Store.getValue(key);
-  return raw === null ? fallback : (JSON.parse(raw) as T);
-}
-const saveJson = (key: string, value: unknown) => Store.saveValue(key, JSON.stringify(value));
 
 // Serialises all operations touching ratchet state (spec: one operation per session at a time).
 let queue: Promise<unknown> = Promise.resolve();
@@ -94,16 +62,27 @@ export function subscribe(listener: Listener): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
 }
-const notify = () => listeners.forEach((l) => l());
+// Coalesce bursts of changes into a single UI refresh.
+let notifyScheduled = false;
+const notify = () => {
+  if (notifyScheduled) return;
+  notifyScheduled = true;
+  setTimeout(() => {
+    notifyScheduled = false;
+    listeners.forEach((l) => l());
+  }, 0);
+};
 
-let identityCache: Identity | null = null;
+let identityCache: string | null = null;
 let accountCache: Account | null = null;
+let tokenCache: { userId: string; expiresAt: number; token: Promise<string> } | null = null;
+const sessionCache = new Map<string, string | null>();
 
-async function getIdentity(): Promise<Identity> {
+async function getIdentity(): Promise<string> {
   if (!identityCache) {
     const raw = await Store.getValue(K.identity);
     if (!raw) throw new Error('No identity stored');
-    identityCache = deserializeIdentity(raw);
+    identityCache = raw;
   }
   return identityCache;
 }
@@ -111,229 +90,292 @@ async function getIdentity(): Promise<Identity> {
 async function authToken(): Promise<string> {
   const account = await getAccount();
   if (!account) throw new Error('Not registered');
-  return createAuthToken(await getIdentity(), account.userId, undefined, TOKEN_TTL_SECONDS);
+  if (!tokenCache || tokenCache.userId !== account.userId || Date.now() >= tokenCache.expiresAt) {
+    const token = getIdentity().then((identity) =>
+      call('authToken', { identity, userId: account.userId, ttlSeconds: TOKEN_TTL_SECONDS }));
+    tokenCache = { userId: account.userId, expiresAt: Date.now() + (TOKEN_TTL_SECONDS - 60) * 1000, token };
+    void token.catch(() => {
+      if (tokenCache?.token === token) tokenCache = null;
+    });
+  }
+  return tokenCache.token;
 }
 
 export async function getAccount(): Promise<Account | null> {
-  if (!accountCache) accountCache = await loadJson<Account | null>(K.account, null);
+  if (!accountCache) {
+    const raw = await Store.getValue(K.account);
+    accountCache = raw === null ? null : (JSON.parse(raw) as Account);
+  }
   return accountCache;
 }
 
+const saveKeys = async (keys: StoredKey[], name: (id: number) => string) => {
+  for (const k of keys) await Store.saveValue(name(k.id), k.value);
+};
+
 // Generates all key material, saves it locally, and only then registers the public half.
 export async function register(username: string): Promise<Account> {
-  const identity = generateIdentity();
-  const spk = generateSignedPreKey(identity, 1);
-  const lastResort = await generateLastResortKemPreKey(identity, 1);
-  const otks = generateOneTimePreKeys(2, ONE_TIME_TARGET);
-  const kemOtks = await generateOneTimeKemPreKeys(identity, 2, ONE_TIME_TARGET);
+  const keys = await call('register', { oneTimeCount: ONE_TIME_TARGET });
 
-  await Store.saveValue(K.identity, serializeIdentity(identity));
-  await Store.saveValue(K.signed(spk.id), serializeSignedPreKey(spk));
-  await Store.saveValue(K.kem(lastResort.id), serializeKemPreKey(lastResort));
-  for (const k of otks) await Store.saveValue(K.otk(k.id), serializeOneTimePreKey(k));
-  for (const k of kemOtks) await Store.saveValue(K.kem(k.id), serializeKemPreKey(k));
-  await saveJson(K.counters, { ec: 2 + ONE_TIME_TARGET, kem: 2 + ONE_TIME_TARGET } satisfies Counters);
+  await Store.saveValue(K.identity, keys.identity);
+  await Store.saveValue(K.signed(keys.signedPreKey.id), keys.signedPreKey.value);
+  await Store.saveValue(K.kem(keys.lastResort.id), keys.lastResort.value);
+  await saveKeys(keys.oneTimePreKeys, K.otk);
+  await saveKeys(keys.oneTimeKemPreKeys, K.kem);
+  await Local.write(K.counters, { ec: 2 + ONE_TIME_TARGET, kem: 2 + ONE_TIME_TARGET } satisfies Counters);
 
-  const userId = await api.register(username, toPublicUpload(identity, spk, lastResort, otks, kemOtks));
+  const userId = await api.register(username, keys.upload);
   const account = { userId, username };
-  await saveJson(K.account, account);
-  identityCache = identity;
+  await Store.saveValue(K.account, JSON.stringify(account));
+  identityCache = keys.identity;
   accountCache = account;
   return account;
 }
 
+const loadContacts = () => Local.read<Contact[]>(K.contacts, []);
+
 export async function getContacts(): Promise<Contact[]> {
-  const contacts = await loadJson<Contact[]>(K.contacts, []);
-  return contacts.sort((a, b) => b.updatedAt - a.updatedAt);
+  const contacts = await loadContacts();
+  return contacts.map((c) => ({ ...c })).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-export const getMessages = (peer: string) => loadJson<ChatMessage[]>(K.chat(peer), []);
+export async function getMessages(peer: string): Promise<ChatMessage[]> {
+  return [...await Local.read<ChatMessage[]>(K.chat(peer), [])];
+}
+
+// Contact edits apply synchronously to the latest cached list, so they never wait for crypto or network.
+async function editContacts<T>(edit: (contacts: Contact[]) => { result: T; changed: boolean }) {
+  await loadContacts();
+  const next = (Local.peek<Contact[]>(K.contacts) ?? []).map((c) => ({ ...c }));
+  const { result, changed } = edit(next);
+  const saved = changed ? Local.write(K.contacts, next) : Promise.resolve();
+  if (changed) notify();
+  return { result, saved };
+}
 
 export async function markRead(peer: string) {
-  await exclusive(async () => {
-    const contacts = await loadJson<Contact[]>(K.contacts, []);
+  await editContacts((contacts) => {
     const c = contacts.find((x) => x.userId === peer);
-    if (c && c.unread > 0) {
-      c.unread = 0;
-      await saveJson(K.contacts, contacts);
-      notify();
-    }
+    if (!c || c.unread === 0) return { result: undefined, changed: false };
+    c.unread = 0;
+    return { result: undefined, changed: true };
   });
 }
 
-async function upsertContact(peer: string, patch: Partial<Contact>) {
-  const contacts = await loadJson<Contact[]>(K.contacts, []);
-  let c = contacts.find((x) => x.userId === peer);
-  if (!c) {
-    c = { userId: peer, name: peer.slice(0, 8), lastMessage: '', updatedAt: Date.now(), unread: 0 };
-    contacts.push(c);
-  }
-  Object.assign(c, patch);
-  await saveJson(K.contacts, contacts);
+async function upsertContact(peer: string, patch: Partial<Contact>, incrementUnread = false) {
+  return editContacts((contacts) => {
+    let c = contacts.find((x) => x.userId === peer);
+    if (!c) {
+      c = { userId: peer, name: patch.username ?? peer.slice(0, 8), lastMessage: '', updatedAt: Date.now(), unread: 0 };
+      contacts.push(c);
+    }
+    Object.assign(c, patch);
+    if (incrementUnread) c.unread++;
+    return { result: { ...c }, changed: true };
+  });
 }
 
-export async function addContact(userId: string, name: string) {
-  await exclusive(() => upsertContact(userId.trim(), { name: name.trim() || userId.slice(0, 8) }));
+export async function startChat(username: string): Promise<Contact> {
+  const peer = await api.lookupUsername(await authToken(), username);
+  const { result } = await upsertContact(peer.userId, { username: peer.username });
+  return result;
+}
+
+export async function renameContact(userId: string, name: string) {
+  const alias = name.trim();
+  if (!alias || alias.length > 60) throw new Error('Enter a contact name between 1 and 60 characters.');
+  await editContacts((contacts) => {
+    const contact = contacts.find((item) => item.userId === userId);
+    if (!contact) throw new Error('Contact not found.');
+    contact.name = alias;
+    return { result: undefined, changed: true };
+  });
+}
+
+export async function registerPushToken(deviceToken: string) {
+  await api.registerPushToken(await authToken(), deviceToken);
+}
+
+async function editMessages(peer: string, edit: (messages: ChatMessage[]) => void): Promise<void> {
+  await Local.read<ChatMessage[]>(K.chat(peer), []);
+  const next = [...(Local.peek<ChatMessage[]>(K.chat(peer)) ?? [])];
+  edit(next);
+  const saved = Local.write(K.chat(peer), next);
   notify();
+  return saved;
 }
 
-async function appendMessage(peer: string, message: ChatMessage) {
-  const messages = await getMessages(peer);
-  messages.push(message);
-  await saveJson(K.chat(peer), messages);
+async function loadSession(peer: string): Promise<string | null> {
+  if (!sessionCache.has(peer)) sessionCache.set(peer, await Store.getValue(K.session(peer)));
+  return sessionCache.get(peer) ?? null;
 }
 
-async function loadSession(peer: string): Promise<Session | null> {
-  const raw = await Store.getValue(K.session(peer));
-  return raw ? deserializeSession(raw) : null;
+async function saveSession(peer: string, session: string) {
+  sessionCache.set(peer, session);
+  await Store.saveValue(K.session(peer), session);
+}
+
+async function deleteSession(peer: string) {
+  sessionCache.set(peer, null);
+  await Store.deleteValue(K.session(peer));
 }
 
 const newId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
-// Sends a text. The first message to a peer runs the PQXDH handshake against its prekey bundle.
-export function sendText(peer: string, text: string): Promise<void> {
+// Shows the message immediately, then encrypts and sends it in the background.
+// The first message to a peer runs the PQXDH handshake against its prekey bundle.
+export async function sendText(peer: string, text: string): Promise<void> {
+  const entry: ChatMessage = { id: newId(), text, isSent: true, timestamp: Date.now(), pending: true };
+  const update = (patch: Partial<ChatMessage>) => editMessages(peer, (messages) => {
+    const i = messages.findIndex((m) => m.id === entry.id);
+    if (i >= 0) messages[i] = { ...messages[i], pending: undefined, ...patch };
+  });
+  void editMessages(peer, (messages) => { messages.push(entry); });
+  void upsertContact(peer, { lastMessage: text, updatedAt: entry.timestamp });
+
   return exclusive(async () => {
-    const token = await authToken();
-    const identity = await getIdentity();
-    const plaintext = encoder.encode(text);
-
-    let session = await loadSession(peer);
-    let message;
-    if (!session) {
-      const bundle = await api.fetchBundle(token, peer, DEVICE_ID);
-      const started = await pqxdhInitiate(identity, bundle, plaintext);
-      session = started.session;
-      message = started.initialMessage;
-    } else {
-      const result = await encrypt(session, plaintext);
-      session = result.session;
-      message = result.message;
-    }
-
-    // Persist the advanced ratchet before anything leaves the device.
-    await Store.saveValue(K.session(peer), serializeSession(session));
-    await upsertContact(peer, { fingerprint: fingerprint(session.remoteIdentityKey) });
-
-    const entry: ChatMessage = { id: newId(), text, isSent: true, timestamp: Date.now() };
+    let isNewSession = false;
     try {
+      const token = await authToken();
+      let session = await loadSession(peer);
+      isNewSession = session === null;
+      const out = session
+        ? await call('encrypt', { session, text })
+        : await call('initiate', {
+          identity: await getIdentity(),
+          bundle: await api.fetchBundle(token, peer, DEVICE_ID),
+          text,
+        });
+      session = out.session;
+      // Persist the advanced ratchet before anything leaves the device.
+      await saveSession(peer, session);
       await api.sendEnvelope(token, {
         recipientUserId: peer,
         recipientDeviceId: DEVICE_ID,
-        type: messageType(message),
-        content: serializeMessage(message),
+        type: out.type,
+        content: out.content,
       });
+      await update({});
+      await upsertContact(peer, { fingerprint: out.fingerprint });
     } catch (e) {
-      entry.failed = true;
-      await appendMessage(peer, entry);
-      await upsertContact(peer, { lastMessage: text, updatedAt: entry.timestamp });
-      notify();
+      // A definite rejection of the initial handshake leaves the peer without
+      // a session. Retry with a fresh bundle rather than a ratchet-only message.
+      if (isNewSession && e instanceof api.ApiError && e.status >= 400 && e.status < 500) {
+        await deleteSession(peer);
+      }
+      await update({ failed: true });
       throw e;
     }
-    await appendMessage(peer, entry);
-    await upsertContact(peer, { lastMessage: text, updatedAt: entry.timestamp });
-    notify();
   });
 }
 
+type Received = { session: string; text: string; fingerprint: string };
+
+async function receive(identity: string, peer: string, content: string): Promise<Received> {
+  const session = await loadSession(peer);
+  if (session) {
+    const result = await call('decrypt', { session, content });
+    await saveSession(peer, result.session);
+    return result;
+  }
+
+  const info = await call('inspect', { content });
+  if (!info.initial) throw new Error('RATCHET message without a session');
+  const otk = info.oneTimePreKeyId === undefined ? null : await Store.getValue(K.otk(info.oneTimePreKeyId));
+  const result = await call('respond', {
+    identity,
+    signedPreKey: (await Store.getValue(K.signed(info.signedPreKeyId))) ?? '',
+    kemPreKey: (await Store.getValue(K.kem(info.kemPreKeyId))) ?? '',
+    oneTimePreKey: otk ?? undefined,
+    content,
+  });
+  await saveSession(peer, result.session);
+  // Only now are the consumed one-time private keys safe to delete.
+  if (result.usedOneTimePreKeyId !== undefined) await Store.deleteValue(K.otk(result.usedOneTimePreKeyId));
+  if (result.usedOneTimeKemPreKeyId !== undefined) await Store.deleteValue(K.kem(result.usedOneTimeKemPreKeyId));
+  return result;
+}
+
 // Fetches queued envelopes, decrypts them, stores plaintext and acknowledges each one.
-export function pollMessages(): Promise<number> {
+export async function pollMessages(): Promise<number> {
+  const account = await getAccount();
+  if (!account) return 0;
+  const token = await authToken();
+  const envelopes = (await api.pendingEnvelopes(token)).sort((a, b) => a.id - b.id);
+  if (envelopes.length === 0) return 0;
   return exclusive(async () => {
-    const account = await getAccount();
-    if (!account) return 0;
-    const token = await authToken();
     const identity = await getIdentity();
-    const envelopes = (await api.pendingEnvelopes(token)).sort((a, b) => a.id - b.id);
-    let processed = await loadJson<number[]>(K.processed, []);
     let received = 0;
 
     for (const envelope of envelopes) {
+      await Local.read<number[]>(K.processed, []);
+      const processed = Local.peek<number[]>(K.processed) ?? [];
       // Already handled but the ack was lost: just acknowledge again.
       if (!processed.includes(envelope.id)) {
+        const peer = envelope.senderUserId;
+        let result: Received;
         try {
-          const message = deserializeMessage(envelope.content);
-          const peer = envelope.senderUserId;
-          let session = await loadSession(peer);
-          let plaintext: Uint8Array;
-
-          if (session) {
-            const result = await decrypt(session, message);
-            session = result.session;
-            plaintext = result.plaintext;
-          } else if (isInitialMessage(message)) {
-            const spk = deserializeSignedPreKey((await Store.getValue(K.signed(message.signedPreKeyId))) ?? '');
-            const kem = deserializeKemPreKey((await Store.getValue(K.kem(message.kemPreKeyId))) ?? '');
-            const otkRaw =
-              message.oneTimePreKeyId === undefined ? null : await Store.getValue(K.otk(message.oneTimePreKeyId));
-            const result = await pqxdhRespond(
-              identity,
-              { signedPreKey: spk, kemPreKey: kem, oneTimePreKey: otkRaw ? deserializeOneTimePreKey(otkRaw) : undefined },
-              message,
-            );
-            session = result.session;
-            plaintext = result.plaintext;
-            await Store.saveValue(K.session(peer), serializeSession(session));
-            // Only now are the consumed one-time private keys safe to delete.
-            if (result.usedOneTimePreKeyId !== undefined) await Store.deleteValue(K.otk(result.usedOneTimePreKeyId));
-            if (result.usedOneTimeKemPreKeyId !== undefined) await Store.deleteValue(K.kem(result.usedOneTimeKemPreKeyId));
-          } else {
-            throw new Error('RATCHET message without a session');
-          }
-
-          await Store.saveValue(K.session(peer), serializeSession(session));
-          const text = decoder.decode(plaintext);
-          await appendMessage(peer, { id: newId(), text, isSent: false, timestamp: Date.now() });
-          const contacts = await loadJson<Contact[]>(K.contacts, []);
-          const existing = contacts.find((c) => c.userId === peer);
-          await upsertContact(peer, {
-            lastMessage: text,
-            updatedAt: Date.now(),
-            unread: (existing?.unread ?? 0) + 1,
-            fingerprint: fingerprint(session.remoteIdentityKey),
-          });
-          received++;
+          result = await receive(identity, peer, envelope.content);
         } catch (e) {
           // Undecryptable envelope: keep it queued so nothing is lost silently, but don't block the rest.
           console.warn(`Envelope ${envelope.id} could not be processed`, e);
           continue;
         }
-        processed = [...processed, envelope.id].slice(-500);
-        await saveJson(K.processed, processed);
+        const now = Date.now();
+        // Everything must be on disk before the server copy is deleted.
+        await Promise.all([
+          editMessages(peer, (messages) => {
+            messages.push({ id: newId(), text: result.text, isSent: false, timestamp: now });
+          }),
+          upsertContact(peer, {
+            ...(envelope.senderUsername ? { username: envelope.senderUsername } : {}),
+            lastMessage: result.text,
+            updatedAt: now,
+            fingerprint: result.fingerprint,
+          }, true).then(({ saved }) => saved),
+          Local.write(K.processed, [...processed, envelope.id].slice(-500)),
+        ]);
+        received++;
       }
       await api.acknowledge(token, envelope.id);
     }
 
-    if (received > 0) notify();
     return received;
   });
 }
 
-// Tops up one-time prekeys when the server pool runs low.
-export function replenishPreKeys(): Promise<void> {
-  return exclusive(async () => {
-    const token = await authToken();
-    const identity = await getIdentity();
-    const counts = await api.keyCount(token);
-    const ecMissing = counts.oneTimePreKeys < ONE_TIME_LOW_WATERMARK
-      ? Math.min(ONE_TIME_TARGET - counts.oneTimePreKeys, 100)
-      : 0;
-    const kemMissing = counts.oneTimeKemPreKeys < ONE_TIME_LOW_WATERMARK
-      ? Math.min(ONE_TIME_TARGET - counts.oneTimeKemPreKeys, 100)
-      : 0;
-    if (ecMissing <= 0 && kemMissing <= 0) return;
+let replenishing: Promise<void> | null = null;
 
-    const counters = await loadJson<Counters>(K.counters, { ec: 2 + ONE_TIME_TARGET, kem: 2 + ONE_TIME_TARGET });
-    const otks = generateOneTimePreKeys(counters.ec, ecMissing);
-    const kemOtks = await generateOneTimeKemPreKeys(identity, counters.kem, kemMissing);
-    for (const k of otks) await Store.saveValue(K.otk(k.id), serializeOneTimePreKey(k));
-    for (const k of kemOtks) await Store.saveValue(K.kem(k.id), serializeKemPreKey(k));
-    await saveJson(K.counters, { ec: counters.ec + ecMissing, kem: counters.kem + kemMissing });
-    // The full upload helper supplies the wire-format encodings for the one-time entries.
-    const spk = deserializeSignedPreKey((await Store.getValue(K.signed(1))) ?? '');
-    const lastResort = deserializeKemPreKey((await Store.getValue(K.kem(1))) ?? '');
-    const upload = toPublicUpload(identity, spk, lastResort, otks, kemOtks);
-    await api.uploadOneTimes(token, {
-      oneTimePreKeys: upload.oneTimePreKeys,
-      oneTimeKemPreKeys: upload.oneTimeKemPreKeys,
-    });
+// Key generation runs in the crypto engine and must not block chat edits or ratchet operations.
+export function replenishPreKeys(): Promise<void> {
+  if (replenishing) return replenishing;
+  replenishing = replenish().finally(() => { replenishing = null; });
+  return replenishing;
+}
+
+async function replenish(): Promise<void> {
+  const token = await authToken();
+  const counts = await api.keyCount(token);
+  const ecMissing = counts.oneTimePreKeys < ONE_TIME_LOW_WATERMARK
+    ? Math.min(ONE_TIME_TARGET - counts.oneTimePreKeys, 100)
+    : 0;
+  const kemMissing = counts.oneTimeKemPreKeys < ONE_TIME_LOW_WATERMARK
+    ? Math.min(ONE_TIME_TARGET - counts.oneTimeKemPreKeys, 100)
+    : 0;
+  if (ecMissing <= 0 && kemMissing <= 0) return;
+
+  const counters = await Local.read<Counters>(K.counters, { ec: 2 + ONE_TIME_TARGET, kem: 2 + ONE_TIME_TARGET });
+  const keys = await call('oneTimes', {
+    identity: await getIdentity(),
+    signedPreKey: (await Store.getValue(K.signed(1))) ?? '',
+    lastResort: (await Store.getValue(K.kem(1))) ?? '',
+    ecStart: counters.ec,
+    ecCount: ecMissing,
+    kemStart: counters.kem,
+    kemCount: kemMissing,
   });
+  await saveKeys(keys.oneTimePreKeys, K.otk);
+  await saveKeys(keys.oneTimeKemPreKeys, K.kem);
+  await Local.write(K.counters, { ec: counters.ec + ecMissing, kem: counters.kem + kemMissing });
+  await api.uploadOneTimes(token, keys.upload);
 }

@@ -13,59 +13,66 @@ import LucidFonts from '../theme/lucidFonts';
 
 type AddChatViewProps = {
   onClose: () => void;
-  onAdd: (userId: string, name: string) => void;
+  onAdd: (_username: string) => Promise<void>;
 };
 
 export default function AddChatView({ onClose, onAdd }: AddChatViewProps) {
   const insets = useSafeAreaInsets();
-  const [userId, setUserId] = useState('');
-  const [name, setName] = useState('');
-  const valid = /^[0-9a-fA-F-]{36}$/.test(userId.trim());
+  const [username, setUsername] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const normalized = username.trim().toLowerCase();
+  const valid = /^[a-z0-9]{4,30}$/.test(normalized);
 
-  const handleCreateNewChat = () => {
-    onAdd(userId.trim(), name.trim());
-    onClose();
+  const handleCreateNewChat = async () => {
+    if (!valid || busy) return;
+    setError('');
+    setBusy(true);
+    try {
+      await onAdd(normalized);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
     <View style={[styles.container, { paddingTop: insets.top + 16 }]}>
       <View style={styles.header}>
         <Text style={styles.title}>New Chat</Text>
-        <TouchableOpacity style={styles.closeButton} onPress={onClose} activeOpacity={0.7}>
+        <TouchableOpacity accessibilityLabel="Close" style={styles.closeButton} onPress={onClose} activeOpacity={0.7} disabled={busy}>
           <Ionicons name="close" size={24} color={LucidColors.onSurfaceVariant} />
         </TouchableOpacity>
       </View>
 
       <View style={styles.searchContainer}>
         <TextInput
-          testID="add-chat-user-id"
+          testID="add-chat-username"
           style={styles.searchInput}
-          placeholder="User ID (UUID of your contact)"
-          value={userId}
-          onChangeText={setUserId}
+          placeholder="Username"
+          value={username}
+          onChangeText={(value) => {
+            setUsername(value);
+            setError('');
+          }}
+          editable={!busy}
           autoCapitalize="none"
           autoCorrect={false}
+          returnKeyType="go"
+          onSubmitEditing={() => void handleCreateNewChat()}
           placeholderTextColor={LucidColors.onSurfaceVariant}
         />
       </View>
-      <View style={styles.searchContainer}>
-        <TextInput
-          testID="add-chat-name"
-          style={styles.searchInput}
-          placeholder="Display name (optional)"
-          value={name}
-          onChangeText={setName}
-          placeholderTextColor={LucidColors.onSurfaceVariant}
-        />
-      </View>
+      {!!error && <Text accessibilityLiveRegion="polite" style={styles.error}>{error}</Text>}
       <TouchableOpacity
         testID="add-chat-submit"
-        style={[styles.userItem, { justifyContent: 'center', opacity: valid ? 1 : 0.4 }]}
-        onPress={handleCreateNewChat}
-        disabled={!valid}
+        style={[styles.userItem, { justifyContent: 'center', opacity: valid && !busy ? 1 : 0.4 }]}
+        onPress={() => void handleCreateNewChat()}
+        disabled={!valid || busy}
         activeOpacity={0.7}
       >
-        <Text style={styles.userName}>Start chat</Text>
+        <Text style={styles.userName}>{busy ? 'Finding username...' : 'Start chat'}</Text>
       </TouchableOpacity>
     </View>
   );
@@ -139,6 +146,7 @@ const styles = StyleSheet.create({
     fontFamily: LucidFonts.manropeSemiBold,
     color: LucidColors.onSurface,
   },
+  error: { marginHorizontal: 24, marginBottom: 12, color: '#ff8080' },
   emptyContainer: {
     flex: 1,
     alignItems: 'center',
