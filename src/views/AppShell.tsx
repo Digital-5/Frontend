@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, View } from 'react-native';
+import { ActivityIndicator, Alert, AppState, BackHandler, View } from 'react-native';
 import ChatOverview from './ChatOverview';
 import SignupView from './SignupView';
 import ChatView from './ChatView';
 import SettingsView from './SettingsView';
 import LucidColors from '../theme/lucidColors';
-import { loadApiUrl } from '../service/config';
+import { loadApiUrl, POLL_INTERVAL_MS } from '../service/config';
+import { pushAvailable, syncPushToken, watchPush } from '../service/Notifications';
 import * as Messenger from '../service/Messenger';
 import type { Account, ChatMessage, Contact } from '../service/Messenger';
 import type { Chat } from './ChatOverview';
@@ -21,11 +22,14 @@ export default function AppShell() {
   const [account, setAccount] = useState<Account | null>(null);
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [loadingMessages, setLoadingMessages] = useState(false);
   const [error, setError] = useState('');
   const [signupError, setSignupError] = useState('');
+  const [pushEnabled, setPushEnabled] = useState(false);
+  const [pushError, setPushError] = useState('');
   const accountUserId = account?.userId;
   const selectedChatRef = useRef<Contact | null>(null);
-  selectedChatRef.current = selectedChat;
+  selectedChatRef.current = currentView === 'chat' ? selectedChat : null;
 
   const refresh = async () => {
     const [savedAccount, savedContacts] = await Promise.all([
@@ -49,39 +53,89 @@ export default function AppShell() {
   }, [accountUserId]);
 
   useEffect(() => {
+    if (currentView === 'chats') return;
+    const back = BackHandler.addEventListener('hardwareBackPress', () => {
+      setCurrentView('chats');
+      return true;
+    });
+    return () => back.remove();
+  }, [currentView]);
+
+  useEffect(() => {
     if (!accountUserId) return;
     let active = true;
-    const run = async () => {
+    let running = false;
+    let failures = 0;
+    let nextPollAt = 0;
+    let stopPush: (() => void) | undefined;
+    const showPushError = (e: unknown) => {
+      if (active) setPushError(errorText(e));
+    };
+    const run = async (force = false) => {
+      if (!active || running || (!force && Date.now() < nextPollAt)) return;
+      running = true;
       try {
-        await Messenger.pollMessages();
-        if (active) await refresh();
+        const received = await Messenger.pollMessages();
+        if (active && selectedChatRef.current) {
+          await Messenger.markRead(selectedChatRef.current.userId);
+        }
+        if (active && received > 0) await Messenger.replenishPreKeys();
+        if (active) setError('');
+        failures = 0;
+        nextPollAt = 0;
       } catch (e) {
         if (active) setError(errorText(e));
+        failures++;
+        nextPollAt = Date.now() + Math.min(POLL_INTERVAL_MS * 2 ** failures, 60000);
+      } finally {
+        running = false;
       }
     };
     void run();
-    const timer = setInterval(() => void run(), 4000);
+    const timer = setInterval(() => {
+      if (AppState.currentState === 'active') void run();
+    }, POLL_INTERVAL_MS);
+    const appState = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void run(true);
+    });
+    if (pushAvailable) {
+      void watchPush(() => void run(true), showPushError).then((stop) => {
+        if (active) stopPush = stop;
+        else stop();
+      }).catch(showPushError);
+      void syncPushToken().then((enabled) => {
+        if (active) setPushEnabled(enabled);
+      }).catch(showPushError);
+    }
     const unsubscribe = Messenger.subscribe(() => {
       if (!active) return;
       void refresh().catch((e: unknown) => setError(errorText(e)));
       const peer = selectedChatRef.current?.userId;
-      if (peer) void Messenger.getMessages(peer).then(setMessages).catch((e: unknown) => setError(errorText(e)));
+      if (peer) void Messenger.getMessages(peer).then((items) => {
+        if (active && selectedChatRef.current?.userId === peer) setMessages(items);
+      }).catch((e: unknown) => setError(errorText(e)));
     });
     return () => {
       active = false;
       clearInterval(timer);
+      appState.remove();
+      stopPush?.();
       unsubscribe();
     };
   }, [accountUserId]);
 
   const openChat = async (contact: Contact) => {
+    selectedChatRef.current = contact;
+    setMessages([]);
+    setLoadingMessages(true);
+    setSelectedChat(contact);
+    setCurrentView('chat');
     try {
+      const items = await Messenger.getMessages(contact.userId);
+      if (selectedChatRef.current?.userId === contact.userId) setMessages(items);
       await Messenger.markRead(contact.userId);
-      setMessages(await Messenger.getMessages(contact.userId));
-      setSelectedChat(contact);
-      setCurrentView('chat');
-    } catch (e) {
-      Alert.alert('Could not open chat', errorText(e));
+    } finally {
+      if (selectedChatRef.current?.userId === contact.userId) setLoadingMessages(false);
     }
   };
 
@@ -129,30 +183,38 @@ export default function AppShell() {
           lastError={error}
           onClearError={() => setError('')}
           onBack={() => setCurrentView('chats')}
+          notifications={pushAvailable ? {
+            enabled: pushEnabled,
+            error: pushError,
+            onEnable: async () => {
+              setPushError('');
+              try {
+                const enabled = await syncPushToken(true);
+                setPushEnabled(enabled);
+                if (!enabled) setPushError('Allow notifications for D5 in Android settings and try again.');
+              } catch (e) {
+                setPushError(errorText(e));
+              }
+            },
+          } : undefined}
         />
       )}
-      {currentView === 'chat' && (
+      {currentView === 'chat' && selectedChat && (
         <ChatView
-          chatPartnerName={selectedChat?.name ?? 'Chat'}
+          key={selectedChat.userId}
+          chatPartnerName={selectedChat.name}
+          username={selectedChat.username}
           profilePicture={require('../../assets/profile.jpeg')}
-          peerUserId={selectedChat?.userId ?? ''}
           messages={messages}
+          loadingMessages={loadingMessages}
           onBack={() => setCurrentView('chats')}
-          onSend={async (text) => {
-            if (!selectedChat) return;
-            try {
-              await Messenger.sendText(selectedChat.userId, text);
-              setMessages(await Messenger.getMessages(selectedChat.userId));
-            } catch (e) {
-              setError(errorText(e));
-              Alert.alert('Message not sent', errorText(e));
-              throw e;
-            }
+          onSend={(text) => {
+            void Messenger.sendText(selectedChat.userId, text).catch((e: unknown) => setError(errorText(e)));
           }}
-          onPoll={async () => {
-            if (!selectedChat) return;
-            await Messenger.pollMessages();
-            setMessages(await Messenger.getMessages(selectedChat.userId));
+          onRename={async (name) => {
+            await Messenger.renameContact(selectedChat.userId, name);
+            setSelectedChat((contact) =>
+              contact?.userId === selectedChat.userId ? { ...contact, name: name.trim() } : contact);
           }}
         />
       )}
@@ -160,7 +222,7 @@ export default function AppShell() {
         <ChatOverview
           chats={contacts.map((contact) => ({
             uuid: contact.userId,
-            username: contact.name,
+            username: contact.username ?? '',
             name: contact.name,
             lastMessage: contact.lastMessage,
             timestamp: contact.updatedAt
@@ -168,15 +230,14 @@ export default function AppShell() {
               : '',
             avatar: require('../../assets/profile.jpeg'),
             unreadCount: contact.unread,
-            isOnline: false,
           }))}
           onChatPress={(chat: Chat) => {
             const contact = contacts.find((item) => item.userId === chat.uuid);
-            if (contact) void openChat(contact);
+            if (contact) void openChat(contact).catch((e: unknown) =>
+              Alert.alert('Could not open chat', errorText(e)));
           }}
-          onAddChat={(userId, name) => {
-            void Messenger.addContact(userId, name).then(refresh).catch((e: unknown) =>
-              Alert.alert('Could not add contact', errorText(e)));
+          onAddChat={async (username) => {
+            await openChat(await Messenger.startChat(username));
           }}
           onOpenSettings={() => setCurrentView('settings')}
         />

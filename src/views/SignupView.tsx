@@ -12,7 +12,6 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
-import { Modal } from '../components';
 import LucidColors from '../theme/lucidColors';
 import LucidFonts from '../theme/lucidFonts';
 
@@ -25,9 +24,6 @@ type SignupViewProps = {
 export default function SignupView({ onSubmit, error, onOpenSettings }: SignupViewProps) {
   const insets = useSafeAreaInsets();
   const [username, setUsername] = useState('');
-  const [getHelpBtn, setGetHelpBtn] = useState(false);
-  const [showInfoModal, setShowInfoModal] = useState(false);
-
   const [submitting, setSubmitting] = useState(false);
 
   const handleSignup = async () => {
@@ -71,22 +67,17 @@ export default function SignupView({ onSubmit, error, onOpenSettings }: SignupVi
         </View>
 
         {/* Username input */}
-        <View style={styles.inputRow}>
+        <View>
           <TextInput
             style={styles.input}
             placeholder="Username"
             value={username}
             onChangeText={setUsername}
             autoCapitalize="none"
+            autoCorrect={false}
             placeholderTextColor={LucidColors.onSurfaceVariant}
           />
-          <TouchableOpacity
-            style={styles.infoButton}
-            onPress={() => setShowInfoModal(true)}
-            activeOpacity={0.7}
-          >
-            <Ionicons name="information-circle-outline" size={22} color={LucidColors.onSurfaceVariant} />
-          </TouchableOpacity>
+          <Text style={styles.hint}>Use 4-30 lowercase letters or numbers.</Text>
         </View>
 
         {/* Request access button */}
@@ -110,31 +101,7 @@ export default function SignupView({ onSubmit, error, onOpenSettings }: SignupVi
         </TouchableOpacity>
         {!!error && <Text style={styles.errorText}>{error}</Text>}
 
-        {/* Need help */}
-        <TouchableOpacity
-          style={styles.helpLink}
-          onPress={() => setGetHelpBtn(true)}
-          activeOpacity={0.7}
-        >
-          <Text style={styles.helpText}>Need help?</Text>
-        </TouchableOpacity>
       </View>
-
-      <Modal
-        visible={getHelpBtn}
-        title="Need Help?"
-        message="For assistance, please contact support at support@example.com"
-        onClose={() => setGetHelpBtn(false)}
-        confirmText="Got it"
-      />
-
-      <Modal
-        visible={showInfoModal}
-        title="Information"
-        message="Choose a unique username using 4-30 lowercase letters or numbers. Your encryption keys are created and stored on this device."
-        onClose={() => setShowInfoModal(false)}
-        confirmText="Got it"
-      />
     </KeyboardAvoidingView>
   );
 }
@@ -185,26 +152,21 @@ const styles = StyleSheet.create({
     color: LucidColors.onSurface,
     letterSpacing: -1,
   },
-  inputRow: {
-    position: 'relative',
-  },
   input: {
     backgroundColor: LucidColors.surfaceContainerHigh,
     borderRadius: 16,
     paddingHorizontal: 20,
     paddingVertical: 16,
-    paddingRight: 52,
     fontSize: 15,
     fontFamily: LucidFonts.interRegular,
     color: LucidColors.onSurface,
     borderWidth: 1,
     borderColor: 'rgba(72, 69, 92, 0.15)',
   },
-  infoButton: {
-    position: 'absolute',
-    right: 16,
-    top: '50%',
-    marginTop: -11,
+  hint: {
+    marginTop: 8,
+    color: LucidColors.onSurfaceVariant,
+    fontFamily: LucidFonts.interRegular,
   },
   button: {
     borderRadius: 16,
@@ -221,13 +183,5 @@ const styles = StyleSheet.create({
     fontFamily: LucidFonts.interSemiBold,
     color: '#fff',
     letterSpacing: 0.2,
-  },
-  helpLink: {
-    alignItems: 'center',
-  },
-  helpText: {
-    fontSize: 14,
-    fontFamily: LucidFonts.interRegular,
-    color: LucidColors.primary,
   },
 });

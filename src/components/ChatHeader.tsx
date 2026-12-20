@@ -7,9 +7,9 @@ import LucidFonts from '../theme/lucidFonts';
 type ChatHeaderProps = {
   profilePicture: ImageSourcePropType;
   chatPartnerName: string;
-  onlineStatus: 'online' | 'offline';
+  username?: string;
   onBack: () => void;
-  onProfilePress?: () => void;
+  onRename: () => void;
   topInset?: number;
 };
 
@@ -18,8 +18,9 @@ const HEADER_CONTENT_HEIGHT = 60;
 export default function ChatHeader({
   profilePicture,
   chatPartnerName,
-  onlineStatus,
+  username,
   onBack,
+  onRename,
   topInset = 0,
 }: ChatHeaderProps) {
   return (
@@ -37,41 +38,20 @@ export default function ChatHeader({
     >
       <View style={styles.inner}>
         {/* Back button */}
-        <TouchableOpacity onPress={onBack} style={styles.backButton} activeOpacity={0.7}>
+        <TouchableOpacity accessibilityLabel="Back to chats" onPress={onBack} style={styles.backButton} activeOpacity={0.7}>
           <Ionicons name="chevron-back" size={26} color={LucidColors.onSurface} />
         </TouchableOpacity>
 
-        {/* Avatar + name + status */}
-        <TouchableOpacity style={styles.profileArea} activeOpacity={0.8}>
-          {onlineStatus === 'online' ? (
-            <View style={styles.onlineHalo}>
-              <Image source={profilePicture} style={styles.avatar} />
-            </View>
-          ) : (
-            <Image source={profilePicture} style={styles.avatarOffline} />
-          )}
+        <View style={styles.profileArea}>
+          <Image source={profilePicture} style={styles.avatar} />
           <View style={styles.chatInfo}>
             <Text style={styles.name} numberOfLines={1}>{chatPartnerName}</Text>
-            <View style={styles.statusRow}>
-              <View
-                style={[
-                  styles.statusDot,
-                  {
-                    backgroundColor:
-                      onlineStatus === 'online'
-                        ? LucidColors.tertiary
-                        : LucidColors.outlineVariant,
-                  },
-                ]}
-              />
-              <Text style={styles.statusText}>{onlineStatus}</Text>
-            </View>
+            {username && username !== chatPartnerName && <Text style={styles.username}>@{username}</Text>}
           </View>
-        </TouchableOpacity>
+        </View>
 
-        {/* More options */}
-        <TouchableOpacity style={styles.moreButton} activeOpacity={0.7}>
-          <Ionicons name="ellipsis-vertical" size={22} color={LucidColors.onSurfaceVariant} />
+        <TouchableOpacity accessibilityLabel="Rename contact" onPress={onRename} style={styles.moreButton} activeOpacity={0.7}>
+          <Ionicons name="pencil-outline" size={22} color={LucidColors.onSurfaceVariant} />
         </TouchableOpacity>
       </View>
     </BlurView>
@@ -108,20 +88,7 @@ const styles = StyleSheet.create({
     gap: 10,
     paddingLeft: 4,
   },
-  onlineHalo: {
-    padding: 2,
-    borderRadius: 9999,
-    backgroundColor: LucidColors.tertiary,
-    flexShrink: 0,
-  },
   avatar: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    borderWidth: 2,
-    borderColor: LucidColors.surfaceDim,
-  },
-  avatarOffline: {
     width: 40,
     height: 40,
     borderRadius: 20,
@@ -137,17 +104,7 @@ const styles = StyleSheet.create({
     color: LucidColors.onSurface,
     letterSpacing: -0.2,
   },
-  statusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-  },
-  statusDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
-  },
-  statusText: {
+  username: {
     fontSize: 12,
     fontFamily: LucidFonts.interRegular,
     color: LucidColors.onSurfaceVariant,

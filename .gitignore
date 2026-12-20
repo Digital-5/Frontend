@@ -32,6 +32,7 @@ yarn-error.*
 
 # local env files
 .env*.local
+/google-services.json
 
 # typescript
 *.tsbuildinfo
@@ -39,3 +40,6 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# generated crypto engine bundle (npm run build:crypto)
+/src/crypto/engine.generated.ts
