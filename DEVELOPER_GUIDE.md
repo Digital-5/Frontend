@@ -104,6 +104,8 @@ const RADIUS = {
 
 Der Pfeil nutzt für beide Seiten denselben gespiegelten SVG-Pfad. Er überlappt die Blase in derselben Farbe und braucht keine Fläche in Hintergrundfarbe. Die reduzierte Deckkraft beim Senden gilt für Blase und Pfeil gemeinsam.
 
+`react-native-svg` ist auf eine Version mit iOS-Mindestziel 15.1 für das native Ressourcen-Bundle festgelegt. Ältere Versionen setzen dort 12.4, was Xcode 27.3 beim Simulator-Build ablehnt.
+
 ### Kontaktprofil im Chat
 
 Ein Tipp auf den Namen im Chat-Kopf zeigt den lokal gespeicherten Namen, den verfügbaren `@Benutzernamen` und das Profilbild (aktuell ein Platzhalter). Der Stift zum Umbenennen bleibt separat; das Profil lädt keine weiteren Daten.
