@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
+  Keyboard,
   KeyboardAvoidingView,
   Platform,
   StyleSheet,
@@ -30,6 +31,17 @@ export default function SignupView({ onSubmit, error, onOpenSettings, onMoveFrom
   const insets = useSafeAreaInsets();
   const [username, setUsername] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const show = Keyboard.addListener('keyboardDidShow', () => setKeyboardVisible(true));
+    const hide = Keyboard.addListener('keyboardDidHide', () => setKeyboardVisible(false));
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+  }, []);
 
   const handleSignup = async () => {
     if (!/^[a-z0-9]{4,30}$/.test(username)) return;
@@ -45,6 +57,8 @@ export default function SignupView({ onSubmit, error, onOpenSettings, onMoveFrom
     <KeyboardAvoidingView
       style={styles.container}
       behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      // Edge-to-edge Android leaves a stale offset after the keyboard hides, so only avoid while it is shown.
+      enabled={Platform.OS === 'ios' || keyboardVisible}
     >
       {onOpenSettings && (
         <TouchableOpacity
