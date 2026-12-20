@@ -303,6 +303,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     padding: 10,
     borderRadius: 20,
     marginTop: 5,
+    minWidth: 80,
     maxWidth: '75%',
   },
   sentBubble: {
