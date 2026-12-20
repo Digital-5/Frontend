@@ -100,6 +100,16 @@ const RADIUS = {
 };
 ```
 
+### Chat-Sprechblasen
+
+Der Pfeil nutzt für beide Seiten denselben gespiegelten SVG-Pfad. Er überlappt die Blase in derselben Farbe und braucht keine Fläche in Hintergrundfarbe. Die reduzierte Deckkraft beim Senden gilt für Blase und Pfeil gemeinsam.
+
+`react-native-svg` ist auf eine Version mit iOS-Mindestziel 15.1 für das native Ressourcen-Bundle festgelegt. Ältere Versionen setzen dort 12.4, was Xcode 27.3 beim Simulator-Build ablehnt.
+
+### Kontaktprofil im Chat
+
+Ein Tipp auf den Namen im Chat-Kopf zeigt den lokal gespeicherten Namen, den verfügbaren `@Benutzernamen` und das Profilbild (aktuell ein Platzhalter). Der Stift neben dem Anzeigenamen bearbeitet ihn direkt im Profil, ohne den Benutzernamen zu ändern oder weitere Daten zu laden.
+
 ### Icon-Nutzung
 
 Verwende die zentrale Icon-Library über das `Icon`-Component, damit Icons im Projekt konsistent sind und in `src/theme/icons.ts` zentral gemappt werden.

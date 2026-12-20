@@ -2,8 +2,10 @@ import { useState, useEffect, useRef } from 'react';
 import {
   FlatList,
   ActivityIndicator,
+  Image,
   KeyboardAvoidingView,
   Modal,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -17,6 +19,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurView } from 'expo-blur';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
+import Svg, { Path } from 'react-native-svg';
 import LucidColors from '../theme/lucidColors';
 import LucidFonts from '../theme/lucidFonts';
 import { ChatHeader } from '../components';
@@ -24,6 +27,9 @@ import type { ChatMessage } from '../service/Messenger';
 
 const HEADER_CONTENT_HEIGHT = 60;
 const INPUT_BAR_CONTENT_HEIGHT = 68;
+const SENT_BUBBLE_COLOR = '#0078fe';
+const RECEIVED_BUBBLE_COLOR = '#dedede';
+const BUBBLE_TAIL_PATH = 'M0 0 H2 C2 9 5 14 10 16 C12 16.8 12 18 10 18 H0 Z';
 
 type ChatViewProps = {
   chatPartnerName?: string;
@@ -49,11 +55,12 @@ export default function ChatView({
   const insets = useSafeAreaInsets();
   const HEADER_HEIGHT = insets.top + HEADER_CONTENT_HEIGHT;
   const INPUT_BAR_HEIGHT = insets.bottom + INPUT_BAR_CONTENT_HEIGHT;
+  const avatar = profilePicture ?? require('../../assets/profile.jpeg');
 
   const [message, setMessage] = useState('');
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const flatListRef = useRef<FlatList<ChatMessage>>(null);
-  const [renaming, setRenaming] = useState(false);
+  const [activeModal, setActiveModal] = useState<'profile' | 'rename' | null>(null);
   const [alias, setAlias] = useState('');
   const [renameError, setRenameError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -73,12 +80,16 @@ export default function ChatView({
     setRenameError('');
     try {
       await onRename(alias);
-      setRenaming(false);
+      setActiveModal('profile');
     } catch (e) {
       setRenameError(e instanceof Error ? e.message : String(e));
     } finally {
       setSaving(false);
     }
+  };
+
+  const closeProfile = () => {
+    if (!saving) setActiveModal(activeModal === 'rename' ? 'profile' : null);
   };
 
   const handleSend = () => {
@@ -110,45 +121,38 @@ export default function ChatView({
           onContentSizeChange={() => flatListRef.current?.scrollToEnd({ animated: true })}
           ref={flatListRef}
           renderItem={({ item }) => {
-            if (item.isSent) {
-              return (
-                <View
-                  style={{
-                    backgroundColor: '#0078fe',
-                    padding: 10,
-                    marginLeft: '20%',
-                    borderRadius: 20,
-                    marginTop: 5,
-                    marginRight: '5%',
-                    maxWidth: '75%',
-                    alignSelf: 'flex-end',
-                    opacity: item.pending ? 0.6 : 1,
-                  }}
+            const { isSent } = item;
+            const isPending = isSent && item.pending;
+            const bubbleColor = isSent ? SENT_BUBBLE_COLOR : RECEIVED_BUBBLE_COLOR;
+            return (
+              <View
+                needsOffscreenAlphaCompositing={isPending}
+                style={[
+                  styles.bubble,
+                  isSent ? styles.sentBubble : styles.receivedBubble,
+                  { backgroundColor: bubbleColor },
+                  isPending && styles.pendingBubble,
+                ]}
+              >
+                <Svg
+                  aria-hidden
+                  width={12}
+                  height={18}
+                  viewBox="0 0 12 18"
+                  pointerEvents="none"
+                  style={[styles.bubbleTail, isSent ? styles.sentTail : styles.receivedTail]}
                 >
-                  <Text style={{ fontSize: 16, color: '#fff' }}>{item.text}{item.failed ? ' (not sent)' : ''}</Text>
-                  <View style={styles.rightArrow} />
-                  <View style={styles.rightArrowOverlap} />
-                </View>
-              );
-            } else {
-              return (
-                <View
-                  style={{
-                    backgroundColor: '#dedede',
-                    padding: 10,
-                    borderRadius: 20,
-                    marginTop: 5,
-                    marginLeft: '5%',
-                    maxWidth: '75%',
-                    alignSelf: 'flex-start',
-                  }}
-                >
-                  <Text style={{ fontSize: 16, color: '#000' }}>{item.text}</Text>
-                  <View style={styles.leftArrow} />
-                  <View style={styles.leftArrowOverlap} />
-                </View>
-              );
-            }
+                  <Path
+                    d={BUBBLE_TAIL_PATH}
+                    fill={bubbleColor}
+                    transform={isSent ? undefined : 'translate(12 0) scale(-1 1)'}
+                  />
+                </Svg>
+                <Text style={{ fontSize: 16, color: isSent ? '#fff' : '#000' }}>
+                  {item.text}{isSent && item.failed ? ' (not sent)' : ''}
+                </Text>
+              </View>
+            );
           }}
           keyExtractor={(item) => item.id}
         />
@@ -166,42 +170,67 @@ export default function ChatView({
 
       {/* ── Glass Chat Header ──────────────────────────────────────────────── */}
       <ChatHeader
-        profilePicture={profilePicture ?? require('../../assets/profile.jpeg')}
+        profilePicture={avatar}
         chatPartnerName={chatPartnerName}
         username={username}
         onBack={onBack}
-        onRename={() => {
-          setAlias(chatPartnerName);
-          setRenameError('');
-          setRenaming(true);
-        }}
+        onOpenProfile={() => setActiveModal('profile')}
         topInset={insets.top}
       />
-      <Modal visible={renaming} transparent animationType="fade" onRequestClose={() => !saving && setRenaming(false)}>
-        <KeyboardAvoidingView style={styles.renameOverlay} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-          <View style={styles.renameCard}>
-            <Text style={styles.emptyText}>Rename contact</Text>
-            <Text style={styles.emptySubtext}>Only you will see this name.</Text>
-            <TextInput
-              accessibilityLabel="Contact name"
-              autoFocus
-              editable={!saving}
-              maxLength={60}
-              value={alias}
-              onChangeText={setAlias}
-              onSubmitEditing={() => void saveName()}
-              style={styles.renameInput}
-            />
-            {!!renameError && <Text style={styles.renameError}>{renameError}</Text>}
-            <View style={styles.renameActions}>
-              <TouchableOpacity disabled={saving} onPress={() => setRenaming(false)}>
-                <Text style={styles.emptySubtext}>Cancel</Text>
-              </TouchableOpacity>
-              <TouchableOpacity disabled={saving || !alias.trim()} onPress={() => void saveName()}>
-                <Text style={[styles.renameSave, !alias.trim() && { opacity: 0.5 }]}>{saving ? 'Saving...' : 'Save'}</Text>
-              </TouchableOpacity>
+      <Modal visible={activeModal !== null} transparent animationType="fade" onRequestClose={closeProfile}>
+        <KeyboardAvoidingView style={styles.modalOverlay} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+          <ScrollView contentContainerStyle={styles.modalContent} keyboardShouldPersistTaps="handled">
+            <View style={styles.profileCard} accessibilityViewIsModal>
+              <Image source={avatar} style={styles.profileAvatar} accessible={false} />
+              {activeModal === 'rename' ? (
+                <>
+                  <Text style={styles.emptySubtext}>Only you will see this name.</Text>
+                  <TextInput
+                    accessibilityLabel="Contact name"
+                    autoFocus
+                    editable={!saving}
+                    maxLength={60}
+                    value={alias}
+                    onChangeText={setAlias}
+                    onSubmitEditing={() => void saveName()}
+                    style={styles.renameInput}
+                  />
+                  {!!renameError && <Text accessibilityRole="alert" style={styles.renameError}>{renameError}</Text>}
+                </>
+              ) : (
+                <View style={styles.profileNameRow}>
+                  <Text accessibilityRole="header" style={[styles.emptyText, styles.profileName]}>{chatPartnerName}</Text>
+                  <TouchableOpacity
+                    accessibilityLabel="Edit display name"
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setAlias(chatPartnerName);
+                      setRenameError('');
+                      setActiveModal('rename');
+                    }}
+                    style={styles.editName}
+                  >
+                    <Ionicons name="pencil-outline" size={22} color={LucidColors.onSurfaceVariant} />
+                  </TouchableOpacity>
+                </View>
+              )}
+              {!!username && <Text style={styles.emptySubtext}>@{username}</Text>}
+              {activeModal === 'rename' ? (
+                <View style={styles.renameActions}>
+                  <TouchableOpacity accessibilityRole="button" disabled={saving} onPress={closeProfile} style={styles.profileAction}>
+                    <Text style={styles.emptySubtext}>Cancel</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity accessibilityRole="button" disabled={saving || !alias.trim()} onPress={() => void saveName()} style={styles.profileAction}>
+                    <Text style={[styles.modalAction, !alias.trim() && { opacity: 0.5 }]}>{saving ? 'Saving...' : 'Save'}</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : (
+                <TouchableOpacity accessibilityRole="button" onPress={closeProfile} style={styles.profileAction}>
+                  <Text style={styles.modalAction}>Close</Text>
+                </TouchableOpacity>
+              )}
             </View>
-          </View>
+          </ScrollView>
         </KeyboardAvoidingView>
       </Modal>
 
@@ -249,59 +278,46 @@ export default function ChatView({
 }
 
 const styles = StyleSheet.create({
-  renameOverlay: { flex: 1, justifyContent: 'center', padding: 24, backgroundColor: 'rgba(0, 0, 0, 0.55)' },
-  renameCard: { padding: 20, gap: 12, borderRadius: 16, backgroundColor: LucidColors.surfaceContainerLow },
-  renameInput: { padding: 12, borderRadius: 8, backgroundColor: LucidColors.surfaceContainerHigh, color: LucidColors.onSurface },
-  renameActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 24, paddingTop: 8 },
-  renameSave: { color: LucidColors.primary, fontFamily: LucidFonts.interSemiBold },
+  modalOverlay: { flex: 1, backgroundColor: 'rgba(0, 0, 0, 0.55)' },
+  modalContent: { flexGrow: 1, justifyContent: 'center', padding: 16 },
+  modalAction: { color: LucidColors.primary, fontFamily: LucidFonts.interSemiBold },
+  profileCard: { width: '100%', maxWidth: 440, alignSelf: 'center', alignItems: 'center', padding: 28, gap: 16, borderRadius: 24, backgroundColor: LucidColors.surfaceContainerLow },
+  profileAvatar: { width: 96, height: 96, borderRadius: 48 },
+  profileNameRow: { flexDirection: 'row', alignItems: 'center' },
+  profileName: { flexShrink: 1, textAlign: 'center', fontSize: 22 },
+  editName: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
+  profileAction: { minHeight: 44, paddingHorizontal: 16, justifyContent: 'center' },
+  renameInput: { width: '100%', padding: 12, borderRadius: 8, backgroundColor: LucidColors.surfaceContainerHigh, color: LucidColors.onSurface },
+  renameActions: { flexDirection: 'row', gap: 8 },
   renameError: { color: '#ff8080' },
 
-  rightArrow: {
-  position: "absolute",
-  backgroundColor: "#0078fe",
-  //backgroundColor:"red",
-  width: 20,
-  height: 25,
-  bottom: 0,
-  borderBottomLeftRadius: 25,
-  right: -10
-},
-
-rightArrowOverlap: {
-  position: "absolute",
-  backgroundColor: LucidColors.surface,
-  //backgroundColor:"green",
-  width: 20,
-  height: 35,
-  bottom: -6,
-  borderBottomLeftRadius: 18,
-  right: -20
-
-},
-
-/*Arrow head for recevied messages*/
-leftArrow: {
-    position: "absolute",
-    backgroundColor: "#dedede",
-    //backgroundColor:"red",
-    width: 20,
-    height: 25,
+  bubble: {
+    padding: 10,
+    borderRadius: 20,
+    marginTop: 5,
+    maxWidth: '75%',
+  },
+  sentBubble: {
+    alignSelf: 'flex-end',
+    marginLeft: '20%',
+    marginRight: '5%',
+    borderBottomRightRadius: 0,
+  },
+  receivedBubble: {
+    alignSelf: 'flex-start',
+    marginLeft: '5%',
+    borderBottomLeftRadius: 0,
+  },
+  pendingBubble: {
+    opacity: 0.6,
+  },
+  bubbleTail: {
+    position: 'absolute',
     bottom: 0,
-    borderBottomRightRadius: 25,
-    left: -10
-},
-
-leftArrowOverlap: {
-    position: "absolute",
-    backgroundColor: LucidColors.surface,
-    //backgroundColor:"green",
-    width: 20,
-    height: 35,
-    bottom: -6,
-    borderBottomRightRadius: 18,
-    left: -20
-
-},
+  },
+  // Leave two units of overlap so the tail joins the bubble without a seam.
+  sentTail: { right: -10 },
+  receivedTail: { left: -10 },
 
   container: {
     flex: 1,
