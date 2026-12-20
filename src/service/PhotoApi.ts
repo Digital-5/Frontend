@@ -1,5 +1,5 @@
 import type { FetchRequestInit } from 'expo/fetch';
-import { ApiError } from './api';
+import { ApiError, IDENTITY_CHANGED } from './api';
 import { getApiUrl } from './config';
 
 export type PhotoStatus = {
@@ -25,7 +25,16 @@ async function request<T>(
     const { fetch } = require('expo/fetch') as typeof import('expo/fetch');
     const response = await fetch(`${getApiUrl()}/photos/${path}`, init);
     if (controller.signal.aborted) throw new ApiError(0, 'Photo request timed out');
-    if (!response.ok) throw new ApiError(response.status, `HTTP ${response.status}`);
+    if (!response.ok) {
+      let code: string | undefined;
+      if (response.status === 409) {
+        try {
+          const body = await readBounded(response, 4096);
+          if (JSON.parse(new TextDecoder().decode(body)).code === IDENTITY_CHANGED) code = IDENTITY_CHANGED;
+        } catch { /* Unrecognized error body: never display it. */ }
+      }
+      throw new ApiError(response.status, `HTTP ${response.status}`, code);
+    }
     return read(response);
   }
 
@@ -65,11 +74,11 @@ export function enablePhotos(token: string): Promise<void> {
 }
 
 export function uploadPhoto(
-  token: string, recipient: string, transfer: string, bytes: Uint8Array, receiptHash: string,
+  token: string, recipient: string, transfer: string, bytes: Uint8Array, receiptHash: string, recipientIdentityKey: string,
 ): Promise<PhotoStatus> {
   return request(token, `${encodeURIComponent(transfer)}?recipient=${encodeURIComponent(recipient)}`, {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/octet-stream', 'X-Receipt-Hash': receiptHash },
+    headers: { 'Content-Type': 'application/octet-stream', 'X-Receipt-Hash': receiptHash, 'X-Recipient-Identity-Key': recipientIdentityKey },
     body: new Uint8Array(bytes).buffer,
   }, readStatus);
 }
@@ -80,14 +89,14 @@ export function photoStatus(token: string, transfer: string): Promise<PhotoStatu
 
 const MAX_PHOTO_BYTES = 2 * 1024 * 1024;
 
-async function readPhoto(response: Response): Promise<Uint8Array> {
+async function readBounded(response: Response, maximum: number): Promise<Uint8Array> {
   const tooLarge = () => new ApiError(413, 'Photo is too large');
-  if (Number(response.headers.get('Content-Length')) > MAX_PHOTO_BYTES) throw tooLarge();
+  if (Number(response.headers.get('Content-Length')) > maximum) throw tooLarge();
   if (!response.body) return new Uint8Array(0);
 
   // Never use arrayBuffer() here: Content-Length can be absent or incorrect.
   const reader = response.body.getReader();
-  const bytes = new Uint8Array(MAX_PHOTO_BYTES);
+  const bytes = new Uint8Array(maximum);
   let used = 0;
   try {
     for (;;) {
@@ -105,7 +114,7 @@ async function readPhoto(response: Response): Promise<Uint8Array> {
 export function downloadPhoto(token: string, transfer: string): Promise<Uint8Array> {
   return request(token, encodeURIComponent(transfer), {
     method: 'GET', headers: { Accept: 'application/octet-stream' },
-  }, readPhoto);
+  }, r => readBounded(r, MAX_PHOTO_BYTES));
 }
 
 export function ackPhoto(token: string, transfer: string, proof: string): Promise<void> {

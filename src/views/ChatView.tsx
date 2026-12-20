@@ -22,7 +22,7 @@ import { Ionicons } from '@expo/vector-icons';
 import Svg, { Path } from 'react-native-svg';
 import LucidColors from '../theme/lucidColors';
 import LucidFonts from '../theme/lucidFonts';
-import { ChatHeader, Icon } from '../components';
+import { ChatHeader, Icon, IdentityChangedNotice } from '../components';
 import { PhotoAction } from '../components/PhotoAction';
 import { PhotoBubble } from '../components/PhotoBubble';
 import { PhotoAccessError } from './photoPicker';
@@ -132,6 +132,9 @@ export default function ChatView({
           onContentSizeChange={() => flatListRef.current?.scrollToEnd({ animated: true })}
           ref={flatListRef}
           renderItem={({ item }) => {
+            if (item.kind === 'identity-changed') {
+              return <IdentityChangedNotice name={chatPartnerName} fingerprint={item.fingerprint} timestamp={item.timestamp} />;
+            }
             if (item.photo) {
               return <PhotoBubble id={item.id} peer={peer} state={item.photo.state} isSent={item.isSent}
                 onLoad={onLoadPhoto} onRetry={onRetryPhoto} />;

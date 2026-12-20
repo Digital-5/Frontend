@@ -22,7 +22,9 @@ jest.mock('react-native-svg', () => ({ __esModule: true, default: 'Svg', Path: '
 jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0 }) }));
-jest.mock('../src/components', () => ({ Icon: 'Icon', ChatHeader: ({ onBack }: any) =>
+jest.mock('../src/components', () => ({ Icon: 'Icon',
+  IdentityChangedNotice: ({ name, fingerprint }: any) => require('react').createElement('Text', {}, `${name}: ${fingerprint}`),
+  ChatHeader: ({ onBack }: any) =>
   require('react').createElement('Text', { onPress: onBack }, 'Back') }));
 jest.mock('../assets/profile.jpeg', () => 1);
 jest.mock('../src/views/ChatOverview', () => ({ __esModule: true, default: ({ chats, onChatPress }: any) =>
@@ -97,7 +99,7 @@ const message = (state: State, isSent = true): Messenger.ChatMessage => ({
 test.each([
   ['uploading', 'Uploading', false], ['queued', 'Queued', false],
   ['expired', 'Delivery unconfirmed', true], ['delivered', 'Delivered', false],
-  ['failed', 'Not sent', true], ['waiting', 'Waiting for photo', false],
+  ['cancelled', 'Transfer stopped', false], ['failed', 'Not sent', true], ['waiting', 'Waiting for photo', false],
 ] as const)('renders %s with sender retry only when appropriate', async (state, label, retry) => {
   jest.mocked(Messenger.getMessages).mockResolvedValue([message(state)]);
   jest.mocked(Messenger.getPhotoData).mockResolvedValue('/9j/');
@@ -150,4 +152,15 @@ test('web also reports send errors (React Native Web Alert is a no-op)', async (
     Platform.OS = original;
     Reflect.deleteProperty(globalThis, 'window');
   }
+});
+
+test('the safety notice and stopped photo render as distinct rows; the old photo has no retry action', async () => {
+  jest.mocked(Messenger.getMessages).mockResolvedValue([message('cancelled'), {
+    id: 'notice', text: '', timestamp: 2, isSent: false, kind: 'identity-changed', fingerprint: 'new safety number',
+  }]);
+  jest.mocked(Messenger.getPhotoData).mockResolvedValue(null);
+  await openChat();
+  expect(screen.getByText('Friend: new safety number')).toBeTruthy();
+  expect(screen.getByText('Transfer stopped')).toBeTruthy();
+  expect(screen.queryByLabelText('Retry sending photo')).toBeNull();
 });

@@ -56,6 +56,8 @@ Open the updated app on both devices at least once so the recipient advertises s
 
 “Queued” is not “delivered.” The recipient confirms only after it has verified and saved the picture. If 14 days pass without confirmation, use **Retry sending** on the original bubble while the local photo is still available. This creates a fresh encrypted transfer, not a duplicate chat message. Expiry applies to the server transfer, not local chat history or the next text in the conversation.
 
+If a contact moves to a new phone, old photo jobs stop rather than forwarding an old file key or retrying the photo for the new identity. Check the new safety number in the chat and choose the photo again if you still want to send it. The matching backend must check `X-Recipient-Identity-Key` on blob uploads and `recipientIdentityKey` on descriptor envelopes under its account-transfer lock.
+
 For a release check, turn off push and take the recipient offline, then send a photo followed by text. Close the sender, restart a staging API with the same database, and open only the recipient. Verify both appear and that delivery is confirmed when the sender returns. Also check the gallery-cancel and expired-retry flows on a native build; mock picker tests do not exercise OS permissions or the native JPEG encoder.
 
 ---

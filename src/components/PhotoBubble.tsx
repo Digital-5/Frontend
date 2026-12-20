@@ -6,7 +6,7 @@ import { PhotoAction } from './PhotoAction';
 
 const statusText = {
   uploading: 'Uploading', queued: 'Queued', expired: 'Delivery unconfirmed',
-  delivered: 'Delivered', failed: 'Not sent', waiting: 'Waiting for photo',
+  cancelled: 'Transfer stopped', delivered: 'Delivered', failed: 'Not sent', waiting: 'Waiting for photo',
 };
 
 type PhotoBubbleProps = {

@@ -46,6 +46,7 @@ const { decodePhoto, openPhoto } = modules()('service/PhotoProtocol');
 function device(userId, publicKeys, relay, photos) {
   const local = new Map(), secure = new Map();
   const inbox = [], sent = [], receivedPhotos = [];
+  const { ApiError, IDENTITY_CHANGED, hasCode, TRANSFER_IN_PROGRESS } = modules({ './config': {} })('service/api');
   const messenger = modules({
     '../crypto/engine': { call: async (op, args) => {
       const result = await ops[op](args);
@@ -66,7 +67,7 @@ function device(userId, publicKeys, relay, photos) {
       saveValue: async (k, v) => { secure.set(k, v); }, deleteValue: async k => { secure.delete(k); },
     },
     './api': {
-      ApiError: class extends Error {},
+      ApiError, IDENTITY_CHANGED, hasCode, TRANSFER_IN_PROGRESS,
       register: async (_name, upload) => { publicKeys.set(userId, upload); return userId; },
       fetchBundle: async (_token, peer) => {
         const { identityKey, signedPreKey, oneTimePreKeys, oneTimeKemPreKeys } = publicKeys.get(peer);
@@ -74,6 +75,9 @@ function device(userId, publicKeys, relay, photos) {
           kemPreKey: { ...oneTimeKemPreKeys.shift(), lastResort: false } };
       },
       sendEnvelope: async (_token, msg) => {
+        if (publicKeys.get(msg.recipientUserId).identityKey !== msg.recipientIdentityKey) {
+          throw new ApiError(409, 'Moved', IDENTITY_CHANGED);
+        }
         const envelope = { ...msg, id: ++relay.sequence, senderUserId: userId, senderDeviceId: 1 };
         relay.inboxes.get(msg.recipientUserId).push(envelope);
         sent.push(envelope);
@@ -203,4 +207,27 @@ test('expired INITIAL photo is retried once in chat history; later ratchet texts
   t.mock.timers.tick(60_000);
   await alice.messenger.pollMessages();
   assert.equal((await photoRow(alice)).photo.state, 'delivered');
+});
+
+test('an old photo cannot follow a peer to a replacement device; a fresh session carries later text', async () => {
+  const publicKeys = new Map(), relay = { inboxes: new Map(), sequence: 0 };
+  const photos = { enablePhotos: async () => {}, uploadPhoto: async () => { throw new Error('offline'); } };
+  const alice = device('alice', publicKeys, relay, photos);
+  const oldBob = device('bob', publicKeys, relay, photos);
+  await alice.messenger.register('alice'); await oldBob.messenger.register('bobby');
+  await alice.messenger.sendText(oldBob.id, 'first phone'); await oldBob.messenger.pollMessages();
+  await assert.rejects(alice.messenger.sendPhoto(oldBob.id, jpeg));
+  const original = (await alice.messenger.getMessages(oldBob.id)).find(m => m.photo);
+  const bob = device(oldBob.id, publicKeys, relay, photos);
+  await bob.messenger.register('bobby');
+  await bob.messenger.sendText(alice.id, 'from my replacement'); await alice.messenger.pollMessages();
+  const rows = await alice.messenger.getMessages(bob.id);
+  const safety = rows.filter(m => m.kind === 'identity-changed');
+  assert.equal(safety.length, 1);
+  assert.equal(safety[0].fingerprint, (await ops.bundlePeer(publicKeys.get(bob.id))).fingerprint);
+  assert.equal(rows.find(m => m.id === original.id).photo.state, 'cancelled');
+  await assert.rejects(alice.messenger.retryPhoto(bob.id, original.id));
+  await alice.messenger.sendText(bob.id, 'new phone only'); await bob.messenger.pollMessages();
+  assert.deepEqual((await bob.messenger.getMessages(alice.id)).filter(m => !m.isSent).map(m => m.text), ['new phone only']);
+  assert.equal(bob.receivedPhotos.length, 0);
 });

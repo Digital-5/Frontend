@@ -35,10 +35,11 @@ const queued = { expiresAt: 1800000000000, state: 'QUEUED', receipt: null };
 test('uploads only the selected byte range and puts the hash in a header', async () => {
   fetchMock.mockResolvedValue(Response.json(queued));
   const view = Uint8Array.of(11, 0, 255, 128, 42).subarray(1, 4);
-  await expect(uploadPhoto(token, 'a+b &c', 'id/1', view, 'test-hash')).resolves.toEqual(queued);
+  await expect(uploadPhoto(token, 'a+b &c', 'id/1', view, 'test-hash', 'peer-key')).resolves.toEqual(queued);
   const { headers, body } = expectRequest(`${base}/id%2F1?recipient=a%2Bb%20%26c`, 'PUT');
   expect(headers.get('Content-Type')).toBe('application/octet-stream');
   expect(headers.get('X-Receipt-Hash')).toBe('test-hash');
+  expect(headers.get('X-Recipient-Identity-Key')).toBe('peer-key');
   expect(new Uint8Array(await new Response(body).arrayBuffer())).toEqual(Uint8Array.of(0, 255, 128));
 });
 
@@ -151,4 +152,10 @@ test('transport errors are neither logged nor included in the ApiError', async (
   } finally {
     jest.restoreAllMocks();
   }
+});
+
+test('a changed recipient is distinguished from other upload conflicts without exposing server text', async () => {
+  fetchMock.mockResolvedValue(Response.json({ code: 'IDENTITY_CHANGED', message: 'private details' }, { status: 409 }));
+  await expect(uploadPhoto(token, 'peer', 'id', new Uint8Array([1]), 'hash', 'original-key'))
+    .rejects.toMatchObject({ code: 'IDENTITY_CHANGED', status: 409, message: 'HTTP 409' });
 });

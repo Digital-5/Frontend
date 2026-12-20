@@ -1,9 +1,11 @@
 import * as Local from './LocalStore';
 import type { PhotoDescriptor } from './PhotoProtocol';
-import type { SendEnvelope } from 'signal-protocol-react-lib';
+import type { sendEnvelope } from './api';
+
+type BoundEnvelope = Parameters<typeof sendEnvelope>[1];
 
 export type PhotoView = {
-  state: 'uploading' | 'queued' | 'expired' | 'delivered' | 'failed' | 'waiting';
+  state: 'uploading' | 'queued' | 'expired' | 'delivered' | 'failed' | 'waiting' | 'cancelled';
   transfer: string;
   expiresAt?: number;
 };
@@ -20,10 +22,10 @@ type Receipt = Pick<PhotoDescriptor, 'transfer' | 'proof'>;
 export type Outgoing = {
   peer: string; descriptor: PhotoDescriptor; timestamp: number; receiptHash: string; previous: Receipt[];
   phase: 'upload' | 'encrypt' | 'commit' | 'post' | 'status' | 'expired' | 'idle';
-  session?: string; envelope?: SendEnvelope;
+  recipientIdentityKey: string; session?: string; envelope?: BoundEnvelope;
 };
 export type Incoming = { peer: string; localId: string; descriptor: PhotoDescriptor; saved: boolean };
-export type Jobs = { out: Outgoing[]; incoming: Incoming[]; pendingPosts: { transfer: string; envelope: SendEnvelope }[] };
+export type Jobs = { out: Outgoing[]; incoming: Incoming[]; pendingPosts: { transfer: string; envelope: BoundEnvelope }[] };
 const empty: Jobs = { out: [], incoming: [], pendingPosts: [] };
 const jobKey = (self: string) => `photo_jobs_${scope(self)}`;
 // All updates run inside Messenger.exclusive. LocalStore publishes writes in its

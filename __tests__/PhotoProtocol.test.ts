@@ -35,7 +35,7 @@ test('rejects unknown, ambiguous, noncanonical or out-of-range descriptor fields
     expect(decodePhoto(PHOTO_PREFIX + JSON.stringify(bad))).toBeNull();
   }
   const json = JSON.stringify(fields);
-  for (const bad of [json.replace('{', '{"v":2,'), json.slice(0, -1), 'null', '[]', '{}', json + ' ', ' '.repeat(4096) + json]) {
+  for (const bad of ['{"v":2,' + json.slice(1), json.slice(0, -1), 'null', '[]', '{}', json + ' ', ' '.repeat(4096) + json]) {
     expect(decodePhoto(PHOTO_PREFIX + bad)).toBeNull();
   }
   const { id, ...rest } = fields;
