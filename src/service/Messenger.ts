@@ -1041,6 +1041,11 @@ export function parseTransferQr(data: string): string | null {
   return /^B[A-Za-z0-9+/]{43}$/.test(key) ? key : null;
 }
 
+/** This phone's safety number. Contacts see the same number for us, e.g. after a phone switch. */
+export async function getOwnSafetyNumber(): Promise<string> {
+  return call('ownFingerprint', { identity: await getIdentity() });
+}
+
 /** Old phone: validates a scanned key and computes the safety code to compare with the new phone. */
 export async function describeTransferKey(identityKey: string): Promise<{ safetyCode: string }> {
   return { safetyCode: await safetyCodeOf(identityKey) };

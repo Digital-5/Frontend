@@ -4,10 +4,16 @@ Ein modernes **React Native** Projekt mit **Expo** für iOS, Android und Web.
 
 ## Einstellungen und Entwicklerdiagnose
 
-- Unter **Settings → Appearance** lässt sich **Light** oder **Dark** auswählen.
-  Die Auswahl gilt für die ganze App und bleibt nach einem Neustart erhalten.
-  Die Einstellung wird lokal gespeichert und benötigt kein Backend.
-  Ohne gespeicherte Auswahl bleibt Dark der Standard.
+- Unter **Settings → Appearance** lässt sich **System**, **Light** oder **Dark**
+  auswählen. **System** übernimmt das Erscheinungsbild des Betriebssystems und
+  wechselt live mit, wenn es sich bei geöffneter App ändert (ist es unbekannt,
+  gilt Dark). Die Auswahl gilt für die ganze App und bleibt nach einem Neustart
+  erhalten. Die Einstellung wird lokal gespeichert und benötigt kein Backend.
+  Ohne gespeicherte Auswahl ist System der Standard; eine früher gespeicherte
+  Light- oder Dark-Auswahl bleibt erhalten. Damit System dem Betriebssystem
+  folgt, braucht es einen nativen Build mit `"userInterfaceStyle": "automatic"`
+  und `expo-system-ui` (neuer Dev-Build bzw. neue APK); ältere Builds melden
+  weiterhin immer Light.
 - **Settings → Developer diagnostics** ist auch vor der Anmeldung und in der
   Android-Release-APK sichtbar. Die App prüft die gespeicherte Backend-URL beim
   Öffnen der Einstellungen, bei der Rückkehr in den Vordergrund und alle 15

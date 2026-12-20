@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, AppState, BackHandler, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import * as SystemUI from 'expo-system-ui';
 import ChatOverview from './ChatOverview';
 import SignupView from './SignupView';
 import ChatView from './ChatView';
@@ -9,9 +10,9 @@ import SettingsView from './SettingsView';
 import ProfileView from './ProfileView';
 import TransferSendView from './TransferSendView';
 import TransferReceiveView from './TransferReceiveView';
-import { palettes, type ThemeMode } from '../theme/lucidColors';
-import { ThemeContext, useTheme } from '../theme/useTheme';
-import { loadApiUrl, loadThemeMode, POLL_INTERVAL_MS, saveThemeMode } from '../service/config';
+import { palettes, type ThemePreference } from '../theme/lucidColors';
+import { ThemeContext, useTheme, useThemeMode } from '../theme/useTheme';
+import { loadApiUrl, loadThemePreference, POLL_INTERVAL_MS, saveThemePreference } from '../service/config';
 import { errorDetails, errorText } from '../service/errorDetails';
 import { pushAvailable, syncPushToken, watchPush } from '../service/Notifications';
 import * as Messenger from '../service/Messenger';
@@ -33,15 +34,21 @@ function LoadingView() {
 }
 
 export default function AppShell() {
-  const [mode, setMode] = useState<ThemeMode>('dark');
+  const [preference, setPreference] = useState<ThemePreference>('system');
+  const mode = useThemeMode(preference);
   const [themeReady, setThemeReady] = useState(false);
   const [themeError, setThemeError] = useState('');
 
   useEffect(() => {
-    void loadThemeMode().then(setMode)
+    void loadThemePreference().then(setPreference)
       .catch((e: unknown) => setThemeError(`Load appearance\n${errorDetails(e)}`))
       .finally(() => setThemeReady(true));
   }, []);
+
+  // Keeps the native root view behind the app in the applied palette, e.g. during keyboard transitions.
+  useEffect(() => {
+    void SystemUI.setBackgroundColorAsync(palettes[mode].surface);
+  }, [mode]);
 
   return (
     <ThemeContext.Provider value={mode}>
@@ -49,9 +56,10 @@ export default function AppShell() {
       {themeReady ? (
         <AppContent
           initialError={themeError}
-          onChangeTheme={async (nextMode) => {
-            await saveThemeMode(nextMode);
-            setMode(nextMode);
+          themePreference={preference}
+          onChangeTheme={async (nextPreference) => {
+            await saveThemePreference(nextPreference);
+            setPreference(nextPreference);
           }}
         />
       ) : <LoadingView />}
@@ -59,9 +67,10 @@ export default function AppShell() {
   );
 }
 
-function AppContent({ initialError, onChangeTheme }: {
+function AppContent({ initialError, themePreference, onChangeTheme }: {
   initialError: string;
-  onChangeTheme: (mode: ThemeMode) => Promise<void>;
+  themePreference: ThemePreference;
+  onChangeTheme: (preference: ThemePreference) => Promise<void>;
 }) {
   const LucidColors = palettes[useTheme()];
   const [ready, setReady] = useState(false);
@@ -70,6 +79,7 @@ function AppContent({ initialError, onChangeTheme }: {
   const [account, setAccount] = useState<Account | null>(null);
   const [profile, setProfile] = useState<Profile>({ displayName: '', status: '' });
   const [contacts, setContacts] = useState<Contact[]>([]);
+  const [safetyNumber, setSafetyNumber] = useState<string | undefined>();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [error, setError] = useState(initialError);
@@ -118,6 +128,16 @@ function AppContent({ initialError, onChangeTheme }: {
       .catch((e: unknown) => recordError('Load app data', e))
       .finally(() => setReady(true));
   }, [recordError]);
+
+  useEffect(() => {
+    setSafetyNumber(undefined);
+    if (!accountUserId) return;
+    let active = true;
+    Messenger.getOwnSafetyNumber()
+      .then((value) => { if (active) setSafetyNumber(value); })
+      .catch((e: unknown) => recordError('Load safety number', e));
+    return () => { active = false; };
+  }, [accountUserId, recordError]);
 
   useEffect(() => {
     if (!accountUserId) return;
@@ -217,6 +237,7 @@ function AppContent({ initialError, onChangeTheme }: {
         lastError={error}
         onClearError={() => setError('')}
         onError={recordError}
+        themePreference={themePreference}
         onChangeTheme={onChangeTheme}
         onBack={() => setCurrentView('chats')}
         notifications={account && pushAvailable ? {
@@ -297,6 +318,7 @@ function AppContent({ initialError, onChangeTheme }: {
         avatar={require('../../assets/profile.jpeg')}
         onBack={() => setCurrentView('chats')}
         onMoveToNewPhone={() => setCurrentView('transfer')}
+        safetyNumber={safetyNumber}
         onSave={async (changes) => {
           try {
             setProfile(await Messenger.updateProfile(changes));
@@ -314,6 +336,7 @@ function AppContent({ initialError, onChangeTheme }: {
       {currentView === 'chat' && selectedChat && (
         <ChatView
           key={selectedChat.userId}
+          safetyNumber={contacts.find((c) => c.userId === selectedChat.userId)?.fingerprint ?? selectedChat.fingerprint}
           chatPartnerName={selectedChat.name}
           username={selectedChat.username}
           profilePicture={require('../../assets/profile.jpeg')}

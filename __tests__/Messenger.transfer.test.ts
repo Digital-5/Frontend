@@ -189,3 +189,13 @@ describe('old phone', () => {
     await expect(Messenger.pollMessages()).resolves.toBe(0);
   });
 });
+
+test("shows this phone's own safety number, computed from its identity key", async () => {
+  useStore([['identity', 'my-identity']]);
+  jest.mocked(call).mockImplementation((async (op: string, args: { identity?: string }) => {
+    if (op === 'ownFingerprint') return `fp-of-${args.identity}`;
+    throw new Error(`unexpected op ${op}`);
+  }) as typeof call);
+  await expect(Messenger.getOwnSafetyNumber()).resolves.toMatch(/^fp-of-/);
+  expect(call).toHaveBeenCalledWith('ownFingerprint', { identity: expect.any(String) });
+});

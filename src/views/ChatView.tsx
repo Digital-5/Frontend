@@ -24,7 +24,7 @@ import Svg, { Path } from 'react-native-svg';
 import { palettes } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
-import { ChatHeader, Icon, IdentityChangedNotice } from '../components';
+import { ChatHeader, Icon, IdentityChangedNotice, SafetyNumber } from '../components';
 import { PhotoAction } from '../components/PhotoAction';
 import { PhotoBubble } from '../components/PhotoBubble';
 import { PhotoAccessError } from './photoPicker';
@@ -35,6 +35,11 @@ import { MessageMeta } from '../components/MessageMeta';
 const HEADER_CONTENT_HEIGHT = 60;
 const INPUT_BAR_CONTENT_HEIGHT = 68;
 const BUBBLE_TAIL_PATH = 'M0 0 H2 C2 9 5 14 10 16 C12 16.8 12 18 10 18 H0 Z';
+
+// Android treats `color: 'transparent'` on a nested span as unset and draws it in the parent's color,
+// so the spacer must not contain glyphs: figure spaces are as wide as the tabular digits of the time.
+const metaSpacer = (time: string) =>
+  ` \u00a0${time.replace(/\d/g, '\u2007').replace(/:/g, '\u00a0')}${'\u00a0'.repeat(7)}`;
 
 type ChatViewProps = {
   chatPartnerName?: string;
@@ -50,6 +55,8 @@ type ChatViewProps = {
   /** Retries a failed sent message (text or photo). */
   onRetry: (_peer: string, _id: string) => Promise<unknown>;
   onRename: (_name: string) => Promise<void>;
+  /** The contact's safety number as last seen in this chat. */
+  safetyNumber?: string;
 };
 
 export default function ChatView({
@@ -65,6 +72,7 @@ export default function ChatView({
   onLoadPhoto,
   onRetry,
   onRename,
+  safetyNumber,
 }: ChatViewProps) {
   const mode = useTheme();
   const LucidColors = palettes[mode];
@@ -195,11 +203,11 @@ export default function ChatView({
                 </Svg>
                 {isSent ? (
                   <>
-                    {/* The invisible spacer reserves room on the last line for the time pinned to the corner. */}
+                    {/* Glyph-free spacer that reserves room on the last line for the time pinned to the corner. */}
                     <Text style={[styles.messageText, { color: textColor }]}>
                       {item.text}{isFailed ? ` ${failureHint(item)}` : ''}
                       <Text style={styles.metaSpacer} accessible={false} importantForAccessibility="no">
-                        {` \u00a0${time}${'\u00a0'.repeat(7)}`}
+                        {metaSpacer(time)}
                       </Text>
                     </Text>
                     {meta}
@@ -276,6 +284,15 @@ export default function ChatView({
                 </View>
               )}
               {!!username && <Text style={styles.emptySubtext}>@{username}</Text>}
+              {activeModal === 'profile' && (
+                <View style={styles.safetyBlock}>
+                  <Text style={styles.safetyLabel}>Safety number</Text>
+                  <SafetyNumber value={safetyNumber} />
+                  <Text style={styles.safetyHint}>
+                    Should match the number in {chatPartnerName}'s own profile.
+                  </Text>
+                </View>
+              )}
               {activeModal === 'rename' ? (
                 <View style={styles.renameActions}>
                   <TouchableOpacity accessibilityRole="button" disabled={saving} onPress={closeProfile} style={styles.profileAction}>
@@ -345,6 +362,9 @@ export default function ChatView({
 }
 
 const useStyles = themedStyles((LucidColors) => StyleSheet.create({
+  safetyBlock: { alignSelf: 'stretch', gap: 8, marginTop: 8 },
+  safetyLabel: { fontSize: 12, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurfaceVariant, textTransform: 'uppercase', letterSpacing: 1.1 },
+  safetyHint: { fontSize: 12, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant, textAlign: 'center' },
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0, 0, 0, 0.55)' },
   modalContent: { flexGrow: 1, justifyContent: 'center', padding: 16 },
   modalAction: { color: LucidColors.primary, fontFamily: LucidFonts.interSemiBold },
@@ -374,7 +394,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   receivedMeta: { marginRight: 6 },
   // Pinned to the bubble's bottom padding so it lines up with the last text line.
   sentMeta: { position: 'absolute', right: 10, bottom: 10 },
-  metaSpacer: { fontSize: 11, color: 'transparent' },
+  metaSpacer: { fontSize: 11 },
   sentBubble: {
     alignSelf: 'flex-end',
     marginLeft: '20%',

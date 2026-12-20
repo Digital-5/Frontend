@@ -3,7 +3,7 @@ import AppShell from '../src/views/AppShell';
 import * as Messenger from '../src/service/Messenger';
 import { pickChatPhoto, PhotoAccessError } from '../src/views/photoPicker';
 import { Alert, Platform } from 'react-native';
-import { loadThemeMode } from '../src/service/config';
+import { loadThemePreference } from '../src/service/config';
 import { palettes } from '../src/theme/lucidColors';
 import { formatMessageTime } from '../src/views/messageMeta';
 
@@ -17,17 +17,19 @@ jest.mock('react-native', () => {
       React.createElement(React.Fragment, { key: item.id }, renderItem({ item })))),
     StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s }, Platform: { OS: 'android' },
     Keyboard: { addListener: () => ({ remove() {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) },
-    AppState: { addEventListener: () => ({ remove() {} }) }, Alert: { alert: jest.fn() },
+    AppState: { addEventListener: () => ({ remove() {} }) }, Alert: { alert: jest.fn() }, useColorScheme: () => 'dark',
   };
 });
 jest.mock('expo-blur', () => ({ BlurView: 'View' }));
 jest.mock('expo-status-bar', () => ({ StatusBar: () => null }));
+jest.mock('expo-system-ui', () => ({ setBackgroundColorAsync: async () => {} }));
 jest.mock('react-native-svg', () => ({ __esModule: true, default: 'Svg', Path: 'Path' }));
 jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0 }) }));
 jest.mock('../src/components', () => ({ Icon: 'Icon',
   IdentityChangedNotice: ({ name, fingerprint }: any) => require('react').createElement('Text', {}, `${name}: ${fingerprint}`),
+  SafetyNumber: () => null,
   ChatHeader: ({ onBack }: any) =>
   require('react').createElement('Text', { onPress: onBack }, 'Back') }));
 jest.mock('../assets/profile.jpeg', () => 1);
@@ -37,11 +39,11 @@ jest.mock('../src/views/SignupView', () => () => null);
 jest.mock('../src/views/SettingsView', () => () => null);
 jest.mock('../src/views/TransferSendView', () => () => null);
 jest.mock('../src/views/TransferReceiveView', () => () => null);
-jest.mock('../src/service/config', () => ({ loadApiUrl: async () => {}, loadThemeMode: jest.fn(), POLL_INTERVAL_MS: 60000 }));
+jest.mock('../src/service/config', () => ({ loadApiUrl: async () => {}, loadThemePreference: jest.fn(), POLL_INTERVAL_MS: 60000 }));
 jest.mock('../src/service/Notifications', () => ({ pushAvailable: false }));
 jest.mock('../src/service/Messenger', () => ({
   getAccount: async () => ({ userId: 'me' }), getContacts: async () => [{ userId: 'peer', name: 'Friend' }],
-  getProfile: async () => ({ displayName: '', status: '' }),
+  getProfile: async () => ({ displayName: '', status: '' }), getOwnSafetyNumber: async () => '11111 22222',
   pollMessages: async () => 0, replenishPreKeys: async () => {}, markRead: async () => {}, subscribe: jest.fn(),
   getMessages: jest.fn(), sendPhoto: jest.fn(), getPhotoData: jest.fn(), retryMessage: jest.fn(), sendText: jest.fn(),
 }));
@@ -59,7 +61,7 @@ async function openChat() {
 }
 beforeEach(() => {
   jest.resetAllMocks();
-  jest.mocked(loadThemeMode).mockResolvedValue('dark');
+  jest.mocked(loadThemePreference).mockResolvedValue('dark');
   jest.mocked(Messenger.subscribe).mockImplementation(listener => { notify = listener; return () => {}; });
   jest.mocked(Messenger.getMessages).mockResolvedValue([]);
 });
@@ -109,7 +111,7 @@ const icon = (name: string) => screen.UNSAFE_queryAllByProps({ name }).length > 
 const oldLabels = ['Uploading', 'Queued', 'Delivered', 'Not sent', 'Delivery unconfirmed', 'Transfer stopped'];
 
 test.each(['light', 'dark'] as const)('photo bubbles use the chat bubble colors in %s mode', async mode => {
-  jest.mocked(loadThemeMode).mockResolvedValue(mode);
+  jest.mocked(loadThemePreference).mockResolvedValue(mode);
   jest.mocked(Messenger.getMessages).mockResolvedValue([
     message('failed'), { ...message('waiting', false), id: 'incoming' },
   ]);
@@ -203,4 +205,13 @@ test('the safety notice and stopped photo render as distinct rows; the old photo
   expect(screen.getByText('Friend: new safety number')).toBeTruthy();
   expect(screen.getByText('(not sent)')).toBeTruthy();
   expect(screen.queryByHintText('Double tap to retry sending')).toBeNull();
+});
+test('a sent text bubble draws its time once; the space reserved for it has no glyphs', async () => {
+  const timestamp = new Date(2026, 0, 1, 12, 34).getTime();
+  jest.mocked(Messenger.getMessages).mockResolvedValue([{ id: 'text', text: 'Hi', isSent: true, timestamp }]);
+  await openChat();
+  // Android paints `color: 'transparent'` spans in the parent color, so any glyph in the spacer shows up.
+  expect(screen.getAllByText('12:34')).toHaveLength(1);
+  const spacer = screen.getByText('Hi').props.children[2];
+  expect(spacer.props.children).toMatch(/^\s+$/);
 });
