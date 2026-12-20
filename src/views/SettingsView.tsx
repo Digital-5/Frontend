@@ -160,10 +160,15 @@ export default function SettingsView({ account, lastError, onClearError, onError
                 accessibilityRole="radio"
                 accessibilityState={{ checked: themePreference === option, disabled: savingTheme }}
                 disabled={savingTheme}
-                style={themePreference === option ? styles.primaryBtn : [styles.secondaryBtn, styles.themeOption]}
+                style={[styles.themeOption, themePreference === option ? styles.themeOptionActive : styles.themeOptionInactive]}
                 onPress={() => void changeTheme(option)}
               >
-                <Text style={themePreference === option ? styles.primaryText : styles.secondaryText}>
+                <Text
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                  minimumFontScale={0.85}
+                  style={themePreference === option ? styles.primaryText : styles.secondaryText}
+                >
                   {THEME_LABELS[option]}
                 </Text>
               </TouchableOpacity>
@@ -314,14 +319,26 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     borderRadius: 12,
     paddingVertical: 12,
     alignItems: 'center',
+    justifyContent: 'center',
   },
   primaryText: { color: LucidColors.onAction, fontFamily: LucidFonts.interSemiBold, fontSize: 14 },
-  themeOption: { flex: 1 },
+  themeOption: {
+    flex: 1,
+    minWidth: 0,
+    borderRadius: 12,
+    paddingVertical: 12,
+    paddingHorizontal: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  themeOptionActive: { backgroundColor: LucidColors.primaryDim },
+  themeOptionInactive: { backgroundColor: LucidColors.surfaceContainerHigh },
   secondaryBtn: {
     borderRadius: 12,
     paddingVertical: 12,
     paddingHorizontal: 20,
     alignItems: 'center',
+    justifyContent: 'center',
     backgroundColor: LucidColors.surfaceContainerHigh,
   },
   secondaryText: { color: LucidColors.onSurface, fontFamily: LucidFonts.interSemiBold, fontSize: 14 },
