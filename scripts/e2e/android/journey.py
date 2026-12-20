@@ -1,0 +1,137 @@
+"""Two real app sandboxes. Use only accessibility state / Android input, never app internals."""
+import re
+import secrets
+import time
+from xml.etree import ElementTree as ET
+
+APP = 'com.digital5.messenger'
+BASE = 'http://127.0.0.1:18880/api/v1'
+HINT = 'Ask this contact to allow delivery'
+
+class Fail(Exception): pass
+
+def nodes(root):
+    return (n for n in root.iter('node') if n.get('package') == APP and n.get('bounds') not in (None, '[0,0][0,0]'))
+
+def one(root, pred):
+    hits = [n for n in nodes(root) if pred(n)]
+    if len(hits) > 1: raise Fail('ambiguous UI selector')
+    return hits[0] if hits else None
+
+def label(s):
+    return lambda n: s in (n.get('text'), n.get('content-desc'), n.get('hint'))
+
+def bubble(body, status):
+    suffix = {'received':'', 'sent':', Sent to server', 'failed':', failed'}[status]
+    return re.compile(re.escape(body) + r', [0-2]\d:[0-5]\d' + re.escape(suffix)).fullmatch
+
+def denial(desc, body):
+    return bool(re.fullmatch(re.escape(body) + r', [0-2]\d:[0-5]\d, (?:failed|not sent)[.,\s]+' + re.escape(HINT) + r'.*', desc, re.I | re.S))
+
+def denied_node(root, body):
+    # RN Android may append accessibilityHint to content-desc or expose a child Text.
+    for n in nodes(root):
+        d=n.get('content-desc','')
+        if denial(d, body): return n
+        if re.fullmatch(re.escape(body)+r', [0-2]\d:[0-5]\d, (?:failed|not sent)', d, re.I) and any(
+                HINT in v for item in n.iter() for v in item.attrib.values()): return n
+    return None
+
+class UI:
+    def __init__(self, device, role): self.dev, self.role = device, role
+
+    def tree(self):
+        # A failed dump must not allow the previous tree to be consumed.
+        p='/data/local/tmp/d5-ui.xml'
+        self.dev.cmd('shell','rm','-f',p)
+        self.dev.cmd('shell','uiautomator','dump',p)
+        try: return ET.fromstring(self.dev.cmd('exec-out','cat',p))
+        except ET.ParseError: raise Fail(self.role+': invalid hierarchy') from None
+
+    def swipe(self, rect):
+        x1,y1,x2,y2=rect; x=(x1+x2)//2; h=y2-y1
+        self.dev.cmd('shell','input','swipe',str(x),str(y1+3*h//4),str(x),str(y1+h//4),'350')
+
+    def until(self, lookup, what, scroll=False, timeout=55):
+        end=time.monotonic()+timeout; last=0
+        while time.monotonic()<end:
+            root=self.tree(); n=lookup(root)
+            if n is not None: return n
+            if scroll and time.monotonic()-last>3:
+                area=next((x for x in nodes(root) if x.get('scrollable')=='true'),None)
+                if area is not None: self.swipe(rect(area)); last=time.monotonic()
+            time.sleep(.35)
+        raise Fail(f'{self.role}: timeout: {what}')
+
+    def see(self,s,scroll=False):
+        return self.until(lambda root:one(root,label(s)),s,scroll)
+
+    def tap(self,n):
+        if n.get('enabled')=='false': raise Fail(self.role+': control disabled')
+        x1,y1,x2,y2=rect(n)
+        self.dev.cmd('shell','input','tap',str((x1+x2)//2),str((y1+y2)//2))
+
+    def click(self,s,scroll=False): self.tap(self.see(s,scroll))
+
+    def fill(self,placeholder,value):
+        if not re.fullmatch(r'[a-zA-Z0-9 ]+',value): raise Fail('unsafe input')
+        def edit(root): return one(root,lambda n:n.get('class')=='android.widget.EditText' and label(placeholder)(n))
+        self.tap(self.until(edit,'empty '+placeholder))
+        self.dev.cmd('shell','input','text',value.replace(' ','%s'))
+        self.until(lambda root:one(root,lambda n:n.get('class')=='android.widget.EditText' and n.get('text')==value),'typed value readback')
+        # Never send Back blindly: with a hardware keyboard that would navigate away.
+        if re.search(r'\bmInputShown=true\b',self.dev.cmd('shell','dumpsys','input_method')):
+            self.dev.cmd('shell','input','keyevent','4')
+
+    def signup(self,name):
+        self.see('Sign Up'); self.click('Settings')
+        # On a clean install the URL is bundled, not a persisted personal setting.
+        self.until(lambda root:one(root,lambda n:n.get('class')=='android.widget.EditText' and n.get('text')==BASE),'local API URL',True)
+        self.see('Online',True); self.click('Back'); self.fill('Username',name); self.click('Create account'); self.see('New chat')
+
+    def open_chat(self,name):
+        self.click('New chat'); self.fill('Username',name); self.click('Start chat'); self.see('View profile for '+name)
+
+    def send(self,body): self.fill('Type a message...',body); self.click('Send message')
+
+    def message(self,body,status):
+        match=bubble(body,status)
+        return self.until(lambda r:one(r,lambda n:match(n.get('content-desc',''))),status+' message bubble')
+
+
+def rect(n):
+    x1,y1,x2,y2=map(int,re.fullmatch(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',n.get('bounds','')).groups())
+    if x2<=x1 or y2<=y1: raise Fail('empty UI bounds')
+    return x1,y1,x2,y2
+
+def watch(b,peer,positive,forbidden,seconds=15):
+    end=time.monotonic()+seconds; samples=0
+    while samples<3 or time.monotonic()<end:
+        root=b.tree()
+        if one(root,label('View profile for '+peer)) is None or one(root,lambda n:bubble(positive,'received')(n.get('content-desc',''))) is None:
+            raise Fail('Bob is not displaying the known live conversation')
+        for n in nodes(root):
+            if any(s in v for s in forbidden for v in (n.get('content-desc',''),n.get('text',''))):
+                raise Fail('forbidden body appeared on Bob')
+        samples+=1; time.sleep(.4)
+
+def journey(alice,bob,mark):
+    a,b=UI(alice,'Alice'),UI(bob,'Bob'); tag=secrets.token_hex(4); an,bn='alice'+tag,'bob'+tag
+    before,good,reply,after,live=[s+' '+tag for s in ('Pending note','Hello Bob','Hello Alice','Revoked note','Still online')]
+    b.signup(bn); a.signup(an); mark('two-registrations')
+    b.click('Settings'); b.see('Inbox protection is off',True); b.click('Enable inbox protection',True); b.see('Inbox protection is on'); b.click('Back')
+    # Pre-open by username to bind the contact name even before a first inbound envelope.
+    b.open_chat(an); b.see('No messages yet'); b.click('Back to chats')
+    a.open_chat(bn); a.see('Unverified contact · comparison is optional'); a.click('View profile for '+bn)
+    a.click('Request permission to send',True); a.see('Request submitted. This does not mean you can send yet.',True); a.click('Close',True)
+    a.send(before); a.until(lambda r:denied_node(r,before),'permission-specific denial before consent'); mark('request-does-not-authorize')
+    b.click('Settings'); b.click('Accept request from '+an,True); b.see('No pending requests',True); b.click('Back'); b.open_chat(an)
+    b.see('No messages yet'); mark('explicit-approval')
+    a.tap(a.until(lambda r:denied_node(r,before),'original denied bubble for manual retry')); a.message(before,'sent'); b.message(before,'received'); mark('explicit-retry-after-approval')
+    a.send(good); a.message(good,'sent'); b.message(good,'received'); b.send(reply); b.message(reply,'sent'); a.message(reply,'received'); mark('two-way-delivery')
+    b.click('View profile for '+an); b.see('Delivery allowed',True); b.click('Revoke delivery',True); b.see('Delivery not allowed',True); b.click('Close',True)
+    # Reopen reads relay state, rather than relying on the optimistic local toggle.
+    b.click('View profile for '+an); b.see('Delivery not allowed',True); b.click('Close',True)
+    a.send(after); a.until(lambda r:denied_node(r,after),'permission-specific denial after revoke'); mark('revoked-send-denied')
+    watch(b,an,good,[after]); b.send(live); a.message(live,'received'); b.message(live,'sent'); watch(b,an,good,[after],3)
+    mark('recipient-absence-and-reverse-liveness')
