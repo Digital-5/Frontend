@@ -11,7 +11,7 @@ import {
   deserializeOneTimePreKey,
   deserializeSession,
   deserializeSignedPreKey,
-  encodeEC,
+  encodeEC, ENCODE_EC_LENGTH, ENCODE_EC_PREFIX,
   encrypt,
   fingerprint,
   generateIdentity,
@@ -53,18 +53,32 @@ function fromB64(b64: string): Uint8Array {
   return out;
 }
 
+function peerIdentity(raw: Uint8Array) {
+  return { fingerprint: fingerprint(raw), remoteIdentityKey: toB64(encodeEC(raw)) };
+}
+
 function outgoing(session: Session, message: RatchetMessage | InitialMessage) {
   return {
     session: serializeSession(session),
     content: serializeMessage(message),
     type: messageType(message),
-    fingerprint: fingerprint(session.remoteIdentityKey),
-    // Same encoding as PreKeyBundle.identityKey, so the server can compare it with the current key.
-    remoteIdentityKey: toB64(encodeEC(session.remoteIdentityKey)),
+    ...peerIdentity(session.remoteIdentityKey),
   };
 }
 
 export const ops = {
+  async sessionPeer({ session }: { session: string }) {
+    const peer = deserializeSession(session);
+    return { ...peerIdentity(peer.remoteIdentityKey), pending: !!peer.pendingPreKey };
+  },
+
+  async bundlePeer({ identityKey }: { identityKey: string }) {
+    const bytes = fromB64(identityKey);
+    if (bytes.length !== ENCODE_EC_LENGTH || bytes[0] !== ENCODE_EC_PREFIX || toB64(bytes) !== identityKey) {
+      throw new Error('Invalid recipient identity key');
+    }
+    return peerIdentity(bytes.subarray(1));
+  },
   async register({ oneTimeCount }: { oneTimeCount: number }) {
     const identity = generateIdentity();
     const spk = generateSignedPreKey(identity, 1);

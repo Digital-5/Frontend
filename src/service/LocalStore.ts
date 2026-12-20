@@ -1,122 +1,153 @@
-// Fast storage for chats, contacts and bookkeeping. Values live in memory and
-// are written behind to files in the app's private directory, encrypted with a
-// random key kept in SecureStore. Encryption runs in the background crypto
-// engine, so neither reads nor writes block the UI.
 import * as FS from 'expo-file-system/legacy';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import { call } from '../crypto/engine';
 import * as Store from './StoreKeys';
 
 const VAULT_KEY = 'vault_key';
-const dir = `${FS.documentDirectory}vault/`;
+const legacyDir = `${FS.documentDirectory}vault/`;
+const dir = `${FS.documentDirectory}vault-v2/`;
+const tag = 'LocalStore:2:'; // deliberately not valid JSON in the legacy format
+const cache = new Map<string, { value: unknown }>();
+const tails = new Map<string, Promise<unknown>>();
+let keyPromise: Promise<string> | undefined;
+let dirReady: Promise<void> | undefined;
 
-type State = { version: number; saved: number; loop: Promise<void> | null; waiters: Waiter[] };
-type Waiter = { version: number; resolve: () => void; reject: (e: unknown) => void };
+function validate(name: string) {
+  if (!FS.documentDirectory) throw new Error('Private local files unavailable');
+  if (!name || /[^A-Za-z0-9._-]/.test(name) || name === VAULT_KEY) throw new Error('Invalid local storage key');
+}
 
-const cache = new Map<string, unknown>();
-const loading = new Map<string, Promise<unknown>>();
-const states = new Map<string, State>();
-let keyPromise: Promise<string> | null = null;
-let dirReady: Promise<void> | null = null;
-
-function vaultKey(): Promise<string> {
+function vaultKey(allowCreate = false): Promise<string> {
   keyPromise ??= (async () => {
     const existing = await Store.getValue(VAULT_KEY);
     if (existing) return existing;
+    // Never silently rotate the shared key if protected storage is unavailable.
+    // Directory listings are needed only on first provisioning, not normal I/O.
+    if (!allowCreate) throw new Error('Vault key unavailable');
+    for (const folder of [dir, legacyDir]) {
+      if (await exists(folder) && (await FS.readDirectoryAsync(folder)).length) throw new Error('Vault key unavailable');
+    }
     const key = await call('newVaultKey', {});
     await Store.saveValue(VAULT_KEY, key);
     return key;
-  })();
-  keyPromise.catch(() => { keyPromise = null; });
+  })().catch(e => { keyPromise = undefined; throw e; });
   return keyPromise;
 }
 
-function ensureDir(): Promise<void> {
-  dirReady ??= FS.makeDirectoryAsync(dir, { intermediates: true }).catch(async (e: unknown) => {
-    const info = await FS.getInfoAsync(dir);
-    if (!info.exists) {
-      dirReady = null;
-      throw e;
-    }
-  });
-  return dirReady;
+// Serialize disk reads (including migration), writes and cleanup within this JS
+// runtime, but never make one peer wait for another peer's disk operations.
+function ordered<T>(name: string, task: () => Promise<T>): Promise<T> {
+  const previous = tails.get(name) ?? Promise.resolve();
+  const next = previous.then(task, task);
+  tails.set(name, next);
+  const release = () => { if (tails.get(name) === next) tails.delete(name); };
+  void next.then(release, release);
+  return next;
 }
 
-const fileOf = (name: string) => `${dir}${name}.bin`;
+const exists = async (path: string) => (await FS.getInfoAsync(path)).exists;
+const unlink = (path: string) => FS.deleteAsync(path, { idempotent: true });
+// Fixed-size, case-fold-safe filenames. Never enumerate or prefix-delete new records.
+const baseOf = (name: string) => `${dir}${bytesToHex(sha256(utf8ToBytes(name)))}`;
+const activeSlot = async (base: string) => await exists(`${base}.flip`) ? 1 : 0;
+
+async function legacyFiles(name: string) {
+  const bin = `${name}.bin`, tmp = `${bin}.tmp`;
+  if (!await exists(legacyDir + bin) && !await exists(legacyDir + tmp)) return [];
+  // getInfo alone can match a differently cased peer on a case-insensitive volume.
+  const names = await FS.readDirectoryAsync(legacyDir);
+  return [bin, tmp].filter(file => names.includes(file)).map(file => legacyDir + file);
+}
+
+// The *existence* of a zero-byte file selects slot 1; absence selects 0. Only
+// touch the inactive slot until its ciphertext has been read back in full.
+// Creating/unlinking a directory entry has no partial pointer contents, even
+// on iOS where Expo moveAsync unlinks an existing destination before renaming.
+// A process death at any cut selects the old or complete new record. This is
+// not a cross-process lock or an fsync guarantee against hardware power loss.
+async function replace(name: string, value: unknown) {
+  dirReady ??= FS.makeDirectoryAsync(dir, { intermediates: true }).catch(async e => {
+    if (!await exists(dir)) throw e;
+  }).catch(e => { dirReady = undefined; throw e; });
+  await dirReady;
+  const base = baseOf(name);
+  const old = await activeSlot(base);
+  const slot = 1 - old;
+  const path = `${base}.${slot}`;
+  const json = JSON.stringify(value);
+  if (json === undefined) throw new Error('Expected a JSON value');
+  const sealed = await call('seal', { key: await vaultKey(true), plaintext: header(name, slot) + json });
+  await FS.writeAsStringAsync(path, sealed);
+  if (await FS.readAsStringAsync(path) !== sealed) throw new Error('Incomplete local storage write');
+  const flip = `${base}.flip`;
+  // A native error can arrive after the directory entry changed. Only its
+  // observed state decides the commit, not the completion of the native call.
+  await (slot === 1 ? FS.writeAsStringAsync(flip, '') : unlink(flip)).catch(() => {});
+  if (await activeSlot(base) !== slot) throw new Error('Local storage commit failed');
+  // Garbage collection cannot undo (or report failure of) a published commit.
+  await unlink(`${base}.${old}`).catch(() => {});
+  for (const file of await legacyFiles(name).catch(() => [])) await unlink(file).catch(() => {});
+}
+
+// Names are validated ASCII; newlines delimit fields unambiguously. Bind both
+// the logical key and destination inside the existing authenticated encryption.
+const header = (name: string, slot: number) => `${tag}${name}\n${slot}\n`;
 
 async function load<T>(name: string, fallback: T): Promise<T> {
-  const path = fileOf(name);
-  if ((await FS.getInfoAsync(path)).exists) {
+  const base = baseOf(name);
+  const slot = await activeSlot(base);
+  const path = `${base}.${slot}`;
+  if (slot === 1 || await exists(path)) {
     const data = await FS.readAsStringAsync(path);
-    return JSON.parse(await call('open', { key: await vaultKey(), data })) as T;
+    const plain = await call('open', { key: await vaultKey(), data });
+    const prefix = header(name, slot);
+    if (!plain.startsWith(prefix)) throw new Error('Invalid local storage record');
+    return JSON.parse(plain.slice(prefix.length)) as T;
   }
-  // One-time migration from the previous, much slower SecureStore layout.
+  // Committed legacy sources win over a temp left during migration. Use the
+  // authenticated temp only if iOS already unlinked the sole committed file.
+  const [legacyFile] = await legacyFiles(name);
+  const openLegacy = async (file: string) => {
+    const data = await FS.readAsStringAsync(file);
+    return JSON.parse(await call('open', { key: await vaultKey(), data })) as T;
+  };
+  if (legacyFile?.endsWith('.bin')) return openLegacy(legacyFile);
   const legacy = await Store.getValue(name);
-  if (legacy === null) return fallback;
+  if (legacy === null) return legacyFile ? openLegacy(legacyFile) : fallback;
   const value = JSON.parse(legacy) as T;
-  if (!cache.has(name)) cache.set(name, value);
-  await write(name, cache.get(name));
+  await replace(name, value);
   await Store.deleteValue(name);
-  return cache.get(name) as T;
+  return value;
 }
 
-/** Returns the cached value, loading it once from disk. Do not mutate the result. */
+/** Cached/optimistic, not a commit receipt. Do not mutate the result. */
 export async function read<T>(name: string, fallback: T): Promise<T> {
-  if (cache.has(name)) return cache.get(name) as T;
-  let pending = loading.get(name);
-  if (!pending) {
-    pending = load(name, fallback).then((value) => {
-      if (!cache.has(name)) cache.set(name, value);
-      return cache.get(name);
-    }).finally(() => loading.delete(name));
-    loading.set(name, pending);
-  }
-  return (await pending) as T;
+  validate(name);
+  if (cache.has(name)) return cache.get(name)!.value as T;
+  return ordered(name, async () => {
+    if (!cache.has(name)) {
+      const value = await load(name, fallback);
+      if (!cache.has(name)) cache.set(name, { value });
+    }
+    return cache.get(name)!.value as T;
+  });
 }
 
 export function peek<T>(name: string): T | undefined {
-  return cache.get(name) as T | undefined;
+  return cache.get(name)?.value as T | undefined;
 }
 
-/** Updates the value immediately; the promise resolves once it is on disk. */
-export function write(name: string, value: unknown): Promise<void> {
-  cache.set(name, value);
-  let state = states.get(name);
-  if (!state) {
-    state = { version: 0, saved: 0, loop: null, waiters: [] };
-    states.set(name, state);
-  }
-  const s = state;
-  const version = ++s.version;
-  const done = new Promise<void>((resolve, reject) => s.waiters.push({ version, resolve, reject }));
-  if (!s.loop) {
-    s.loop = persist(name, s).finally(() => { s.loop = null; });
-  }
-  return done;
-}
-
-async function persist(name: string, s: State) {
-  try {
-    while (s.saved < s.version) {
-      const version = s.version;
-      const plaintext = JSON.stringify(cache.get(name));
-      const sealed = await call('seal', { key: await vaultKey(), plaintext });
-      await ensureDir();
-      const tmp = `${fileOf(name)}.tmp`;
-      await FS.writeAsStringAsync(tmp, sealed);
-      await FS.moveAsync({ from: tmp, to: fileOf(name) });
-      s.saved = version;
-      s.waiters = s.waiters.filter((w) => {
-        if (w.version > version) return true;
-        w.resolve();
-        return false;
-      });
+/** Publish to memory immediately; await this promise before acknowledging a job. */
+export async function write(name: string, value: unknown): Promise<void> {
+  validate(name);
+  const entry = { value };
+  cache.set(name, entry);
+  return ordered(name, async () => {
+    try { await replace(name, value); }
+    catch (e) {
+      if (cache.get(name) === entry) cache.delete(name);
+      throw e;
     }
-  } catch (e) {
-    console.warn(`Saving ${name} failed`, e);
-    const waiters = s.waiters;
-    s.waiters = [];
-    // Forget unsaved versions so the next write retries.
-    s.saved = s.version;
-    waiters.forEach((w) => w.reject(e));
-  }
+  });
 }
