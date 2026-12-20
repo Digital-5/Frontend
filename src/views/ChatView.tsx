@@ -20,7 +20,8 @@ import { BlurView } from 'expo-blur';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 import Svg, { Path } from 'react-native-svg';
-import LucidColors from '../theme/lucidColors';
+import { palettes } from '../theme/lucidColors';
+import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
 import { ChatHeader } from '../components';
 import type { ChatMessage } from '../service/Messenger';
@@ -28,7 +29,6 @@ import type { ChatMessage } from '../service/Messenger';
 const HEADER_CONTENT_HEIGHT = 60;
 const INPUT_BAR_CONTENT_HEIGHT = 68;
 const SENT_BUBBLE_COLOR = '#0078fe';
-const RECEIVED_BUBBLE_COLOR = '#dedede';
 const BUBBLE_TAIL_PATH = 'M0 0 H2 C2 9 5 14 10 16 C12 16.8 12 18 10 18 H0 Z';
 
 type ChatViewProps = {
@@ -52,6 +52,9 @@ export default function ChatView({
   onSend,
   onRename,
 }: ChatViewProps) {
+  const mode = useTheme();
+  const LucidColors = palettes[mode];
+  const styles = useStyles();
   const insets = useSafeAreaInsets();
   const HEADER_HEIGHT = insets.top + HEADER_CONTENT_HEIGHT;
   const INPUT_BAR_HEIGHT = insets.bottom + INPUT_BAR_CONTENT_HEIGHT;
@@ -123,7 +126,7 @@ export default function ChatView({
           renderItem={({ item }) => {
             const { isSent } = item;
             const isPending = isSent && item.pending;
-            const bubbleColor = isSent ? SENT_BUBBLE_COLOR : RECEIVED_BUBBLE_COLOR;
+            const bubbleColor = isSent ? SENT_BUBBLE_COLOR : LucidColors.receivedBubble;
             return (
               <View
                 needsOffscreenAlphaCompositing={isPending}
@@ -148,7 +151,7 @@ export default function ChatView({
                     transform={isSent ? undefined : 'translate(12 0) scale(-1 1)'}
                   />
                 </Svg>
-                <Text style={{ fontSize: 16, color: isSent ? '#fff' : '#000' }}>
+                <Text style={{ fontSize: 16, color: isSent ? LucidColors.onAction : LucidColors.onReceivedBubble }}>
                   {item.text}{isSent && item.failed ? ' (not sent)' : ''}
                 </Text>
               </View>
@@ -186,6 +189,7 @@ export default function ChatView({
                 <>
                   <Text style={styles.emptySubtext}>Only you will see this name.</Text>
                   <TextInput
+                    keyboardAppearance={mode}
                     accessibilityLabel="Contact name"
                     autoFocus
                     editable={!saving}
@@ -237,18 +241,19 @@ export default function ChatView({
       {/* ── Glass Input Bar ───────────────────────────────────────────────── */}
       <BlurView
         intensity={50}
-        tint="dark"
+        tint={mode}
         style={[
           styles.inputBar,
           {
             height: keyboardVisible ? INPUT_BAR_CONTENT_HEIGHT + 8 : INPUT_BAR_HEIGHT,
             paddingBottom: keyboardVisible ? 8 : insets.bottom + 8,
-            backgroundColor: 'rgba(37, 34, 63, 0.65)',
+            backgroundColor: LucidColors.glassSurface,
           },
         ]}
       >
         <View style={styles.inputBarInner}>
           <TextInput
+            keyboardAppearance={mode}
             style={styles.input}
             placeholder="Type a message..."
             placeholderTextColor={LucidColors.onSurfaceVariant}
@@ -261,14 +266,14 @@ export default function ChatView({
             <LinearGradient
               colors={
                 message.trim()
-                  ? [LucidColors.primary, LucidColors.primaryDim]
+                  ? [LucidColors.actionGradientStart, LucidColors.primaryDim]
                   : [LucidColors.surfaceContainerHigh, LucidColors.surfaceContainerHigh]
               }
               start={{ x: 0, y: 0 }}
               end={{ x: 1, y: 1 }}
               style={styles.sendButton}
             >
-              <Ionicons name="send" size={18} color="#fff" />
+              <Ionicons name="send" size={18} color={!message.trim() && mode === 'light' ? LucidColors.onSurfaceVariant : LucidColors.onAction} />
             </LinearGradient>
           </TouchableOpacity>
         </View>
@@ -277,7 +282,7 @@ export default function ChatView({
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0, 0, 0, 0.55)' },
   modalContent: { flexGrow: 1, justifyContent: 'center', padding: 16 },
   modalAction: { color: LucidColors.primary, fontFamily: LucidFonts.interSemiBold },
@@ -289,7 +294,7 @@ const styles = StyleSheet.create({
   profileAction: { minHeight: 44, paddingHorizontal: 16, justifyContent: 'center' },
   renameInput: { width: '100%', padding: 12, borderRadius: 8, backgroundColor: LucidColors.surfaceContainerHigh, color: LucidColors.onSurface },
   renameActions: { flexDirection: 'row', gap: 8 },
-  renameError: { color: '#ff8080' },
+  renameError: { color: LucidColors.errorText },
 
   bubble: {
     padding: 10,
@@ -345,7 +350,7 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   errorText: {
-    color: '#ff8080',
+    color: LucidColors.errorText,
     paddingHorizontal: 12,
     paddingVertical: 6,
   },
@@ -391,4 +396,4 @@ const styles = StyleSheet.create({
     shadowRadius: 8,
     elevation: 8,
   },
-});
+}));

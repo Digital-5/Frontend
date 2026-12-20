@@ -8,7 +8,8 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import LucidColors from '../theme/lucidColors';
+import { palettes } from '../theme/lucidColors';
+import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
 
 type AddChatViewProps = {
@@ -17,6 +18,9 @@ type AddChatViewProps = {
 };
 
 export default function AddChatView({ onClose, onAdd }: AddChatViewProps) {
+  const mode = useTheme();
+  const LucidColors = palettes[mode];
+  const styles = useStyles();
   const insets = useSafeAreaInsets();
   const [username, setUsername] = useState('');
   const [error, setError] = useState('');
@@ -48,6 +52,7 @@ export default function AddChatView({ onClose, onAdd }: AddChatViewProps) {
 
       <View style={styles.searchContainer}>
         <TextInput
+          keyboardAppearance={mode}
           testID="add-chat-username"
           style={styles.searchInput}
           placeholder="Username"
@@ -77,7 +82,7 @@ export default function AddChatView({ onClose, onAdd }: AddChatViewProps) {
     </View>
   );
 }
-const styles = StyleSheet.create({
+const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: LucidColors.surfaceContainerLow,
@@ -146,7 +151,7 @@ const styles = StyleSheet.create({
     fontFamily: LucidFonts.manropeSemiBold,
     color: LucidColors.onSurface,
   },
-  error: { marginHorizontal: 24, marginBottom: 12, color: '#ff8080' },
+  error: { marginHorizontal: 24, marginBottom: 12, color: LucidColors.errorText },
   emptyContainer: {
     flex: 1,
     alignItems: 'center',
@@ -165,4 +170,4 @@ const styles = StyleSheet.create({
     color: LucidColors.onSurfaceVariant,
     textAlign: 'center',
   },
-});
+}));

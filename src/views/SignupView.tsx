@@ -12,7 +12,8 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
-import LucidColors from '../theme/lucidColors';
+import { palettes } from '../theme/lucidColors';
+import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
 
 type SignupViewProps = {
@@ -22,6 +23,9 @@ type SignupViewProps = {
 };
 
 export default function SignupView({ onSubmit, error, onOpenSettings }: SignupViewProps) {
+  const mode = useTheme();
+  const LucidColors = palettes[mode];
+  const styles = useStyles();
   const insets = useSafeAreaInsets();
   const [username, setUsername] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -69,6 +73,7 @@ export default function SignupView({ onSubmit, error, onOpenSettings }: SignupVi
         {/* Username input */}
         <View>
           <TextInput
+            keyboardAppearance={mode}
             style={styles.input}
             placeholder="Username"
             value={username}
@@ -89,14 +94,16 @@ export default function SignupView({ onSubmit, error, onOpenSettings }: SignupVi
           <LinearGradient
             colors={
               username !== ''
-                ? [LucidColors.primary, LucidColors.primaryDim]
+                ? [LucidColors.actionGradientStart, LucidColors.primaryDim]
                 : [LucidColors.surfaceContainerHigh, LucidColors.surfaceContainerHigh]
             }
             start={{ x: 0, y: 0 }}
             end={{ x: 1, y: 1 }}
             style={styles.button}
           >
-            <Text style={styles.buttonText}>{submitting ? 'Creating account...' : 'Create account'}</Text>
+            <Text style={[styles.buttonText, !username && mode === 'light' && styles.disabledText]}>
+              {submitting ? 'Creating account...' : 'Create account'}
+            </Text>
           </LinearGradient>
         </TouchableOpacity>
         {!!error && <Text style={styles.errorText}>{error}</Text>}
@@ -106,7 +113,7 @@ export default function SignupView({ onSubmit, error, onOpenSettings }: SignupVi
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: LucidColors.surface,
@@ -121,7 +128,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   errorText: {
-    color: '#ff8080',
+    color: LucidColors.errorText,
     textAlign: 'center',
   },
   inner: {
@@ -181,7 +188,8 @@ const styles = StyleSheet.create({
   buttonText: {
     fontSize: 16,
     fontFamily: LucidFonts.interSemiBold,
-    color: '#fff',
+    color: LucidColors.onAction,
     letterSpacing: 0.2,
   },
-});
+  disabledText: { color: LucidColors.onSurfaceVariant },
+}));

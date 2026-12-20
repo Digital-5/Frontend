@@ -2,6 +2,27 @@
 
 Ein modernes **React Native** Projekt mit **Expo** für iOS, Android und Web.
 
+## Einstellungen und Entwicklerdiagnose
+
+- Unter **Settings → Appearance** lässt sich **Light** oder **Dark** auswählen.
+  Die Auswahl gilt für die ganze App und bleibt nach einem Neustart erhalten.
+  Die Einstellung wird lokal gespeichert und benötigt kein Backend.
+  Ohne gespeicherte Auswahl bleibt Dark der Standard.
+- **Settings → Developer diagnostics** ist auch vor der Anmeldung und in der
+  Android-Release-APK sichtbar. Die App prüft die gespeicherte Backend-URL beim
+  Öffnen der Einstellungen, bei der Rückkehr in den Vordergrund und alle 15
+  Sekunden, solange die Einstellungen im Vordergrund sind. **Check now** löst
+  eine manuelle Prüfung aus. Der Readiness-Endpunkt (`/api/v1/actuator/health/readiness`
+  bei der Standardkonfiguration) prüft auch die Datenbank. Nur `UP` mit einer
+  erfolgreichen HTTP-Antwort wird als **Online** angezeigt.
+- Die Diagnose zeigt Versions- und Build-Informationen, HTTP-Status, Dauer und
+  Zeitpunkt der letzten Serverprüfung sowie den letzten erfassten App-Fehler mit
+  vorhandenem JavaScript-Stacktrace. App-Fehler bleiben bis zum Löschen,
+  nächsten Fehler oder Neustart sichtbar. Ungefangene JavaScript-Fehler werden
+  nach Möglichkeit separat gespeichert und beim nächsten Start unter
+  **Last crash** angezeigt. Die App überträgt diese Diagnoseinfos nicht.
+  Release-Stacktraces können minifizierte Funktionsnamen enthalten.
+
 ## Messaging and Firebase notifications (Android)
 
 Build the sibling `SignalProtocolReactLib` (`npm ci`, then `npm run build`) and run the

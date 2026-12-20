@@ -1,4 +1,4 @@
-import { lookupUsername, register } from '../src/service/api';
+import { checkServer, lookupUsername, register } from '../src/service/api';
 
 jest.mock('../src/service/config', () => ({ getApiUrl: () => 'https://example.test/api/v1' }));
 
@@ -32,4 +32,39 @@ test('registration also times out without automatically retrying its POST', asyn
   await jest.advanceTimersByTimeAsync(12000);
   await result;
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test('checks readiness on the saved server without an account or credentials', async () => {
+  const fetchMock = jest.fn().mockResolvedValue({ ok: true, status: 200, text: async () => '{"status":"UP"}' });
+  global.fetch = fetchMock;
+
+  await expect(checkServer('https://configured.test/api/v1')).resolves.toMatchObject({
+    state: 'Online', httpStatus: 200, readiness: 'UP',
+  });
+  expect(fetchMock).toHaveBeenCalledWith('https://configured.test/api/v1/actuator/health/readiness',
+    expect.objectContaining({ method: 'GET', headers: { Accept: 'application/json' } }));
+});
+
+test.each([
+  [503, '{"status":"DOWN"}', 'Not ready'],
+  [200, '<html>Proxy default page</html>', 'Unexpected response'],
+  [404, '{}', 'Unexpected response'],
+])('does not report HTTP %i with body %s as online', async (status, body, state) => {
+  global.fetch = jest.fn().mockResolvedValue({
+    ok: status === 200, status, text: async () => body,
+  });
+
+  await expect(checkServer('https://configured.test/api/v1')).resolves.toMatchObject({
+    state, httpStatus: status,
+  });
+});
+
+test('reports a timed-out health check with the original error and stack', async () => {
+  const result = checkServer('https://configured.test/api/v1');
+  await jest.advanceTimersByTimeAsync(12000);
+
+  await expect(result).resolves.toMatchObject({
+    state: 'Unreachable',
+    details: expect.stringMatching(/Server request timed out[\s\S]+Caused by: Error: aborted[\s\S]+\bat\b/),
+  });
 });
