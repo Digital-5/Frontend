@@ -11,7 +11,7 @@ jest.mock('react-native', () => {
   const React = require('react');
   return {
     View: 'View', Text: 'Text', Image: 'Image', TextInput: 'TextInput', ActivityIndicator: 'ActivityIndicator',
-    KeyboardAvoidingView: 'View', Modal: () => null, TouchableOpacity: 'TouchableOpacity',
+    KeyboardAvoidingView: 'View', Modal: () => null, TouchableOpacity: 'TouchableOpacity', Pressable: 'Pressable',
     FlatList: ({ data, renderItem }: any) => React.createElement('View', {}, data.map((item: any) =>
       React.createElement(React.Fragment, { key: item.id }, renderItem({ item })))),
     StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s }, Platform: { OS: 'android' },
@@ -187,4 +187,13 @@ test('the safety notice and stopped photo render as distinct rows; the old photo
   expect(screen.getByText('Friend: new safety number')).toBeTruthy();
   expect(screen.getByText('Transfer stopped')).toBeTruthy();
   expect(screen.queryByLabelText('Retry sending photo')).toBeNull();
+});
+test('a sent text bubble draws its time once; the space reserved for it has no glyphs', async () => {
+  const timestamp = new Date(2026, 0, 1, 12, 34).getTime();
+  jest.mocked(Messenger.getMessages).mockResolvedValue([{ id: 'text', text: 'Hi', isSent: true, timestamp }]);
+  await openChat();
+  // Android paints `color: 'transparent'` spans in the parent color, so any glyph in the spacer shows up.
+  expect(screen.getAllByText('12:34')).toHaveLength(1);
+  const spacer = screen.getByText('Hi').props.children[2];
+  expect(spacer.props.children).toMatch(/^\s+$/);
 });
