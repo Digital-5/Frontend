@@ -1,4 +1,4 @@
-import { checkServer, lookupUsername, register } from '../src/service/api';
+import { ApiError, IDENTITY_CHANGED, checkServer, hasCode, lookupUsername, register, sendEnvelope } from '../src/service/api';
 
 jest.mock('../src/service/config', () => ({ getApiUrl: () => 'https://example.test/api/v1' }));
 
@@ -67,4 +67,18 @@ test('reports a timed-out health check with the original error and stack', async
     state: 'Unreachable',
     details: expect.stringMatching(/Server request timed out[\s\S]+Caused by: Error: aborted[\s\S]+\bat\b/),
   });
+});
+
+test('server error codes are exposed so the app can react to them', async () => {
+  jest.mocked(fetch).mockResolvedValueOnce({
+    ok: false,
+    status: 409,
+    text: async () => JSON.stringify({ message: 'moved', status: '409 CONFLICT', code: IDENTITY_CHANGED }),
+  } as Response);
+  const error = await sendEnvelope('token', {
+    recipientUserId: 'peer', recipientDeviceId: 1, type: 'RATCHET', content: 'ct', recipientIdentityKey: 'key',
+  }).catch((e: unknown) => e);
+  expect(error).toBeInstanceOf(ApiError);
+  expect(error).toMatchObject({ status: 409, message: 'moved', code: IDENTITY_CHANGED });
+  expect(hasCode(error, IDENTITY_CHANGED)).toBe(true);
 });

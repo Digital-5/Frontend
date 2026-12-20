@@ -3,21 +3,35 @@ import { getApiUrl } from './config';
 import { errorDetails } from './errorDetails';
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string, cause?: unknown) {
+  // code is a machine-readable reason from the server, e.g. IDENTITY_CHANGED.
+  code?: string;
+
+  constructor(public status: number, message: string, { code, cause }: { code?: string; cause?: unknown } = {}) {
     super(message, { cause });
+    this.code = code;
   }
 }
+
+/** The recipient moved to a new phone; the session must be rebuilt from a fresh bundle. */
+export const IDENTITY_CHANGED = 'IDENTITY_CHANGED';
+/** The recipient (or this account) is moving to a new phone right now; try again later. */
+export const TRANSFER_IN_PROGRESS = 'ACCOUNT_TRANSFER_IN_PROGRESS';
+
+export const hasCode = (e: unknown, code: string): e is ApiError => e instanceof ApiError && e.code === code;
 
 async function request<T>(method: string, path: string, token: string | null, body?: unknown): Promise<T> {
   const { response, text } = await transport(method, path, token, body);
   if (!response.ok) {
     let message = text;
+    let code: string | undefined;
     try {
-      message = JSON.parse(text).message ?? text;
+      const body = JSON.parse(text);
+      message = body.message ?? text;
+      code = typeof body.code === 'string' ? body.code : undefined;
     } catch {
       // not JSON
     }
-    throw new ApiError(response.status, message || `HTTP ${response.status}`);
+    throw new ApiError(response.status, message || `HTTP ${response.status}`, { code });
   }
   return (text ? (JSON.parse(text) as T) : (undefined as T));
 }
@@ -39,9 +53,9 @@ async function transport(method: string, path: string, token: string | null, bod
     return { response, text: await response.text() };
   } catch (e) {
     if (controller.signal.aborted) {
-      throw new ApiError(0, `Server request timed out at ${baseUrl}. Check your connection and server URL.`, e);
+      throw new ApiError(0, `Server request timed out at ${baseUrl}. Check your connection and server URL.`, { cause: e });
     }
-    throw new ApiError(0, `Cannot reach ${baseUrl}. Check your internet connection, DNS, and server URL.`, e);
+    throw new ApiError(0, `Cannot reach ${baseUrl}. Check your internet connection, DNS, and server URL.`, { cause: e });
   } finally {
     clearTimeout(timer);
   }
@@ -126,7 +140,9 @@ export const uploadOneTimes = (
 export const fetchBundle = (token: string, userId: string, deviceId: number) =>
   request<PreKeyBundle>('GET', `/keys/${encodeURIComponent(userId)}/${deviceId}/bundle`, token);
 
-export const sendEnvelope = (token: string, envelope: SendEnvelope) =>
+// recipientIdentityKey is the key the message was encrypted for; the server rejects it with
+// IDENTITY_CHANGED if the recipient has since moved to a new phone.
+export const sendEnvelope = (token: string, envelope: SendEnvelope & { recipientIdentityKey: string }) =>
   request<Envelope>('POST', '/messages', token, envelope);
 
 export const pendingEnvelopes = (token: string) =>
