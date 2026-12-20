@@ -1,18 +1,18 @@
-// One worker = one JS runtime. Only the two on-disk directories survive terminate()/boot().
+// One process per device. Only its on-disk storage survives a cold restart.
 import process from 'node:process';
-import { Worker, workerData, parentPort, isMainThread } from 'node:worker_threads';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
 import { createRequire } from 'node:module';
-import { join, resolve, dirname, sep } from 'node:path';
+import { join, resolve, dirname } from 'node:path';
 import { URL } from 'node:url';
 import { compileFunction } from 'node:vm';
 import { readFileSync, realpathSync } from 'node:fs';
-import { mkdir } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import { hostAdapters, observeFetch } from './host.mjs';
 
-export async function bootDevice(side, base) {
+export function bootDevice(side, base, { dropResponse = false } = {}) {
   assert(['sender', 'recipient'].includes(side));
-  const worker = new Worker(new URL(import.meta.url), { workerData: { side, base } });
+  const worker = fork(new URL(import.meta.url), [side, base, String(dropResponse)], { serialization: 'advanced' });
   let pending, closed = false;
   const failed = () => pending?.reject(new Error('Worker stopped'));
   worker.on('error', failed); worker.on('exit', () => { closed = true; failed(); });
@@ -23,10 +23,15 @@ export async function bootDevice(side, base) {
   const call = async (name, ...args) => {
     assert(!pending && !closed, 'one operation per device at a time');
     try { return await new Promise((resolve, reject) => {
-      pending = { resolve, reject }; worker.postMessage({ name, args });
+      pending = { resolve, reject }; worker.send({ name, args });
     }); } finally { pending = null; }
   };
-  return { call, close: async () => { if (!closed) { await worker.terminate(); closed = true; } } };
+  return { call, close: async () => {
+    if (closed) return;
+    const exited = once(worker, 'exit');
+    worker.kill('SIGKILL');
+    await exited;
+  } };
 }
 
 // Same TS/CommonJS resolution approach as ../ratchet-fixture.mjs,
@@ -54,19 +59,18 @@ function appModules(root, adapters) {
   return name => load(join(root, 'src', name));
 }
 
-if (!isMainThread && parentPort && workerData?.side) {
-  const { side, base } = workerData;
-  const root = resolve('frontend'), home = resolve('devices', side);
-  await mkdir(home, { recursive: true, mode: 0o700 });
+if (process.send) {
+  const [side, base, dropResponse] = process.argv.slice(2);
+  const home = resolve('devices', side);
   process.env.EXPO_PUBLIC_API_URL = base;
-  const trace = observeFetch(base);
-  const load = appModules(root, await hostAdapters(home + sep));
-  load('crypto/engine').fail('headless host'); // real engine's supported inline path -> core -> pinned library
+  const trace = observeFetch(base, dropResponse === 'true');
+  const load = appModules(process.env.APP_FRONTEND, await hostAdapters(home));
+  load('crypto/engine').fail('headless host'); // real engine's supported inline path -> core -> Signal library
   const messenger = load('service/Messenger');
-  parentPort.on('message', async ({ name, args }) => {
+  process.on('message', async ({ name, args }) => {
     try {
-      const value = name === '$dropNextPostResponse' ? trace.arm() : name === '$trace' ? trace.snapshot() : await messenger[name](...args);
-      parentPort.postMessage({ value });
-    } catch (e) { parentPort.postMessage({ error: true, status: Number.isInteger(e.status) ? e.status : undefined }); }
+      const value = name === '$trace' ? trace : await messenger[name](...args);
+      process.send({ value });
+    } catch (e) { process.send({ error: true, status: Number.isInteger(e.status) ? e.status : undefined }); }
   });
 }

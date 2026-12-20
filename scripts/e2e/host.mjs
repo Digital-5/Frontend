@@ -1,7 +1,6 @@
 import { mkdir, readFile, writeFile, rm, readdir, stat } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { URL } from 'node:url';
-import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 
 export async function hostAdapters(home) {
@@ -31,10 +30,9 @@ export async function hostAdapters(home) {
 
 // Observe only requests that the real app made. Never generate a request or response.
 // No token, body, ciphertext, key, or wire digest is logged or written to evidence.
-export function observeFetch(base) {
+export function observeFetch(base, dropResponse) {
   assert.match(base, /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/api\/v1$/);
   const fetch = globalThis.fetch, posts = [], inboxes = [], acks = [];
-  let armed = false;
   globalThis.fetch = async (input, options) => {
     const url = new URL(input);
     assert.equal(url.origin, new URL(base).origin); assert(url.href.startsWith(base + '/'));
@@ -42,12 +40,13 @@ export function observeFetch(base) {
     const res = await fetch(url, { ...options, redirect: 'error' });
     if (path === '/messages' && options.method === 'POST') {
       const headers = new globalThis.Headers(options.headers), key = headers.get('idempotency-key'), created = headers.get('x-message-created-at');
-      const signature = createHash('sha256').update(JSON.stringify([options.body, key, created])).digest('hex');
-      const dropped = armed && res.status === 201;
+      const dropped = dropResponse && res.status === 201;
       const envelope = res.ok ? await (dropped ? res : res.clone()).json() : null;
-      posts.push({ type: JSON.parse(options.body).type, keyed: /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(key) && /^\d+$/.test(created),
-        signature, id: envelope?.id, status: res.status, dropped });
-      if (dropped) { armed = false; throw new TypeError('Injected response loss'); }
+      posts.push({ body: options.body, key, created, id: envelope?.id, status: res.status });
+      if (dropped) {
+        dropResponse = false;
+        throw new TypeError('Injected response loss');
+      }
     } else if (path === '/messages' && options.method === 'GET' && res.ok) {
       inboxes.push((await res.clone().json()).map(e => e.id));
     } else if (options.method === 'DELETE' && /^\/messages\/\d+$/.test(path)) {
@@ -55,5 +54,5 @@ export function observeFetch(base) {
     }
     return res;
   };
-  return { arm: () => { assert(!armed); armed = true; }, snapshot: () => ({ posts, inboxes, acks }) };
+  return { posts, inboxes, acks };
 }
