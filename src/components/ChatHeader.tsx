@@ -9,6 +9,7 @@ type ChatHeaderProps = {
   chatPartnerName: string;
   username?: string;
   onBack: () => void;
+  onOpenProfile: () => void;
   onRename: () => void;
   topInset?: number;
 };
@@ -20,6 +21,7 @@ export default function ChatHeader({
   chatPartnerName,
   username,
   onBack,
+  onOpenProfile,
   onRename,
   topInset = 0,
 }: ChatHeaderProps) {
@@ -42,13 +44,19 @@ export default function ChatHeader({
           <Ionicons name="chevron-back" size={26} color={LucidColors.onSurface} />
         </TouchableOpacity>
 
-        <View style={styles.profileArea}>
+        <TouchableOpacity
+          accessibilityRole="button"
+          accessibilityLabel={`View profile for ${chatPartnerName}`}
+          onPress={onOpenProfile}
+          style={styles.profileArea}
+          activeOpacity={0.7}
+        >
           <Image source={profilePicture} style={styles.avatar} />
           <View style={styles.chatInfo}>
             <Text style={styles.name} numberOfLines={1}>{chatPartnerName}</Text>
             {username && username !== chatPartnerName && <Text style={styles.username}>@{username}</Text>}
           </View>
-        </View>
+        </TouchableOpacity>
 
         <TouchableOpacity accessibilityLabel="Rename contact" onPress={onRename} style={styles.moreButton} activeOpacity={0.7}>
           <Ionicons name="pencil-outline" size={22} color={LucidColors.onSurfaceVariant} />

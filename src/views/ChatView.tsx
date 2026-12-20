@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import {
   FlatList,
   ActivityIndicator,
+  Image,
   KeyboardAvoidingView,
   Modal,
   StyleSheet,
@@ -17,18 +18,18 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurView } from 'expo-blur';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
-import LucidColors from '../theme/lucidColors';
 import Svg, { Path } from 'react-native-svg';
+import LucidColors from '../theme/lucidColors';
 import LucidFonts from '../theme/lucidFonts';
 import { ChatHeader } from '../components';
 import type { ChatMessage } from '../service/Messenger';
 
 const HEADER_CONTENT_HEIGHT = 60;
 const INPUT_BAR_CONTENT_HEIGHT = 68;
-
 const SENT_BUBBLE_COLOR = '#0078fe';
 const RECEIVED_BUBBLE_COLOR = '#dedede';
 const BUBBLE_TAIL_PATH = 'M0 0 H2 C2 9 5 14 10 16 C12 16.8 12 18 10 18 H0 Z';
+
 type ChatViewProps = {
   chatPartnerName?: string;
   profilePicture?: ImageSourcePropType;
@@ -53,11 +54,12 @@ export default function ChatView({
   const insets = useSafeAreaInsets();
   const HEADER_HEIGHT = insets.top + HEADER_CONTENT_HEIGHT;
   const INPUT_BAR_HEIGHT = insets.bottom + INPUT_BAR_CONTENT_HEIGHT;
+  const avatar = profilePicture ?? require('../../assets/profile.jpeg');
 
   const [message, setMessage] = useState('');
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const flatListRef = useRef<FlatList<ChatMessage>>(null);
-  const [renaming, setRenaming] = useState(false);
+  const [activeModal, setActiveModal] = useState<'profile' | 'rename' | null>(null);
   const [alias, setAlias] = useState('');
   const [renameError, setRenameError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -77,7 +79,7 @@ export default function ChatView({
     setRenameError('');
     try {
       await onRename(alias);
-      setRenaming(false);
+      setActiveModal(null);
     } catch (e) {
       setRenameError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -163,20 +165,33 @@ export default function ChatView({
 
       {/* ── Glass Chat Header ──────────────────────────────────────────────── */}
       <ChatHeader
-        profilePicture={profilePicture ?? require('../../assets/profile.jpeg')}
+        profilePicture={avatar}
         chatPartnerName={chatPartnerName}
         username={username}
         onBack={onBack}
+        onOpenProfile={() => setActiveModal('profile')}
         onRename={() => {
           setAlias(chatPartnerName);
           setRenameError('');
-          setRenaming(true);
+          setActiveModal('rename');
         }}
         topInset={insets.top}
       />
-      <Modal visible={renaming} transparent animationType="fade" onRequestClose={() => !saving && setRenaming(false)}>
-        <KeyboardAvoidingView style={styles.renameOverlay} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-          <View style={styles.renameCard}>
+      <Modal visible={activeModal === 'profile'} transparent animationType="fade" onRequestClose={() => setActiveModal(null)}>
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalCard, styles.profileCard]} accessibilityViewIsModal>
+            <Image source={avatar} style={styles.profileAvatar} accessible={false} />
+            <Text accessibilityRole="header" style={[styles.emptyText, styles.profileName]}>{chatPartnerName}</Text>
+            {!!username && <Text style={styles.emptySubtext}>@{username}</Text>}
+            <TouchableOpacity accessibilityRole="button" onPress={() => setActiveModal(null)} style={styles.profileClose}>
+              <Text style={styles.modalAction}>Close</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
+      <Modal visible={activeModal === 'rename'} transparent animationType="fade" onRequestClose={() => !saving && setActiveModal(null)}>
+        <KeyboardAvoidingView style={styles.modalOverlay} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+          <View style={styles.modalCard}>
             <Text style={styles.emptyText}>Rename contact</Text>
             <Text style={styles.emptySubtext}>Only you will see this name.</Text>
             <TextInput
@@ -191,11 +206,11 @@ export default function ChatView({
             />
             {!!renameError && <Text style={styles.renameError}>{renameError}</Text>}
             <View style={styles.renameActions}>
-              <TouchableOpacity disabled={saving} onPress={() => setRenaming(false)}>
+              <TouchableOpacity disabled={saving} onPress={() => setActiveModal(null)}>
                 <Text style={styles.emptySubtext}>Cancel</Text>
               </TouchableOpacity>
               <TouchableOpacity disabled={saving || !alias.trim()} onPress={() => void saveName()}>
-                <Text style={[styles.renameSave, !alias.trim() && { opacity: 0.5 }]}>{saving ? 'Saving...' : 'Save'}</Text>
+                <Text style={[styles.modalAction, !alias.trim() && { opacity: 0.5 }]}>{saving ? 'Saving...' : 'Save'}</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -246,11 +261,15 @@ export default function ChatView({
 }
 
 const styles = StyleSheet.create({
-  renameOverlay: { flex: 1, justifyContent: 'center', padding: 24, backgroundColor: 'rgba(0, 0, 0, 0.55)' },
-  renameCard: { padding: 20, gap: 12, borderRadius: 16, backgroundColor: LucidColors.surfaceContainerLow },
+  modalOverlay: { flex: 1, justifyContent: 'center', padding: 24, backgroundColor: 'rgba(0, 0, 0, 0.55)' },
+  modalCard: { padding: 20, gap: 12, borderRadius: 16, backgroundColor: LucidColors.surfaceContainerLow },
+  modalAction: { color: LucidColors.primary, fontFamily: LucidFonts.interSemiBold },
+  profileCard: { width: '100%', maxWidth: 360, alignSelf: 'center', alignItems: 'center' },
+  profileAvatar: { width: 72, height: 72, borderRadius: 36 },
+  profileName: { textAlign: 'center' },
+  profileClose: { minHeight: 44, paddingHorizontal: 16, justifyContent: 'center' },
   renameInput: { padding: 12, borderRadius: 8, backgroundColor: LucidColors.surfaceContainerHigh, color: LucidColors.onSurface },
   renameActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 24, paddingTop: 8 },
-  renameSave: { color: LucidColors.primary, fontFamily: LucidFonts.interSemiBold },
   renameError: { color: '#ff8080' },
 
   bubble: {
