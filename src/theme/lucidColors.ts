@@ -32,6 +32,7 @@ export const LucidColors = {
   inversePrimary:         '#6834eb',
   actionGradientStart:   '#b6a0ff',
   onAction:              '#ffffff',
+  sentBubble:            '#0078fe',
   receivedBubble:        '#dedede',
   onReceivedBubble:      '#000000',
 

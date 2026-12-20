@@ -23,13 +23,15 @@ import Svg, { Path } from 'react-native-svg';
 import { palettes } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
-import { ChatHeader, IdentityChangedNotice } from '../components';
+import { ChatHeader, Icon, IdentityChangedNotice } from '../components';
+import { PhotoAction } from '../components/PhotoAction';
+import { PhotoBubble } from '../components/PhotoBubble';
+import { PhotoAccessError } from './photoPicker';
 import type { ChatMessage } from '../service/Messenger';
 import { formatMessageTime, messageAccessibilityLabel, sendStatus } from './messageMeta';
 
 const HEADER_CONTENT_HEIGHT = 60;
 const INPUT_BAR_CONTENT_HEIGHT = 68;
-const SENT_BUBBLE_COLOR = '#0078fe';
 const BUBBLE_TAIL_PATH = 'M0 0 H2 C2 9 5 14 10 16 C12 16.8 12 18 10 18 H0 Z';
 
 type ChatViewProps = {
@@ -40,6 +42,10 @@ type ChatViewProps = {
   messages: ChatMessage[];
   loadingMessages: boolean;
   onSend: (_text: string) => void;
+  peer: string;
+  onChoosePhoto: () => Promise<void>;
+  onLoadPhoto: (_peer: string, _id: string) => Promise<string | null>;
+  onRetryPhoto: (_peer: string, _id: string) => Promise<unknown>;
   onRename: (_name: string) => Promise<void>;
 };
 
@@ -51,6 +57,10 @@ export default function ChatView({
   messages,
   loadingMessages,
   onSend,
+  peer,
+  onChoosePhoto,
+  onLoadPhoto,
+  onRetryPhoto,
   onRename,
 }: ChatViewProps) {
   const mode = useTheme();
@@ -128,11 +138,15 @@ export default function ChatView({
             if (item.kind === 'identity-changed') {
               return <IdentityChangedNotice name={chatPartnerName} fingerprint={item.fingerprint} timestamp={item.timestamp} />;
             }
+            if (item.photo) {
+              return <PhotoBubble id={item.id} peer={peer} state={item.photo.state} isSent={item.isSent}
+                onLoad={onLoadPhoto} onRetry={onRetryPhoto} />;
+            }
             const { isSent } = item;
             const isPending = isSent && item.pending;
             const status = sendStatus(item);
             const isFailed = status === 'failed';
-            const bubbleColor = isFailed ? LucidColors.outline : isSent ? SENT_BUBBLE_COLOR : LucidColors.receivedBubble;
+            const bubbleColor = isFailed ? LucidColors.outline : isSent ? LucidColors.sentBubble : LucidColors.receivedBubble;
             const textColor = isSent ? LucidColors.onAction : LucidColors.onReceivedBubble;
             const time = formatMessageTime(item.timestamp);
             const meta = (
@@ -294,6 +308,11 @@ export default function ChatView({
         ]}
       >
         <View style={styles.inputBarInner}>
+          <PhotoAction label="Choose a photo" busyColor={LucidColors.primary} onPress={onChoosePhoto} onError={(error) => error instanceof PhotoAccessError
+            ? 'Access to the selected photo was denied. Choose a photo you can open.'
+            : 'Could not send this photo. Try again or choose another still image.'}>
+            <Icon name="image" size={24} color={LucidColors.primary} />
+          </PhotoAction>
           <TextInput
             keyboardAppearance={mode}
             style={styles.input}

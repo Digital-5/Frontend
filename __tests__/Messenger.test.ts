@@ -3,6 +3,10 @@ import * as Messenger from '../src/service/Messenger';
 import * as Store from '../src/service/StoreKeys';
 import { call } from '../src/crypto/engine';
 
+// Photo transport is a native module; text-only tests need no network or media crypto.
+jest.mock('../src/service/PhotoApi', () => ({ enablePhotos: jest.fn() }));
+jest.mock('../src/service/PhotoProtocol', () => ({ decodePhoto: () => null,
+  escapePhotoText: (text: string) => text, unescapePhotoText: (text: string) => text }));
 jest.mock('../src/crypto/engine', () => ({ call: jest.fn() }));
 jest.mock('../src/service/LocalStore', () => {
   const values = new Map<string, unknown>();
@@ -143,7 +147,7 @@ const mockCall = (override: (op: string, args: CallArgs) => unknown) => {
 
 const envelopeFrom = (peer: string, id: number, content = 'encrypted') => ({
   id, senderUserId: peer, senderUsername: peer, senderDeviceId: 1,
-  recipientUserId: 'self', recipientDeviceId: 1, type: 'RATCHET' as const, content,
+  recipientUserId: 'self', recipientDeviceId: 1, type: content === 'initial' ? 'INITIAL' as const : 'RATCHET' as const, content,
 });
 
 const initialAware = (op: string, args: CallArgs) =>
@@ -175,6 +179,9 @@ test('a contact who moved to a new phone gets a fresh handshake and a visible no
 
 test('messages to a contact who is moving stay pending and are sent on a later poll', async () => {
   jest.mocked(api.sendEnvelope).mockRejectedValueOnce(new api.ApiError(423, 'moving', { code: api.TRANSFER_IN_PROGRESS }));
+  // This chat is already on the fresh session established above.
+  mockCall(op => op === 'encrypt' ? { session: 'fresh', content: 'ct-new', type: 'RATCHET',
+    fingerprint: 'fp-new', remoteIdentityKey: 'new-key' } : undefined);
   const held = async () => (await Messenger.getMessages('peer')).find((m) => m.text === 'later please');
   await expect(Messenger.sendText('peer', 'later please')).resolves.toBeUndefined();
   expect(await held()).toMatchObject({ pending: true });
@@ -192,9 +199,10 @@ test('a new handshake replaces the session and keeps the old one for late messag
   storeValues.set('spk_1', 'spk');
   storeValues.set('kem_1', 'kem');
   mockCall((op, args) => {
+    if (op === 'sessionPeer') return { remoteIdentityKey: 'carol-key', fingerprint: 'fp-carol', pending: false };
     if (op === 'respond') return { session: 'carol-new', text: 'hi again', fingerprint: 'fp-carol' };
     if (op === 'decrypt') {
-      if (args.session === 'carol-old') return { session: 'carol-old-2', text: 'late message', fingerprint: 'fp-carol' };
+      if (args.content !== 'initial' && args.session === 'carol-old') return { session: 'carol-old-2', text: 'late message', fingerprint: 'fp-carol' };
       throw new Error('bad MAC');
     }
     return initialAware(op, args);
@@ -218,8 +226,11 @@ test('a new handshake replaces the session and keeps the old one for late messag
 test('a handshake from a contact with a new key shows the notice before their message', async () => {
   storeValues.set('spk_1', 'spk');
   storeValues.set('kem_1', 'kem');
+  jest.mocked(api.fetchBundle).mockResolvedValueOnce({ identityKey: 'dave-new-key' } as never);
   let fingerprint = 'fp-dave';
   mockCall((op, args) => {
+    if (op === 'sessionPeer') return { remoteIdentityKey: 'old-key', fingerprint: 'fp-dave', pending: false };
+    if (op === 'bundlePeer') return { remoteIdentityKey: 'dave-new-key', fingerprint: 'fp-dave-new' };
     if (op === 'respond') return { session: `dave-${fingerprint}`, text: `hello from ${fingerprint}`, fingerprint };
     if (op === 'decrypt') throw new Error('bad MAC');
     return initialAware(op, args);

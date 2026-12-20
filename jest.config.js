@@ -1,8 +1,10 @@
 module.exports = {
   testEnvironment: 'node',
   transform: {
-    '^.+\\.(ts|tsx)$': 'babel-jest',
+    '^.+\\.[jt]sx?$': 'babel-jest',
   },
+  // Exercise the same ESM crypto modules as the app rather than substituting mocks.
+  transformIgnorePatterns: ['/node_modules/(?!@noble/(?:ciphers|hashes)/)'],
   testMatch: [
     '**/__tests__/**/*.[jt]s?(x)',
     '**/?(*.)+(spec|test).[jt]s?(x)',

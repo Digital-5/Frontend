@@ -4,6 +4,7 @@ import { StatusBar } from 'expo-status-bar';
 import ChatOverview from './ChatOverview';
 import SignupView from './SignupView';
 import ChatView from './ChatView';
+import { pickChatPhoto } from './photoPicker';
 import SettingsView from './SettingsView';
 import ProfileView from './ProfileView';
 import { palettes, type ThemeMode } from '../theme/lucidColors';
@@ -74,8 +75,25 @@ function AppContent({ initialError, onChangeTheme }: {
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushError, setPushError] = useState('');
   const accountUserId = account?.userId;
+  const chatSession = useRef(0);
   const selectedChatRef = useRef<Contact | null>(null);
   selectedChatRef.current = currentView === 'chat' ? selectedChat : null;
+
+  // Open and subscription reads share one ordering, including a quick reopen
+  // of the same peer. A slow snapshot must not undo a newer delivery receipt.
+  const messageRead = useRef(0);
+  const loadChatMessages = useCallback(async (peer: string) => {
+    const request = ++messageRead.current;
+    const isCurrent = () => request === messageRead.current && selectedChatRef.current?.userId === peer;
+    try {
+      const items = await Messenger.getMessages(peer);
+      if (isCurrent()) setMessages(items);
+    } catch (e) {
+      if (isCurrent()) throw e;
+    } finally {
+      if (isCurrent()) setLoadingMessages(false);
+    }
+  }, []);
 
   const recordError = useCallback((operation: string, e: unknown) => {
     setError(`${operation}\n${errorDetails(e)}`);
@@ -165,9 +183,7 @@ function AppContent({ initialError, onChangeTheme }: {
       if (!active) return;
       void refresh().catch((e: unknown) => { if (active) recordError('Refresh app data', e); });
       const peer = selectedChatRef.current?.userId;
-      if (peer) void Messenger.getMessages(peer).then((items) => {
-        if (active && selectedChatRef.current?.userId === peer) setMessages(items);
-      }).catch((e: unknown) => { if (active) recordError('Load messages', e); });
+      if (peer) void loadChatMessages(peer).catch((e: unknown) => { if (active) recordError('Load messages', e); });
     });
     return () => {
       active = false;
@@ -175,22 +191,19 @@ function AppContent({ initialError, onChangeTheme }: {
       appState.remove();
       stopPush?.();
       unsubscribe();
+      selectedChatRef.current = null;
     };
-  }, [accountUserId, recordError]);
+  }, [accountUserId, loadChatMessages, recordError]);
 
   const openChat = async (contact: Contact) => {
+    chatSession.current++;
     selectedChatRef.current = contact;
     setMessages([]);
     setLoadingMessages(true);
     setSelectedChat(contact);
     setCurrentView('chat');
-    try {
-      const items = await Messenger.getMessages(contact.userId);
-      if (selectedChatRef.current?.userId === contact.userId) setMessages(items);
-      await Messenger.markRead(contact.userId);
-    } finally {
-      if (selectedChatRef.current?.userId === contact.userId) setLoadingMessages(false);
-    }
+    await loadChatMessages(contact.userId);
+    if (selectedChatRef.current?.userId === contact.userId) await Messenger.markRead(contact.userId);
   };
 
   if (!ready) return <LoadingView />;
@@ -272,6 +285,16 @@ function AppContent({ initialError, onChangeTheme }: {
           messages={messages}
           loadingMessages={loadingMessages}
           onBack={() => setCurrentView('chats')}
+          peer={selectedChat.userId}
+          onLoadPhoto={Messenger.getPhotoData}
+          onRetryPhoto={Messenger.retryPhoto}
+          onChoosePhoto={async () => {
+            const session = chatSession.current;
+            const jpeg = await pickChatPhoto();
+            if (jpeg && chatSession.current === session && selectedChatRef.current?.userId === selectedChat.userId) {
+              await Messenger.sendPhoto(selectedChat.userId, jpeg);
+            }
+          }}
           onSend={(text) => {
             void Messenger.sendText(selectedChat.userId, text).catch((e: unknown) => recordError('Send message', e));
           }}
