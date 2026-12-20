@@ -27,6 +27,7 @@ jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0 }) }));
 jest.mock('../src/components', () => ({ Icon: 'Icon',
   IdentityChangedNotice: ({ name, fingerprint }: any) => require('react').createElement('Text', {}, `${name}: ${fingerprint}`),
+  SafetyNumber: () => null,
   ChatHeader: ({ onBack }: any) =>
   require('react').createElement('Text', { onPress: onBack }, 'Back') }));
 jest.mock('../assets/profile.jpeg', () => 1);
@@ -40,7 +41,7 @@ jest.mock('../src/service/config', () => ({ loadApiUrl: async () => {}, loadThem
 jest.mock('../src/service/Notifications', () => ({ pushAvailable: false }));
 jest.mock('../src/service/Messenger', () => ({
   getAccount: async () => ({ userId: 'me' }), getContacts: async () => [{ userId: 'peer', name: 'Friend' }],
-  getProfile: async () => ({ displayName: '', status: '' }),
+  getProfile: async () => ({ displayName: '', status: '' }), getOwnSafetyNumber: async () => '11111 22222',
   pollMessages: async () => 0, replenishPreKeys: async () => {}, markRead: async () => {}, subscribe: jest.fn(),
   getMessages: jest.fn(), sendPhoto: jest.fn(), getPhotoData: jest.fn(), retryMessage: jest.fn(), sendText: jest.fn(),
 }));

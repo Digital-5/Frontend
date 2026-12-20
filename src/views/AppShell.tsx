@@ -70,6 +70,7 @@ function AppContent({ initialError, onChangeTheme }: {
   const [account, setAccount] = useState<Account | null>(null);
   const [profile, setProfile] = useState<Profile>({ displayName: '', status: '' });
   const [contacts, setContacts] = useState<Contact[]>([]);
+  const [safetyNumber, setSafetyNumber] = useState<string | undefined>();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [error, setError] = useState(initialError);
@@ -118,6 +119,16 @@ function AppContent({ initialError, onChangeTheme }: {
       .catch((e: unknown) => recordError('Load app data', e))
       .finally(() => setReady(true));
   }, [recordError]);
+
+  useEffect(() => {
+    setSafetyNumber(undefined);
+    if (!accountUserId) return;
+    let active = true;
+    Messenger.getOwnSafetyNumber()
+      .then((value) => { if (active) setSafetyNumber(value); })
+      .catch((e: unknown) => recordError('Load safety number', e));
+    return () => { active = false; };
+  }, [accountUserId, recordError]);
 
   useEffect(() => {
     if (!accountUserId) return;
@@ -297,6 +308,7 @@ function AppContent({ initialError, onChangeTheme }: {
         avatar={require('../../assets/profile.jpeg')}
         onBack={() => setCurrentView('chats')}
         onMoveToNewPhone={() => setCurrentView('transfer')}
+        safetyNumber={safetyNumber}
         onSave={async (changes) => {
           try {
             setProfile(await Messenger.updateProfile(changes));
@@ -314,6 +326,7 @@ function AppContent({ initialError, onChangeTheme }: {
       {currentView === 'chat' && selectedChat && (
         <ChatView
           key={selectedChat.userId}
+          safetyNumber={contacts.find((c) => c.userId === selectedChat.userId)?.fingerprint ?? selectedChat.fingerprint}
           chatPartnerName={selectedChat.name}
           username={selectedChat.username}
           profilePicture={require('../../assets/profile.jpeg')}
