@@ -29,7 +29,7 @@ export interface Chat {
   timestamp: string;
   avatar: ImageSourcePropType;
   unreadCount: number;
-  /** The contact moved to a new phone in the last few days. */
+  /** The contact’s security code changed in the last few days. */
   movedRecently?: boolean;
 }
 
@@ -151,10 +151,10 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
               start={{ x: 0, y: 0 }}
               end={{ x: 1, y: 0 }}
               style={styles.movedChip}
-              accessibilityLabel="Moved to a new phone"
+              accessibilityLabel="Security code changed"
             >
               <Ionicons name="phone-portrait-outline" size={10} color={LucidColors.tertiaryText} />
-              <Text style={styles.movedChipText}>New phone</Text>
+              <Text style={styles.movedChipText}>Code changed</Text>
             </LinearGradient>
           )}
           <Text

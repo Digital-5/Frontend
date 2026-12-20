@@ -10,7 +10,7 @@ const mockWrite = jest.fn(async (name: string, value: unknown) => {
 const mockSave = jest.fn(async (name: string, value: string) => { mockSecure.set(name, value); });
 const mockDelete = jest.fn(async (name: string) => { mockSecure.delete(name); });
 const mockApi = { enablePhotos: jest.fn(), uploadPhoto: jest.fn(), photoStatus: jest.fn(), downloadPhoto: jest.fn(), ackPhoto: jest.fn() };
-const mockRelay = { ...jest.requireActual<typeof import('../src/service/api')>('../src/service/api'), pendingEnvelopes: jest.fn(), sendEnvelope: jest.fn(), acknowledge: jest.fn(), fetchBundle: jest.fn() };
+const mockRelay = { ...jest.requireActual<typeof import('../src/service/api')>('../src/service/api'), textReplaySupported: jest.fn(async () => false), pendingEnvelopes: jest.fn(), sendEnvelope: jest.fn(), acknowledge: jest.fn(), fetchBundle: jest.fn() };
 const mockCrypto = jest.fn();
 let mockSeq = 0;
 const mockProtocol = {
@@ -24,7 +24,7 @@ jest.mock('../src/service/PhotoProtocol', () => mockProtocol);
 jest.mock('../src/service/PhotoApi', () => mockApi);
 jest.mock('../src/crypto/engine', () => ({ call: mockCrypto }));
 jest.mock('../src/service/api', () => mockRelay);
-jest.mock('../src/service/config', () => ({ DEVICE_ID: 1 }));
+jest.mock('../src/service/config', () => ({ DEVICE_ID: 1, getApiUrl: () => 'fixture' }));
 jest.mock('../src/service/StoreKeys', () => ({
   getValue: async (name: string) => mockSecure.get(name) ?? null, saveValue: mockSave, deleteValue: mockDelete,
 }));
@@ -461,7 +461,7 @@ test.each(['upload', 'commit', 'post', 'superseded'] as const)('legacy %s work w
   expect(mockDisk.get(key)).toEqual({ incoming: [], out: [], pendingPosts: [] });
 });
 
-test('held literal text survives restart and rebuild; an old uncertain photo POST does not follow it', async () => {
+test('held literal text survives restart; neither old text nor uncertain photo POST follows a new key', async () => {
   mockRelay.sendEnvelope.mockRejectedValueOnce(Error('offline'));
   await expect(messenger.sendPhoto('peer', jpeg)).rejects.toThrow();
   mockRelay.sendEnvelope.mockRejectedValueOnce(new mockRelay.ApiError(423, 'moving', { code: mockRelay.TRANSFER_IN_PROGRESS }));
@@ -469,19 +469,23 @@ test('held literal text survives restart and rebuild; an old uncertain photo POS
   expect((await messenger.getMessages('peer')).at(-1)).toMatchObject({ pending: true });
   messenger = launch();
   const base = mockCrypto.getMockImplementation()!;
-  mockCrypto.mockImplementation((op, args) => op === 'initiate' ? { type: 'INITIAL', content: 'fresh text',
+  mockCrypto.mockImplementation((op, args) => op === 'sessionPeer' && args.session === 'fresh session'
+    ? { remoteIdentityKey: 'new-key', fingerprint: 'new-fp' } : op === 'ownFingerprint' ? 'self-fp' : op === 'initiate' ? { type: 'INITIAL', content: 'fresh text',
     session: 'fresh session', fingerprint: 'new-fp', remoteIdentityKey: 'new-key' } : base(op, args));
   mockRelay.fetchBundle.mockResolvedValue({ identityKey: 'new-key' });
   mockRelay.sendEnvelope.mockClear().mockRejectedValueOnce(new mockRelay.ApiError(409, 'moved', { code: mockRelay.IDENTITY_CHANGED }));
   await messenger.pollMessages();
+  expect(mockRelay.sendEnvelope.mock.calls.map(([, e]) => e.recipientIdentityKey)).toEqual(['peer-key']);
+  expect(mockCrypto).not.toHaveBeenCalledWith('initiate', expect.anything());
+  await messenger.confirmIdentity(await messenger.compareIdentity('peer'));
   expect(mockRelay.sendEnvelope.mock.calls.map(([, e]) => [e.recipientIdentityKey, e.content])).toEqual([
-    ['peer-key', 'ct-start++'], ['new-key', 'fresh text'],
+    ['peer-key', 'ct-start+'], ['new-key', 'fresh text'],
   ]);
   expect(mockCrypto).toHaveBeenCalledWith('initiate', expect.objectContaining({ text: 'escaped:control:literal' }));
   const rows = await messenger.getMessages('peer');
   expect(rows.map(m => m.kind ?? m.text)).toEqual(['Photo', 'control:literal', 'identity-changed']);
   expect(rows[0].photo?.state).toBe('cancelled'); expect(rows[1].pending).toBeUndefined();
-  expect(mockDisk.get('outbox')).toEqual([]);
+  expect(mockDisk.get('text_outbox_v1_4_self')).toEqual([]);
 });
 
 test('an authenticated new phone invalidates a suspended download and superseded POSTs, without a second notice on replay', async () => {
@@ -524,9 +528,10 @@ test('flushing held texts leaves the durable queue intact while the first POST i
   let release!: () => void;
   mockRelay.sendEnvelope.mockImplementationOnce(() => new Promise<void>(r => { release = r; }));
   messenger = launch(); const flushing = messenger.pollMessages(); await until(() => !!release);
-  try { expect(mockDisk.get('outbox')).toEqual(['first', 'second'].map(text => expect.objectContaining({ text }))); }
+  try { expect(mockDisk.get('text_outbox_v1_4_self')).toEqual(['ct-start', 'ct-start+'].map(content =>
+    expect.objectContaining({ envelope: expect.objectContaining({ content }) }))); }
   finally { release(); await flushing; }
-  expect(mockDisk.get('outbox')).toEqual([]);
+  expect(mockDisk.get('text_outbox_v1_4_self')).toEqual([]);
 });
 
 test('a stale secondary session cannot roll back a contact pin or resurrect photo jobs', async () => {

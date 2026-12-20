@@ -82,3 +82,27 @@ test('server error codes are exposed so the app can react to them', async () => 
   expect(error).toMatchObject({ status: 409, message: 'moved', code: IDENTITY_CHANGED });
   expect(hasCode(error, IDENTITY_CHANGED)).toBe(true);
 });
+
+test('negotiates authenticated text replay and attaches the pair only to a keyed envelope', async () => {
+  const { textReplaySupported } = jest.requireActual('../src/service/api');
+  const body = { recipientUserId: 'peer', recipientDeviceId: 1, type: 'INITIAL' as const, content: 'ct', recipientIdentityKey: 'key' };
+  const retry = { id: '42cd44ec-9871-4fc9-8104-506f6fc2c0ec', createdAt: 1788000000000 };
+  global.fetch = jest.fn().mockResolvedValueOnce({ ok: true, text: async () => '{"idempotentText":true,"retryWindowSeconds":86400}' })
+    .mockResolvedValue({ ok: true, text: async () => '{"id":92}' });
+  expect(await textReplaySupported('token')).toBe(true);
+  expect(fetch).toHaveBeenNthCalledWith(1, 'https://example.test/api/v1/messages/capabilities', expect.objectContaining({
+    method: 'GET', headers: { Accept: 'application/json', Authorization: 'Bearer token' },
+  }));
+  expect(await sendEnvelope('token', body, retry)).toEqual({ id: 92 });
+  expect(fetch).toHaveBeenNthCalledWith(2, 'https://example.test/api/v1/messages', expect.objectContaining({ body: JSON.stringify(body),
+    headers: expect.objectContaining({ 'Idempotency-Key': retry.id, 'X-Message-Created-At': String(retry.createdAt) }) }));
+  await sendEnvelope('token', body);
+  expect(jest.mocked(fetch).mock.calls[2][1]?.headers).not.toHaveProperty('Idempotency-Key');
+});
+
+test.each([404, 405, 401, 403, 500, 200])('only capability 404/405 means legacy (%i)', async status => {
+  const { textReplaySupported } = jest.requireActual('../src/service/api');
+  global.fetch = jest.fn().mockResolvedValue({ ok: status === 200, status, text: async () => '{}' });
+  if (status === 404 || status === 405) await expect(textReplaySupported('token')).resolves.toBe(false);
+  else await expect(textReplaySupported('token')).rejects.toThrow();
+});

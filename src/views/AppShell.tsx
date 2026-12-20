@@ -21,7 +21,16 @@ import type { Chat } from './ChatOverview';
 
 type ViewName = 'chats' | 'chat' | 'settings' | 'profile' | 'transfer';
 
-// How long the chat list marks a contact who moved to a new phone.
+const inboxActions = {
+  onReadProtection: Messenger.getInboxProtection,
+  onEnableProtection: Messenger.enableInboxProtection,
+  onReadRequests: Messenger.getDeliveryRequests,
+  onAccept: (senderId: string) => Messenger.setDeliveryGrant(senderId, true),
+  onDecline: Messenger.declineDeliveryRequest,
+  onBlock: Messenger.blockDeliveryRequest,
+};
+
+// How long the chat list highlights a changed identity.
 const MOVED_CHIP_MS = 3 * 24 * 60 * 60 * 1000;
 
 function LoadingView() {
@@ -233,6 +242,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   if (currentView === 'settings') {
     return (
       <SettingsView
+        inboxActions={inboxActions}
         account={account}
         lastError={error}
         onClearError={() => setError('')}
@@ -331,19 +341,33 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
     );
   }
 
+  const contact = contacts.find(c => c.userId === selectedChat?.userId) ?? selectedChat;
   return (
     <View style={{ flex: 1, backgroundColor: LucidColors.surface }}>
       {currentView === 'chat' && selectedChat && (
         <ChatView
           key={selectedChat.userId}
-          safetyNumber={contacts.find((c) => c.userId === selectedChat.userId)?.fingerprint ?? selectedChat.fingerprint}
+          safetyNumber={contact?.fingerprint === contact?.rejectedFingerprint ? undefined : contact?.fingerprint}
           chatPartnerName={selectedChat.name}
           username={selectedChat.username}
           profilePicture={require('../../assets/profile.jpeg')}
+          trust={{
+            isRequired: !!contact?.trustRequired,
+            isVerified: !!contact?.verifiedFingerprint && contact.verifiedFingerprint === contact.fingerprint,
+            hasHeld: messages.some(m => m.held),
+            onCompare: () => Messenger.compareIdentity(selectedChat.userId),
+            onMatch: Messenger.confirmIdentity,
+            onMismatch: Messenger.cancelIdentity,
+            onCancelHeld: () => Messenger.cancelHeldTexts(selectedChat.userId, messages.filter(m => m.held).map(m => m.id)),
+          }}
           messages={messages}
           loadingMessages={loadingMessages}
           onBack={() => setCurrentView('chats')}
           peer={selectedChat.userId}
+          onReadProtection={Messenger.getInboxProtection}
+          onRequestDelivery={Messenger.requestDelivery}
+          onReadGrant={Messenger.getDeliveryGrant}
+          onSetGrant={Messenger.setDeliveryGrant}
           onLoadPhoto={Messenger.getPhotoData}
           onRetry={Messenger.retryMessage}
           onChoosePhoto={async () => {

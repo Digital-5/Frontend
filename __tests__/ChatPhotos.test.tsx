@@ -14,7 +14,7 @@ jest.mock('react-native', () => {
     KeyboardAvoidingView: 'View', Modal: () => null, TouchableOpacity: 'TouchableOpacity', Pressable: 'Pressable',
     FlatList: ({ data, renderItem }: any) => React.createElement('View', {}, data.map((item: any) =>
       React.createElement(React.Fragment, { key: item.id }, renderItem({ item })))),
-    StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s }, Platform: { OS: 'android' },
+    StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s }, Platform: { OS: 'android', select: (options: { android: string }) => options.android },
     Keyboard: { addListener: () => ({ remove() {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) },
     AppState: { addEventListener: () => ({ remove() {} }) }, Alert: { alert: jest.fn() }, useColorScheme: () => 'dark',
   };
@@ -123,8 +123,8 @@ test.each(['light', 'dark'] as const)('photo status uses the chat bubble colors 
 });
 
 test.each([
-  ['uploading', 'Uploading', false], ['queued', 'Queued', false],
-  ['expired', 'Delivery unconfirmed', true], ['delivered', 'Delivered', false],
+  ['uploading', 'Uploading', false], ['queued', 'Sent to server', false],
+  ['expired', 'Delivery unconfirmed', true], ['delivered', 'Saved on recipient’s device', false],
   ['cancelled', 'Transfer stopped', false], ['failed', 'Not sent', true], ['waiting', 'Waiting for photo', false],
 ] as const)('renders %s with sender retry only when appropriate', async (state, label, retry) => {
   jest.mocked(Messenger.getMessages).mockResolvedValue([message(state)]);
@@ -159,8 +159,8 @@ test('stale subscription snapshots cannot roll a delivered message back to queue
   await openChat();
   await act(async () => { notify(); notify(); });
   await act(async () => finish([message('queued')]));
-  expect(screen.getByText('Delivered')).toBeTruthy();
-  expect(screen.queryByText('Queued')).toBeNull();
+  expect(screen.getByText('Saved on recipient’s device')).toBeTruthy();
+  expect(screen.queryByText('Sent to server')).toBeNull();
 });
 test('web also reports send errors (React Native Web Alert is a no-op)', async () => {
   const original = Platform.OS;
@@ -196,6 +196,6 @@ test('a sent text bubble draws its time once; the space reserved for it has no g
   await openChat();
   // Android paints `color: 'transparent'` spans in the parent color, so any glyph in the spacer shows up.
   expect(screen.getAllByText('12:34')).toHaveLength(1);
-  const spacer = screen.getByText('Hi').props.children[2];
+  const spacer = screen.getByLabelText('Hi, 12:34, Sent to server').findByProps({ importantForAccessibility: 'no' });
   expect(spacer.props.children).toMatch(/^\s+$/);
 });

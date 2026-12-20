@@ -5,7 +5,7 @@ import { call } from '../src/crypto/engine';
 
 // Photo transport is a native module; text-only tests need no network or media crypto.
 jest.mock('../src/service/PhotoApi', () => ({ enablePhotos: jest.fn() }));
-jest.mock('../src/service/PhotoProtocol', () => ({ decodePhoto: () => null,
+jest.mock('../src/service/PhotoProtocol', () => ({ newPhotoId: () => require('node:crypto').randomUUID(), decodePhoto: () => null,
   escapePhotoText: (text: string) => text, unescapePhotoText: (text: string) => text }));
 jest.mock('../src/crypto/engine', () => ({ call: jest.fn() }));
 jest.mock('../src/service/LocalStore', () => {
@@ -23,6 +23,7 @@ jest.mock('../src/service/api', () => {
     hasCode: actual.hasCode,
     IDENTITY_CHANGED: actual.IDENTITY_CHANGED,
     TRANSFER_IN_PROGRESS: actual.TRANSFER_IN_PROGRESS,
+    textReplaySupported: jest.fn(async () => false), RETRY_WINDOW_SECONDS: 86400,
     fetchBundle: jest.fn(),
     lookupUsername: jest.fn(),
     pendingEnvelopes: jest.fn(),
@@ -31,7 +32,7 @@ jest.mock('../src/service/api', () => {
   };
 });
 jest.mock('../src/service/StoreKeys', () => ({ getValue: jest.fn(), saveValue: jest.fn(), deleteValue: jest.fn() }));
-jest.mock('../src/service/config', () => ({ DEVICE_ID: 1 }));
+jest.mock('../src/service/config', () => ({ DEVICE_ID: 1, getApiUrl: () => 'fixture' }));
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 let storeValues: Map<string, string>;
@@ -49,6 +50,7 @@ beforeEach(() => {
   jest.mocked(api.lookupUsername).mockResolvedValue({ userId: 'peer', username: 'bob123' });
   jest.mocked(call).mockImplementation((async (op: string) => {
     if (op === 'authToken') return 'auth';
+    if (op === 'sessionPeer') return { remoteIdentityKey: 'old-key' };
     if (op === 'inspect') return { initial: false };
     if (op === 'decrypt') return { session: 'session', text: 'hello', fingerprint: 'fp' };
     if (op === 'encrypt') {
@@ -92,10 +94,10 @@ test('a sent message appears immediately, before encryption and delivery finish'
     expect.objectContaining({ content: 'ct', type: 'RATCHET', recipientIdentityKey: 'old-key' }));
 });
 
-test('a failed send stays visible and is marked as not sent', async () => {
+test('a lost legacy response stays visible with uncertain delivery', async () => {
   jest.mocked(api.sendEnvelope).mockRejectedValueOnce(new Error('offline'));
   await expect(Messenger.sendText('peer', 'lost')).rejects.toThrow('offline');
-  expect((await Messenger.getMessages('peer')).at(-1)).toMatchObject({ text: 'lost', failed: true });
+  expect((await Messenger.getMessages('peer')).at(-1)).toMatchObject({ text: 'lost', textOutcome: 'delivery uncertain' });
 });
 
 test('a stalled inbox request does not block marking read or renaming contacts', async () => {
@@ -155,17 +157,20 @@ const initialAware = (op: string, args: CallArgs) =>
     ? (args.content === 'initial' ? { initial: true, signedPreKeyId: 1, kemPreKeyId: 1 } : { initial: false })
     : undefined;
 
-test('a contact who moved to a new phone gets a fresh handshake and a visible notice', async () => {
+test('a changed key gets a visible notice and a fresh handshake after confirmation', async () => {
   await Messenger.startChat('bob123');
   jest.mocked(api.sendEnvelope)
     .mockRejectedValueOnce(new api.ApiError(409, 'moved', { code: api.IDENTITY_CHANGED }))
     .mockResolvedValueOnce({} as never);
-  jest.mocked(api.fetchBundle).mockResolvedValueOnce({ identityKey: 'new-key' } as never);
-  mockCall((op) => (op === 'initiate'
+  jest.mocked(api.fetchBundle).mockResolvedValue({ identityKey: 'new-key' } as never);
+  mockCall((op, args) => op === 'sessionPeer' && args.session === 'fresh' ? { remoteIdentityKey: 'new-key' } : op === 'ownFingerprint' ? 'self-fp' : op === 'bundlePeer' ? { fingerprint: 'fp-new', remoteIdentityKey: 'new-key' } : (op === 'initiate'
     ? { session: 'fresh', content: 'init', type: 'INITIAL', fingerprint: 'fp-new', remoteIdentityKey: 'new-key' }
     : undefined));
 
   await Messenger.sendText('peer', 'are you there?');
+  expect(api.sendEnvelope).not.toHaveBeenCalledWith('auth', expect.objectContaining({ recipientIdentityKey: 'new-key' }));
+  expect(storeValues.has('session_peer')).toBe(false);
+  await Messenger.confirmIdentity(await Messenger.compareIdentity('peer'));
 
   expect(api.sendEnvelope).toHaveBeenLastCalledWith('auth',
     expect.objectContaining({ type: 'INITIAL', content: 'init', recipientIdentityKey: 'new-key' }));
@@ -179,8 +184,8 @@ test('a contact who moved to a new phone gets a fresh handshake and a visible no
 
 test('messages to a contact who is moving stay pending and are sent on a later poll', async () => {
   jest.mocked(api.sendEnvelope).mockRejectedValueOnce(new api.ApiError(423, 'moving', { code: api.TRANSFER_IN_PROGRESS }));
-  // This chat is already on the fresh session established above.
-  mockCall(op => op === 'encrypt' ? { session: 'fresh', content: 'ct-new', type: 'RATCHET',
+  // The previous confirmed send installed the replacement session.
+  mockCall(op => op === 'sessionPeer' ? { remoteIdentityKey: 'new-key' } : op === 'encrypt' ? { session: 'fresh', content: 'ct-new', type: 'RATCHET',
     fingerprint: 'fp-new', remoteIdentityKey: 'new-key' } : undefined);
   const held = async () => (await Messenger.getMessages('peer')).find((m) => m.text === 'later please');
   await expect(Messenger.sendText('peer', 'later please')).resolves.toBeUndefined();
@@ -252,15 +257,16 @@ test('a handshake from a contact with a new key shows the notice before their me
 // --- retrying failed texts ---
 
 test('tapping a failed text re-sends it in place, and a second failure marks it failed again', async () => {
+  jest.mocked(api.textReplaySupported).mockResolvedValue(true);
   storeValues.set('session_frank', 'session');
   jest.mocked(api.sendEnvelope).mockRejectedValueOnce(new Error('offline'));
   await expect(Messenger.sendText('frank', 'retry me')).rejects.toThrow('offline');
   const [failed] = await Messenger.getMessages('frank');
-  expect(failed).toMatchObject({ failed: true });
+  expect(failed).toMatchObject({ textOutcome: 'delivery uncertain' });
 
   jest.mocked(api.sendEnvelope).mockRejectedValueOnce(new Error('still offline'));
   await expect(Messenger.retryMessage('frank', failed.id)).rejects.toThrow('still offline');
-  expect(await Messenger.getMessages('frank')).toEqual([expect.objectContaining({ id: failed.id, failed: true })]);
+  expect(await Messenger.getMessages('frank')).toEqual([expect.objectContaining({ id: failed.id, textOutcome: 'delivery uncertain' })]);
 
   jest.mocked(api.sendEnvelope).mockResolvedValueOnce({} as never);
   await Messenger.retryMessage('frank', failed.id);
@@ -270,14 +276,15 @@ test('tapping a failed text re-sends it in place, and a second failure marks it 
   expect(messages[0].pending).toBeUndefined();
 });
 
-test('texts left pending by a closed app become retryable, held texts stay queued', async () => {
+test('pre-journal pending and unbound held texts never authorize a resend', async () => {
   const Local = jest.requireMock('../src/service/LocalStore') as { write: (_name: string, _value: unknown) => Promise<void> };
   const text = (id: string) => ({ id, text: id, isSent: true, timestamp: 1, pending: true });
-  await Local.write('chat_grace', [text('interrupted'), text('held')]);
+  await Local.write('chat_grace', [text('interrupted'), text('held'), { ...text('old-failure'), pending: false, failed: true }]);
   await Local.write('outbox', [{ peer: 'grace', id: 'held', text: 'held' }]);
 
-  const [interrupted, held] = await Messenger.getMessages('grace');
-  expect(interrupted).toMatchObject({ id: 'interrupted', failed: true, pending: undefined });
-  expect(held).toMatchObject({ id: 'held', pending: true });
+  const [interrupted, held, oldFailure] = await Messenger.getMessages('grace');
+  expect(interrupted).toMatchObject({ id: 'interrupted', textOutcome: 'delivery uncertain', pending: undefined });
+  expect(held).toMatchObject({ id: 'held', textOutcome: 'delivery uncertain' });
   expect(held.failed).toBeUndefined();
+  expect(oldFailure).toMatchObject({ textOutcome: 'delivery uncertain', failed: undefined });
 });

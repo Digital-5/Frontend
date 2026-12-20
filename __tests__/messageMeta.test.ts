@@ -13,6 +13,8 @@ describe('message bubble meta', () => {
   it('derives the send status of own messages only', () => {
     expect(sendStatus(msg({ pending: true }))).toBe('sending');
     expect(sendStatus(msg({ failed: true }))).toBe('failed');
+    expect(sendStatus(msg({ textOutcome: 'delivery uncertain' }))).toBe('delivery uncertain');
+    expect(sendStatus(msg({ textOutcome: 'not sent' }))).toBe('not sent');
     expect(sendStatus(msg({}))).toBe('sent');
     expect(sendStatus(msg({ isSent: false }))).toBeUndefined();
   });

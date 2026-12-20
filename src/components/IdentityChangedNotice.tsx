@@ -5,6 +5,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { palettes } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
+import SafetyNumber from './SafetyNumber';
 
 type Props = {
   name: string;
@@ -17,7 +18,7 @@ const formatDate = (timestamp: number) =>
   new Date(timestamp).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 
 /**
- * Shown in a chat when the contact moved to a new phone, i.e. their identity key changed.
+ * Shown in a chat when the contact’s identity key changed.
  * Tapping it reveals the new safety number so it can be compared in person.
  */
 export default function IdentityChangedNotice({ name, fingerprint, timestamp }: Props) {
@@ -42,9 +43,6 @@ export default function IdentityChangedNotice({ name, fingerprint, timestamp }: 
     setExpanded((value) => !value);
   };
 
-  const groups = fingerprint?.split(' ') ?? [];
-  const rows = [groups.slice(0, 4), groups.slice(4, 8), groups.slice(8, 12)].filter((row) => row.length > 0);
-
   return (
     <Animated.View
       style={[styles.wrapper, {
@@ -60,7 +58,7 @@ export default function IdentityChangedNotice({ name, fingerprint, timestamp }: 
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`${name} moved to a new phone. Safety number changed. ${expanded ? 'Hide' : 'Show'} safety number.`}
+          accessibilityLabel={`${name}’s security code changed. ${expanded ? 'Hide' : 'Show'} safety number.`}
           onPress={toggle}
           style={({ pressed }) => [styles.card, pressed && styles.cardPressed]}
         >
@@ -86,7 +84,7 @@ export default function IdentityChangedNotice({ name, fingerprint, timestamp }: 
               </LinearGradient>
             </View>
             <View style={styles.texts}>
-              <Text style={styles.title} numberOfLines={2}>{name} moved to a new phone</Text>
+              <Text style={styles.title} numberOfLines={2}>{name}’s security code changed</Text>
               <Text style={styles.subtitle}>
                 Safety number changed · {formatDate(timestamp)}
               </Text>
@@ -97,23 +95,14 @@ export default function IdentityChangedNotice({ name, fingerprint, timestamp }: 
           {expanded && (
             <View style={styles.details}>
               <Text style={styles.explainer}>
-                New messages are end-to-end encrypted with {name}'s new key. To be sure nobody is in between,
-                compare this number with the one on their phone.
+                This was the contact code at the time of the change. Use Compare security codes to check the current identity.
               </Text>
-              {rows.length > 0 ? (
-                <View style={styles.fingerprint}>
-                  {rows.map((row, i) => (
-                    <View key={i} style={styles.fingerprintRow}>
-                      {row.map((group, j) => <Text key={j} style={styles.group}>{group}</Text>)}
-                    </View>
-                  ))}
-                </View>
-              ) : (
+              {fingerprint ? <SafetyNumber value={fingerprint} /> : (
                 <Text style={styles.explainer}>The new safety number is not available yet.</Text>
               )}
               <View style={styles.footer}>
                 <Ionicons name="lock-closed" size={11} color={LucidColors.tertiaryText} />
-                <Text style={styles.footerText}>Older messages stay on the old phone</Text>
+                <Text style={styles.footerText}>Viewing this number does not verify the contact</Text>
               </View>
             </View>
           )}
@@ -170,19 +159,6 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   subtitle: { fontSize: 12, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant },
   details: { marginTop: 12, gap: 10 },
   explainer: { fontSize: 13, lineHeight: 18, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant },
-  fingerprint: {
-    gap: 6,
-    paddingVertical: 10,
-    borderRadius: 12,
-    backgroundColor: LucidColors.surfaceContainerHighest,
-  },
-  fingerprintRow: { flexDirection: 'row', justifyContent: 'space-evenly' },
-  group: {
-    fontSize: 15,
-    letterSpacing: 1,
-    color: LucidColors.primary,
-    fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' }),
-  },
   footer: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 },
   footerText: { fontSize: 11, fontFamily: LucidFonts.interRegular, color: LucidColors.tertiaryText },
 }));

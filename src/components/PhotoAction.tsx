@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ActivityIndicator, Alert, Platform, StyleSheet, TouchableOpacity } from 'react-native';
+import { DeliveryDeniedError } from '../service/DeliveryDenied';
 
 type PhotoActionProps = {
   label: string;
@@ -26,7 +27,7 @@ export function PhotoAction({ label, busyColor, onPress, onError, children }: Ph
       await onPress();
     } catch (error) {
       if (mounted.current) {
-        const message = onError(error);
+        const message = error instanceof DeliveryDeniedError ? error.message : onError(error);
         if (Platform.OS === 'web') window.alert(message);
         else Alert.alert('Photo', message);
       }

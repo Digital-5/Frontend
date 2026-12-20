@@ -81,13 +81,19 @@ The push says only **“You have a new message”**: no sender, chat ID, plainte
 or ciphertext is sent to FCM. Opening the app fetches encrypted messages from the
 Backend as usual. Push delivery is best effort; messaging also works without it.
 
+### Comparing security codes
+
+A username lookup opens a chat; it does not verify a person. On first contact you can send without verifying, or choose **Compare security codes**. Compare both full codes in person or on a trusted call: your code should be the contact code on the other device, and vice versa.
+
+If the contact’s identity changes, verification is cleared. Text stays on this device, including after restarting. **Not now** leaves it on hold. **Codes don’t match — cancel** cancels the reviewed sends without trusting the key. Only confirm a match if the codes agree; the button names how many held messages it will send. A change alone does not explain why the key changed.
+
 ### Sending a private photo
 
 Open the updated app on both devices at least once so the recipient advertises support. In a one-to-one chat, choose a photo from the gallery. The sender resizes and re-encodes it as a still JPEG, then encrypts it on-device. Only ciphertext is uploaded: the file key and receipt proof travel in a separate end-to-end encrypted chat message. The sender and recipient do not need to be online at the same time.
 
-“Queued” is not “delivered.” The recipient confirms only after it has verified and saved the picture. If 14 days pass without confirmation, use **Retry sending** on the original bubble while the local photo is still available. This creates a fresh encrypted transfer, not a duplicate chat message. Expiry applies to the server transfer, not local chat history or the next text in the conversation.
+“Sent to server” means the relay accepted the message. Only a photo with a matching receipt says “Saved on recipient’s device.” Neither label means the recipient opened the message. If 14 days pass without confirmation, use **Retry sending** on the original bubble while the local photo is still available. This creates a fresh encrypted transfer, not a duplicate chat message. Expiry applies to the server transfer, not local chat history or the next text in the conversation.
 
-If a contact moves to a new phone, old photo jobs stop rather than forwarding an old file key or retrying the photo for the new identity. Check the new safety number in the chat and choose the photo again if you still want to send it. The matching backend must check `X-Recipient-Identity-Key` on blob uploads and `recipientIdentityKey` on descriptor envelopes under its account-transfer lock.
+If a contact’s identity changes, old photo jobs stop rather than forwarding an old file key or retrying the photo for the new identity. Check the new safety number in the chat and choose the photo again if you still want to send it. The matching backend must check `X-Recipient-Identity-Key` on blob uploads and `recipientIdentityKey` on descriptor envelopes under its account-transfer lock.
 
 For a release check, turn off push and take the recipient offline, then send a photo followed by text. Close the sender, restart a staging API with the same database, and open only the recipient. Verify both appear and that delivery is confirmed when the sender returns. Also check the gallery-cancel and expired-retry flows on a native build; mock picker tests do not exercise OS permissions or the native JPEG encoder.
 

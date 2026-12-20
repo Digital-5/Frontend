@@ -140,18 +140,51 @@ describe('old phone', () => {
     expect(api.cancelTransfer).not.toHaveBeenCalled();
   });
 
-  test('drops messages that still cannot be decrypted so the queue can become empty', async () => {
-    const stuck = { id: 9, senderUserId: 'x', senderDeviceId: 1, recipientUserId: 'u1', recipientDeviceId: 1,
-      type: 'RATCHET' as const, content: 'garbage' };
+  const stuck = { id: 9, senderUserId: 'x', senderDeviceId: 1, recipientUserId: 'u1', recipientDeviceId: 1,
+    type: 'RATCHET' as const, content: 'unreadable fixture' };
+
+  test('stops for review without ACK or approval; cancel needs no further action', async () => {
     jest.mocked(api.pendingEnvelopes).mockResolvedValue([stuck]);
-    jest.mocked(call).mockImplementation((async (op: string, args: { payload?: string }) => {
-      if (op === 'authToken') return 'auth';
-      if (op === 'signTransfer') return `signed(${args.payload})`;
-      throw new Error('cannot decrypt');
-    }) as typeof call);
-    await Messenger.approveTransfer(NEW_KEY);
-    expect(api.acknowledge).toHaveBeenCalledWith('auth', 9);
-    expect(api.approveTransfer).toHaveBeenCalled();
+    await expect(Messenger.approveTransfer(NEW_KEY)).rejects.toMatchObject({ ids: [9] });
+    expect(api.cancelTransfer).toHaveBeenCalledWith('auth');
+    expect(api.acknowledge).not.toHaveBeenCalled();
+    expect(api.approveTransfer).not.toHaveBeenCalled();
+  });
+
+  test('same count but different unreadable IDs require fresh consent', async () => {
+    jest.mocked(api.pendingEnvelopes).mockResolvedValue([{ ...stuck, id: 10 }]);
+    await expect(Messenger.approveTransfer(NEW_KEY, undefined, [9])).rejects.toMatchObject({ ids: [10] });
+    expect(api.acknowledge).not.toHaveBeenCalled();
+    expect(api.approveTransfer).not.toHaveBeenCalled();
+  });
+
+  test('discards the reviewed page only and stops for the next unreadable page', async () => {
+    let page = [stuck];
+    jest.mocked(api.pendingEnvelopes).mockImplementation(async () => [...page]);
+    jest.mocked(api.acknowledge).mockImplementationOnce(async () => { page = [{ ...stuck, id: 11 }]; });
+    await expect(Messenger.approveTransfer(NEW_KEY, undefined, [9])).rejects.toMatchObject({ ids: [11] });
+    expect(jest.mocked(api.acknowledge).mock.calls).toEqual([['auth', 9]]);
+    expect(api.approveTransfer).not.toHaveBeenCalled();
+  });
+
+  test('never ACKs an ID that JSON numbers cannot represent reliably, even on confirmation', async () => {
+    const id = Number.MAX_SAFE_INTEGER + 1;
+    jest.mocked(api.pendingEnvelopes).mockResolvedValue([{ ...stuck, id }]);
+    await expect(Messenger.approveTransfer(NEW_KEY, undefined, [id])).rejects.toThrow('envelope ID');
+    expect(api.acknowledge).not.toHaveBeenCalled();
+    expect(api.approveTransfer).not.toHaveBeenCalled();
+  });
+
+  test('ACKs previously saved mail and discards a confirmed unreadable set before approval', async () => {
+    localValues.set('processed', [8]); // Previously saved; server ACK was lost.
+    let page = [{ ...stuck, id: 8 }, stuck];
+    jest.mocked(api.pendingEnvelopes).mockImplementation(async () => [...page]);
+    jest.mocked(api.acknowledge).mockImplementation(async (_token, id) => { page = page.filter(e => e.id !== id); });
+    await expect(Messenger.approveTransfer(NEW_KEY)).rejects.toMatchObject({ ids: [9] });
+    expect(jest.mocked(api.acknowledge).mock.calls).toEqual([['auth', 8]]);
+    await Messenger.approveTransfer(NEW_KEY, undefined, [9]);
+    expect(jest.mocked(api.acknowledge).mock.calls).toEqual([['auth', 8], ['auth', 9]]);
+    expect(api.approveTransfer).toHaveBeenCalledTimes(1);
   });
 
   test('unlocks the account again if approving fails', async () => {

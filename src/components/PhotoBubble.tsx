@@ -2,11 +2,13 @@ import { useEffect, useState } from 'react';
 import { Image, StyleSheet, Text, View } from 'react-native';
 import type { ChatMessage } from '../service/Messenger';
 import { themedStyles } from '../theme/useTheme';
+import { DELIVERY_DENIED_HINT } from '../service/DeliveryDenied';
 import { PhotoAction } from './PhotoAction';
 
 const statusText = {
-  uploading: 'Uploading', queued: 'Queued', expired: 'Delivery unconfirmed',
-  cancelled: 'Transfer stopped', delivered: 'Delivered', failed: 'Not sent', waiting: 'Waiting for photo',
+  uploading: 'Uploading', queued: 'Sent to server', expired: 'Delivery unconfirmed',
+  cancelled: 'Transfer stopped', failed: 'Not sent', waiting: 'Waiting for photo',
+  permissionRequired: `Delivery not allowed. ${DELIVERY_DENIED_HINT}`,
 };
 
 type PhotoBubbleProps = {
@@ -29,14 +31,15 @@ export function PhotoBubble({ id, peer, isSent, state, onLoad, onRetry }: PhotoB
     }).catch(() => { if (active) setUri(null); });
     return () => { active = false; };
   }, [id, peer, state, onLoad]);
-  const retryable = isSent && (state === 'failed' || state === 'expired');
+  const retryable = isSent && (state === 'failed' || state === 'expired' || state === 'permissionRequired');
   return (
     <View style={[styles.bubble, isSent ? styles.sent : styles.received]}>
       {uri ? <Image accessible accessibilityLabel={isSent ? 'Sent photo' : 'Received photo'}
         style={styles.image} source={{ uri }} resizeMode="contain" onError={() => setUri(null)} />
         : <Text style={textStyle}>{state === 'delivered' ? 'Photo unavailable' : 'Photo'}</Text>}
       <Text style={textStyle} accessibilityLiveRegion="polite">
-        {state === 'failed' && !isSent ? 'Photo unavailable' : statusText[state]}
+        {state === 'delivered' ? (isSent ? 'Saved on recipient’s device' : 'Saved on this device')
+          : state === 'failed' && !isSent ? 'Photo unavailable' : statusText[state]}
       </Text>
       {retryable && <PhotoAction label="Retry sending photo" busyColor={styles.sentText.color} onPress={() => onRetry(peer, id)}
         onError={() => 'Could not retry this photo. Try again or choose another photo.'}>

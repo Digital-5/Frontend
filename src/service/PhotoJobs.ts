@@ -5,7 +5,7 @@ import type { sendEnvelope } from './api';
 type BoundEnvelope = Parameters<typeof sendEnvelope>[1];
 
 export type PhotoView = {
-  state: 'uploading' | 'queued' | 'expired' | 'delivered' | 'failed' | 'waiting' | 'cancelled';
+  state: 'uploading' | 'queued' | 'expired' | 'delivered' | 'failed' | 'waiting' | 'cancelled' | 'permissionRequired';
   transfer: string;
   expiresAt?: number;
 };
@@ -22,6 +22,8 @@ type Receipt = Pick<PhotoDescriptor, 'transfer' | 'proof'>;
 export type Outgoing = {
   peer: string; descriptor: PhotoDescriptor; timestamp: number; receiptHash: string; previous: Receipt[];
   phase: 'upload' | 'encrypt' | 'commit' | 'post' | 'status' | 'expired' | 'idle';
+  // Preserve the exact stage (including a committed envelope), but do not auto-send it.
+  permissionDenied?: boolean;
   recipientIdentityKey: string; session?: string; envelope?: BoundEnvelope;
 };
 export type Incoming = { peer: string; localId: string; descriptor: PhotoDescriptor; saved: boolean };
@@ -43,7 +45,7 @@ export async function editJobs(self: string, edit: (old: Jobs) => Jobs) {
 export async function putOut(self: string, job: Outgoing, superseded?: Outgoing) {
   await editJobs(self, old => ({ ...old,
     out: [...old.out.filter(j => j.peer !== job.peer || j.descriptor.id !== job.descriptor.id), job],
-    pendingPosts: superseded?.phase === 'post' && superseded.envelope ? [...old.pendingPosts,
+    pendingPosts: superseded?.phase === 'post' && !superseded.permissionDenied && superseded.envelope ? [...old.pendingPosts,
       { transfer: superseded.descriptor.transfer, envelope: superseded.envelope }] : old.pendingPosts,
   }));
 }

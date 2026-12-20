@@ -22,6 +22,7 @@ type Phase =
   | { name: 'intro' }
   | { name: 'scan' }
   | { name: 'confirm'; identityKey: string; safetyCode: string }
+  | { name: 'review'; identityKey: string; ids: readonly number[] }
   | { name: 'working'; step: TransferStep }
   | { name: 'waiting'; expiresAt: number }
   | { name: 'expired' }
@@ -43,6 +44,7 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
   const [permission, requestPermission] = useCameraPermissions();
   const [now, setNow] = useState(Date.now());
   const scanned = useRef(false);
+  const approving = useRef(false);
 
   const busy = phase.name === 'working' || phase.name === 'waiting';
 
@@ -132,13 +134,19 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
     }
   };
 
-  const approve = async (identityKey: string) => {
+  const approve = async (identityKey: string, discardIds?: readonly number[]) => {
+    if (approving.current) return;
+    approving.current = true;
     setPhase({ name: 'working', step: 'locking' });
     try {
-      const { expiresAt } = await Messenger.approveTransfer(identityKey, (step) => setPhase({ name: 'working', step }));
+      const { expiresAt } = await Messenger.approveTransfer(identityKey, (step) => setPhase({ name: 'working', step }), discardIds);
       setPhase({ name: 'waiting', expiresAt });
     } catch (e) {
-      setPhase({ name: 'error', message: errorText(e) });
+      setPhase(e instanceof Messenger.UnreadableEnvelopes
+        ? { name: 'review', identityKey, ids: e.ids }
+        : { name: 'error', message: errorText(e) });
+    } finally {
+      approving.current = false;
     }
   };
 
@@ -221,6 +229,20 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
         )}
 
         {phase.name === 'working' && <Progress text={STEP_TEXT[phase.step]} />}
+
+        {phase.name === 'review' && (
+          <>
+            <Hero icon="alert-circle-outline" title="Review unreadable messages">
+              This phone couldn't read the messages listed below. Retry or cancel to keep them in your inbox.
+              Discarding permanently removes these messages, even if the move doesn't finish.
+            </Hero>
+            <Text style={styles.body}>Envelope IDs: {phase.ids.join(', ')}</Text>
+            <PrimaryButton icon="refresh" label="Retry without discarding" onPress={() => void approve(phase.identityKey)} />
+            <SecondaryButton label="Cancel move" onPress={() => setPhase({ name: 'intro' })} />
+            <SecondaryButton label={`Discard ${phase.ids.length === 1 ? 'this message' : `these ${phase.ids.length} messages`} and continue`}
+              onPress={() => void approve(phase.identityKey, phase.ids)} />
+          </>
+        )}
 
         {phase.name === 'waiting' && (
           <>
