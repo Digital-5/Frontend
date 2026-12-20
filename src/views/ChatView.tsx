@@ -24,7 +24,7 @@ import Svg, { Path } from 'react-native-svg';
 import { palettes } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
-import { ChatHeader, Icon, IdentityChangedNotice } from '../components';
+import { ChatHeader, Icon, IdentityChangedNotice, SafetyNumber } from '../components';
 import { PhotoAction } from '../components/PhotoAction';
 import { PhotoBubble } from '../components/PhotoBubble';
 import { PhotoAccessError } from './photoPicker';
@@ -54,6 +54,8 @@ type ChatViewProps = {
   /** Retries a failed sent message (text or photo). */
   onRetry: (_peer: string, _id: string) => Promise<unknown>;
   onRename: (_name: string) => Promise<void>;
+  /** The contact's safety number as last seen in this chat. */
+  safetyNumber?: string;
 };
 
 export default function ChatView({
@@ -69,6 +71,7 @@ export default function ChatView({
   onLoadPhoto,
   onRetry,
   onRename,
+  safetyNumber,
 }: ChatViewProps) {
   const mode = useTheme();
   const LucidColors = palettes[mode];
@@ -294,6 +297,15 @@ export default function ChatView({
                 </View>
               )}
               {!!username && <Text style={styles.emptySubtext}>@{username}</Text>}
+              {activeModal === 'profile' && (
+                <View style={styles.safetyBlock}>
+                  <Text style={styles.safetyLabel}>Safety number</Text>
+                  <SafetyNumber value={safetyNumber} />
+                  <Text style={styles.safetyHint}>
+                    Should match the number in {chatPartnerName}'s own profile.
+                  </Text>
+                </View>
+              )}
               {activeModal === 'rename' ? (
                 <View style={styles.renameActions}>
                   <TouchableOpacity accessibilityRole="button" disabled={saving} onPress={closeProfile} style={styles.profileAction}>
@@ -363,6 +375,9 @@ export default function ChatView({
 }
 
 const useStyles = themedStyles((LucidColors) => StyleSheet.create({
+  safetyBlock: { alignSelf: 'stretch', gap: 8, marginTop: 8 },
+  safetyLabel: { fontSize: 12, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurfaceVariant, textTransform: 'uppercase', letterSpacing: 1.1 },
+  safetyHint: { fontSize: 12, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant, textAlign: 'center' },
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0, 0, 0, 0.55)' },
   modalContent: { flexGrow: 1, justifyContent: 'center', padding: 16 },
   modalAction: { color: LucidColors.primary, fontFamily: LucidFonts.interSemiBold },

@@ -113,6 +113,11 @@ export const ops = {
     };
   },
 
+  // This phone's own safety number: the same fingerprint contacts see for us.
+  async ownFingerprint(p: { identity: string }) {
+    return fingerprint(deserializeIdentity(p.identity).publicKey);
+  },
+
   // Approves moving the account to a new phone: XEdDSA over the server's exact payload.
   async signTransfer(p: { identity: string; payload: string }) {
     const identity = deserializeIdentity(p.identity);
