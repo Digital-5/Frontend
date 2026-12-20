@@ -130,9 +130,28 @@ export default function ChatView({
             }
             const { isSent } = item;
             const isPending = isSent && item.pending;
-            const bubbleColor = isSent ? SENT_BUBBLE_COLOR : LucidColors.receivedBubble;
-            const textColor = isSent ? LucidColors.onAction : LucidColors.onReceivedBubble;
             const status = sendStatus(item);
+            const isFailed = status === 'failed';
+            const bubbleColor = isFailed ? LucidColors.outline : isSent ? SENT_BUBBLE_COLOR : LucidColors.receivedBubble;
+            const textColor = isSent ? LucidColors.onAction : LucidColors.onReceivedBubble;
+            const time = formatMessageTime(item.timestamp);
+            const meta = (
+              <View style={[styles.meta, isSent && styles.sentMeta]}>
+                <Text style={[styles.time, { color: textColor }]}>{time}</Text>
+                {isFailed ? (
+                  <View style={styles.failedIcon}>
+                    <Ionicons name="alert-circle" size={14} color={LucidColors.error} />
+                  </View>
+                ) : status ? (
+                  <Ionicons
+                    name={status === 'sending' ? 'time-outline' : 'checkmark'}
+                    size={14}
+                    color={textColor}
+                    style={styles.statusIcon}
+                  />
+                ) : null}
+              </View>
+            );
             return (
               <View
                 accessible
@@ -159,27 +178,24 @@ export default function ChatView({
                     transform={isSent ? undefined : 'translate(12 0) scale(-1 1)'}
                   />
                 </Svg>
-                {/* Text and time share a line when they fit; otherwise the time wraps below. */}
-                <View style={isSent ? styles.sentContent : styles.receivedContent}>
-                  <Text style={[styles.messageText, { color: textColor }, !isSent && styles.receivedText]}>
-                    {item.text}{isSent && item.failed ? ' (not sent)' : ''}
-                  </Text>
-                  <View style={[styles.meta, !isSent && styles.receivedMeta]}>
-                    <Text style={[styles.time, { color: textColor }]}>{formatMessageTime(item.timestamp)}</Text>
-                    {status === 'failed' ? (
-                      <View style={styles.failedIcon}>
-                        <Ionicons name="alert-circle" size={14} color={LucidColors.error} />
-                      </View>
-                    ) : status ? (
-                      <Ionicons
-                        name={status === 'sending' ? 'time-outline' : 'checkmark'}
-                        size={14}
-                        color={textColor}
-                        style={styles.statusIcon}
-                      />
-                    ) : null}
+                {isSent ? (
+                  <>
+                    {/* The invisible spacer reserves room on the last line for the time pinned to the corner. */}
+                    <Text style={[styles.messageText, { color: textColor }]}>
+                      {item.text}{item.failed ? ' (not sent)' : ''}
+                      <Text style={styles.metaSpacer} accessible={false} importantForAccessibility="no">
+                        {` \u00a0${time}${'\u00a0'.repeat(7)}`}
+                      </Text>
+                    </Text>
+                    {meta}
+                  </>
+                ) : (
+                  // Mirrored: the time sits in its own column left of the right-aligned text.
+                  <View style={styles.receivedContent}>
+                    {meta}
+                    <Text style={[styles.messageText, styles.receivedText, { color: textColor }]}>{item.text}</Text>
                   </View>
-                </View>
+                )}
               </View>
             );
           }}
@@ -328,31 +344,22 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     marginTop: 5,
     maxWidth: '75%',
   },
-  sentContent: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'flex-end',
-    alignItems: 'flex-end',
-    columnGap: 6,
-  },
-  // Mirrored: text on the right with the time directly to its left.
   receivedContent: {
-    flexDirection: 'row-reverse',
-    flexWrap: 'wrap',
-    justifyContent: 'flex-start',
+    flexDirection: 'row',
     alignItems: 'flex-end',
     columnGap: 6,
   },
-  messageText: { fontSize: 16, flexShrink: 1 },
+  messageText: { fontSize: 16, lineHeight: 21, flexShrink: 1 },
   receivedText: { textAlign: 'right' },
   meta: {
+    height: 21,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 3,
   },
-  // Bubbles size to their content, so this only moves the time to the bottom-left
-  // when it wraps below a long received message; short ones stay packed.
-  receivedMeta: { marginRight: 'auto' },
+  // Pinned to the bubble's bottom padding so it lines up with the last text line.
+  sentMeta: { position: 'absolute', right: 10, bottom: 10 },
+  metaSpacer: { fontSize: 11, color: 'transparent' },
   time: { fontSize: 11, opacity: 0.7 },
   statusIcon: { opacity: 0.7 },
   failedIcon: { borderRadius: 7, backgroundColor: LucidColors.onAction },
