@@ -81,20 +81,48 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
     };
   }, [phase, onMoved]);
 
+  // Prefer Google's scanner (Play services): native UI, no camera permission. Our own camera
+  // view is only the fallback for phones without it.
+  const nativeScan = useRef<{ remove: () => void } | null>(null);
+  useEffect(() => () => nativeScan.current?.remove(), []);
+
   const startScan = async () => {
+    scanned.current = false;
+    if (CameraView.isModernBarcodeScannerAvailable) {
+      nativeScan.current?.remove();
+      nativeScan.current = CameraView.onModernBarcodeScanned(({ data }) => {
+        nativeScan.current?.remove();
+        nativeScan.current = null;
+        void CameraView.dismissScanner().catch(() => undefined);
+        void onScanned(data, true);
+      });
+      try {
+        await CameraView.launchScanner({ barcodeTypes: ['qr'] });
+        return;
+      } catch {
+        // Scanner module unavailable after all: fall back to the in-app camera.
+        nativeScan.current?.remove();
+        nativeScan.current = null;
+      }
+    }
     const granted = permission?.granted || (await requestPermission()).granted;
     if (!granted) {
       setPhase({ name: 'error', message: 'D5 needs the camera to scan the code on your new phone. Allow it in Android settings.' });
       return;
     }
-    scanned.current = false;
     setPhase({ name: 'scan' });
   };
 
-  const onScanned = async (data: string) => {
+  const onScanned = async (data: string, final = false) => {
     if (scanned.current) return;
     const identityKey = Messenger.parseTransferQr(data);
-    if (!identityKey) return; // Some other QR code: keep scanning.
+    if (!identityKey) {
+      // The live camera keeps looking; the native scanner has closed, so say what went wrong.
+      if (final) {
+        setPhase({ name: 'error', message: 'That is not a D5 move code. On the new phone, tap "Move from my old phone" and scan the code it shows.' });
+      }
+      return;
+    }
     scanned.current = true;
     try {
       const { safetyCode } = await Messenger.describeTransferKey(identityKey);

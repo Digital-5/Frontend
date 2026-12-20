@@ -995,8 +995,8 @@ const safetyCodeOf = async (identityKey: string) =>
 export function parseTransferQr(data: string): string | null {
   if (!data.startsWith(TRANSFER_QR_PREFIX)) return null;
   const key = data.slice(TRANSFER_QR_PREFIX.length);
-  // EncodeEC: 33 bytes (0x05 prefix) in canonical base64.
-  return /^B[A-Za-z0-9+/]{42}=$/.test(key) ? key : null;
+  // EncodeEC: 33 bytes (0x05 prefix) in canonical base64, i.e. 44 characters without padding.
+  return /^B[A-Za-z0-9+/]{43}$/.test(key) ? key : null;
 }
 
 /** Old phone: validates a scanned key and computes the safety code to compare with the new phone. */

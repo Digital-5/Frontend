@@ -39,7 +39,8 @@ jest.mock('../src/service/StoreKeys', () => ({ getValue: jest.fn(), saveValue: j
 jest.mock('../src/service/config', () => ({ DEVICE_ID: 1 }));
 
 const localValues = (Local as unknown as { values: Map<string, unknown> }).values;
-const NEW_KEY = 'B' + 'A'.repeat(42) + '=';
+// A real EncodeEC identity key from the protocol library (33 bytes: base64 without padding).
+const NEW_KEY = 'BdOhvewjq6Z6Vj09bIFkwvjy3a7PaQ4faWkSAMaJnTFy';
 let store: Map<string, string>;
 
 const upload = {
@@ -81,6 +82,8 @@ test('only accepts transfer QR codes with a well-formed identity key', () => {
   expect(Messenger.parseTransferQr(`d5-transfer:1:${NEW_KEY}`)).toBe(NEW_KEY);
   expect(Messenger.parseTransferQr(NEW_KEY)).toBeNull();
   expect(Messenger.parseTransferQr('d5-transfer:1:not-a-key')).toBeNull();
+  expect(Messenger.parseTransferQr(`d5-transfer:1:${NEW_KEY}=`)).toBeNull();
+  expect(Messenger.parseTransferQr(`d5-transfer:1:A${NEW_KEY.slice(1)}`)).toBeNull();
   expect(Messenger.parseTransferQr('https://example.com')).toBeNull();
 });
 
