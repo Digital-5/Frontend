@@ -25,6 +25,7 @@ import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
 import { ChatHeader, IdentityChangedNotice } from '../components';
 import type { ChatMessage } from '../service/Messenger';
+import { formatMessageTime, messageAccessibilityLabel, sendStatus } from './messageMeta';
 
 const HEADER_CONTENT_HEIGHT = 60;
 const INPUT_BAR_CONTENT_HEIGHT = 68;
@@ -130,8 +131,12 @@ export default function ChatView({
             const { isSent } = item;
             const isPending = isSent && item.pending;
             const bubbleColor = isSent ? SENT_BUBBLE_COLOR : LucidColors.receivedBubble;
+            const textColor = isSent ? LucidColors.onAction : LucidColors.onReceivedBubble;
+            const status = sendStatus(item);
             return (
               <View
+                accessible
+                accessibilityLabel={messageAccessibilityLabel(item)}
                 needsOffscreenAlphaCompositing={isPending}
                 style={[
                   styles.bubble,
@@ -154,9 +159,27 @@ export default function ChatView({
                     transform={isSent ? undefined : 'translate(12 0) scale(-1 1)'}
                   />
                 </Svg>
-                <Text style={{ fontSize: 16, color: isSent ? LucidColors.onAction : LucidColors.onReceivedBubble }}>
-                  {item.text}{isSent && item.failed ? ' (not sent)' : ''}
-                </Text>
+                {/* Text and time share a line when they fit; otherwise the time wraps below. */}
+                <View style={isSent ? styles.sentContent : styles.receivedContent}>
+                  <Text style={[styles.messageText, { color: textColor }, !isSent && styles.receivedText]}>
+                    {item.text}{isSent && item.failed ? ' (not sent)' : ''}
+                  </Text>
+                  <View style={[styles.meta, isSent ? styles.sentMeta : styles.receivedMeta]}>
+                    <Text style={[styles.time, { color: textColor }]}>{formatMessageTime(item.timestamp)}</Text>
+                    {status === 'failed' ? (
+                      <View style={styles.failedIcon}>
+                        <Ionicons name="alert-circle" size={14} color={LucidColors.error} />
+                      </View>
+                    ) : status ? (
+                      <Ionicons
+                        name={status === 'sending' ? 'time-outline' : 'checkmark'}
+                        size={14}
+                        color={textColor}
+                        style={styles.statusIcon}
+                      />
+                    ) : null}
+                  </View>
+                </View>
               </View>
             );
           }}
@@ -303,9 +326,35 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     padding: 10,
     borderRadius: 20,
     marginTop: 5,
-    minWidth: 80,
+    minWidth: 96,
     maxWidth: '75%',
   },
+  sentContent: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'flex-end',
+    columnGap: 6,
+  },
+  // Mirrored: text on the right, time pushed to the bottom-left.
+  receivedContent: {
+    flexDirection: 'row-reverse',
+    flexWrap: 'wrap',
+    alignItems: 'flex-end',
+    columnGap: 6,
+  },
+  messageText: { fontSize: 16, flexShrink: 1 },
+  receivedText: { textAlign: 'right' },
+  meta: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+  },
+  // Auto margins push the time into the bottom corner, also when it wraps onto its own line.
+  sentMeta: { marginLeft: 'auto' },
+  receivedMeta: { marginRight: 'auto' },
+  time: { fontSize: 11, opacity: 0.7 },
+  statusIcon: { opacity: 0.7 },
+  failedIcon: { borderRadius: 7, backgroundColor: LucidColors.onAction },
   sentBubble: {
     alignSelf: 'flex-end',
     marginLeft: '20%',
