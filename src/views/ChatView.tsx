@@ -18,6 +18,7 @@ import { BlurView } from 'expo-blur';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 import LucidColors from '../theme/lucidColors';
+import Svg, { Path } from 'react-native-svg';
 import LucidFonts from '../theme/lucidFonts';
 import { ChatHeader } from '../components';
 import type { ChatMessage } from '../service/Messenger';
@@ -25,6 +26,9 @@ import type { ChatMessage } from '../service/Messenger';
 const HEADER_CONTENT_HEIGHT = 60;
 const INPUT_BAR_CONTENT_HEIGHT = 68;
 
+const SENT_BUBBLE_COLOR = '#0078fe';
+const RECEIVED_BUBBLE_COLOR = '#dedede';
+const BUBBLE_TAIL_PATH = 'M0 0 H2 C2 9 5 14 10 16 C12 16.8 12 18 10 18 H0 Z';
 type ChatViewProps = {
   chatPartnerName?: string;
   profilePicture?: ImageSourcePropType;
@@ -110,45 +114,38 @@ export default function ChatView({
           onContentSizeChange={() => flatListRef.current?.scrollToEnd({ animated: true })}
           ref={flatListRef}
           renderItem={({ item }) => {
-            if (item.isSent) {
-              return (
-                <View
-                  style={{
-                    backgroundColor: '#0078fe',
-                    padding: 10,
-                    marginLeft: '20%',
-                    borderRadius: 20,
-                    marginTop: 5,
-                    marginRight: '5%',
-                    maxWidth: '75%',
-                    alignSelf: 'flex-end',
-                    opacity: item.pending ? 0.6 : 1,
-                  }}
+            const { isSent } = item;
+            const isPending = isSent && item.pending;
+            const bubbleColor = isSent ? SENT_BUBBLE_COLOR : RECEIVED_BUBBLE_COLOR;
+            return (
+              <View
+                needsOffscreenAlphaCompositing={isPending}
+                style={[
+                  styles.bubble,
+                  isSent ? styles.sentBubble : styles.receivedBubble,
+                  { backgroundColor: bubbleColor },
+                  isPending && styles.pendingBubble,
+                ]}
+              >
+                <Svg
+                  aria-hidden
+                  width={12}
+                  height={18}
+                  viewBox="0 0 12 18"
+                  pointerEvents="none"
+                  style={[styles.bubbleTail, isSent ? styles.sentTail : styles.receivedTail]}
                 >
-                  <Text style={{ fontSize: 16, color: '#fff' }}>{item.text}{item.failed ? ' (not sent)' : ''}</Text>
-                  <View style={styles.rightArrow} />
-                  <View style={styles.rightArrowOverlap} />
-                </View>
-              );
-            } else {
-              return (
-                <View
-                  style={{
-                    backgroundColor: '#dedede',
-                    padding: 10,
-                    borderRadius: 20,
-                    marginTop: 5,
-                    marginLeft: '5%',
-                    maxWidth: '75%',
-                    alignSelf: 'flex-start',
-                  }}
-                >
-                  <Text style={{ fontSize: 16, color: '#000' }}>{item.text}</Text>
-                  <View style={styles.leftArrow} />
-                  <View style={styles.leftArrowOverlap} />
-                </View>
-              );
-            }
+                  <Path
+                    d={BUBBLE_TAIL_PATH}
+                    fill={bubbleColor}
+                    transform={isSent ? undefined : 'translate(12 0) scale(-1 1)'}
+                  />
+                </Svg>
+                <Text style={{ fontSize: 16, color: isSent ? '#fff' : '#000' }}>
+                  {item.text}{isSent && item.failed ? ' (not sent)' : ''}
+                </Text>
+              </View>
+            );
           }}
           keyExtractor={(item) => item.id}
         />
@@ -256,52 +253,33 @@ const styles = StyleSheet.create({
   renameSave: { color: LucidColors.primary, fontFamily: LucidFonts.interSemiBold },
   renameError: { color: '#ff8080' },
 
-  rightArrow: {
-  position: "absolute",
-  backgroundColor: "#0078fe",
-  //backgroundColor:"red",
-  width: 20,
-  height: 25,
-  bottom: 0,
-  borderBottomLeftRadius: 25,
-  right: -10
-},
-
-rightArrowOverlap: {
-  position: "absolute",
-  backgroundColor: LucidColors.surface,
-  //backgroundColor:"green",
-  width: 20,
-  height: 35,
-  bottom: -6,
-  borderBottomLeftRadius: 18,
-  right: -20
-
-},
-
-/*Arrow head for recevied messages*/
-leftArrow: {
-    position: "absolute",
-    backgroundColor: "#dedede",
-    //backgroundColor:"red",
-    width: 20,
-    height: 25,
+  bubble: {
+    padding: 10,
+    borderRadius: 20,
+    marginTop: 5,
+    maxWidth: '75%',
+  },
+  sentBubble: {
+    alignSelf: 'flex-end',
+    marginLeft: '20%',
+    marginRight: '5%',
+    borderBottomRightRadius: 0,
+  },
+  receivedBubble: {
+    alignSelf: 'flex-start',
+    marginLeft: '5%',
+    borderBottomLeftRadius: 0,
+  },
+  pendingBubble: {
+    opacity: 0.6,
+  },
+  bubbleTail: {
+    position: 'absolute',
     bottom: 0,
-    borderBottomRightRadius: 25,
-    left: -10
-},
-
-leftArrowOverlap: {
-    position: "absolute",
-    backgroundColor: LucidColors.surface,
-    //backgroundColor:"green",
-    width: 20,
-    height: 35,
-    bottom: -6,
-    borderBottomRightRadius: 18,
-    left: -20
-
-},
+  },
+  // Leave two units of overlap so the tail joins the bubble without a seam.
+  sentTail: { right: -10 },
+  receivedTail: { left: -10 },
 
   container: {
     flex: 1,

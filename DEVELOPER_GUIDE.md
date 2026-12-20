@@ -100,6 +100,10 @@ const RADIUS = {
 };
 ```
 
+### Chat-Sprechblasen
+
+Der Pfeil nutzt für beide Seiten denselben gespiegelten SVG-Pfad. Er überlappt die Blase in derselben Farbe und braucht keine Fläche in Hintergrundfarbe. Die reduzierte Deckkraft beim Senden gilt für Blase und Pfeil gemeinsam.
+
 ### Icon-Nutzung
 
 Verwende die zentrale Icon-Library über das `Icon`-Component, damit Icons im Projekt konsistent sind und in `src/theme/icons.ts` zentral gemappt werden.
