@@ -35,6 +35,11 @@ const HEADER_CONTENT_HEIGHT = 60;
 const INPUT_BAR_CONTENT_HEIGHT = 68;
 const BUBBLE_TAIL_PATH = 'M0 0 H2 C2 9 5 14 10 16 C12 16.8 12 18 10 18 H0 Z';
 
+// Android treats `color: 'transparent'` on a nested span as unset and draws it in the parent's color,
+// so the spacer must not contain glyphs: figure spaces are as wide as the tabular digits of the time.
+const metaSpacer = (time: string) =>
+  ` \u00a0${time.replace(/\d/g, '\u2007').replace(/:/g, '\u00a0')}${'\u00a0'.repeat(7)}`;
+
 type ChatViewProps = {
   chatPartnerName?: string;
   profilePicture?: ImageSourcePropType;
@@ -208,11 +213,11 @@ export default function ChatView({
                 </Svg>
                 {isSent ? (
                   <>
-                    {/* The invisible spacer reserves room on the last line for the time pinned to the corner. */}
+                    {/* Glyph-free spacer that reserves room on the last line for the time pinned to the corner. */}
                     <Text style={[styles.messageText, { color: textColor }]}>
                       {item.text}{isFailed ? ' (not sent – tap to retry)' : ''}
                       <Text style={styles.metaSpacer} accessible={false} importantForAccessibility="no">
-                        {` \u00a0${time}${'\u00a0'.repeat(7)}`}
+                        {metaSpacer(time)}
                       </Text>
                     </Text>
                     {meta}
@@ -393,8 +398,8 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   receivedMeta: { marginRight: 6 },
   // Pinned to the bubble's bottom padding so it lines up with the last text line.
   sentMeta: { position: 'absolute', right: 10, bottom: 10 },
-  metaSpacer: { fontSize: 11, color: 'transparent' },
-  time: { fontSize: 11, opacity: 0.7 },
+  metaSpacer: { fontSize: 11 },
+  time: { fontSize: 11, opacity: 0.7, fontVariant: ['tabular-nums'] },
   statusIcon: { marginLeft: 3, opacity: 0.7 },
   failedIcon: { marginLeft: 3, borderRadius: 7, backgroundColor: LucidColors.onAction },
   sentBubble: {
