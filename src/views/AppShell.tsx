@@ -322,7 +322,7 @@ function AppContent({ initialError, onChangeTheme }: {
           onBack={() => setCurrentView('chats')}
           peer={selectedChat.userId}
           onLoadPhoto={Messenger.getPhotoData}
-          onRetryPhoto={Messenger.retryPhoto}
+          onRetry={Messenger.retryMessage}
           onChoosePhoto={async () => {
             const session = chatSession.current;
             const jpeg = await pickChatPhoto();

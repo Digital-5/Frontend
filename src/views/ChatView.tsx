@@ -14,6 +14,7 @@ import {
   Keyboard,
   ImageSourcePropType,
   Platform,
+  Pressable,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurView } from 'expo-blur';
@@ -28,6 +29,7 @@ import { PhotoAction } from '../components/PhotoAction';
 import { PhotoBubble } from '../components/PhotoBubble';
 import { PhotoAccessError } from './photoPicker';
 import type { ChatMessage } from '../service/Messenger';
+import { formatMessageTime, messageAccessibilityLabel, sendStatus } from './messageMeta';
 
 const HEADER_CONTENT_HEIGHT = 60;
 const INPUT_BAR_CONTENT_HEIGHT = 68;
@@ -44,7 +46,8 @@ type ChatViewProps = {
   peer: string;
   onChoosePhoto: () => Promise<void>;
   onLoadPhoto: (_peer: string, _id: string) => Promise<string | null>;
-  onRetryPhoto: (_peer: string, _id: string) => Promise<unknown>;
+  /** Retries a failed sent message (text or photo). */
+  onRetry: (_peer: string, _id: string) => Promise<unknown>;
   onRename: (_name: string) => Promise<void>;
 };
 
@@ -59,7 +62,7 @@ export default function ChatView({
   peer,
   onChoosePhoto,
   onLoadPhoto,
-  onRetryPhoto,
+  onRetry,
   onRename,
 }: ChatViewProps) {
   const mode = useTheme();
@@ -77,6 +80,8 @@ export default function ChatView({
   const [alias, setAlias] = useState('');
   const [renameError, setRenameError] = useState('');
   const [saving, setSaving] = useState(false);
+  // Locks a retry before the bubble re-renders as pending, so double taps send once.
+  const retrying = useRef(new Set<string>());
 
   useEffect(() => {
     const show = Keyboard.addListener('keyboardDidShow', () => setKeyboardVisible(true));
@@ -139,13 +144,46 @@ export default function ChatView({
             }
             if (item.photo) {
               return <PhotoBubble id={item.id} peer={peer} state={item.photo.state} isSent={item.isSent}
-                onLoad={onLoadPhoto} onRetry={onRetryPhoto} />;
+                onLoad={onLoadPhoto} onRetry={onRetry} />;
             }
             const { isSent } = item;
             const isPending = isSent && item.pending;
-            const bubbleColor = isSent ? LucidColors.sentBubble : LucidColors.receivedBubble;
+            const status = sendStatus(item);
+            const isFailed = status === 'failed';
+            const bubbleColor = isFailed ? LucidColors.outline : isSent ? LucidColors.sentBubble : LucidColors.receivedBubble;
+            const textColor = isSent ? LucidColors.onAction : LucidColors.onReceivedBubble;
+            const time = formatMessageTime(item.timestamp);
+            const meta = (
+              <View style={[styles.meta, isSent ? styles.sentMeta : styles.receivedMeta]}>
+                <Text style={[styles.time, { color: textColor }]}>{time}</Text>
+                {isFailed ? (
+                  <View style={styles.failedIcon}>
+                    <Ionicons name="alert-circle" size={14} color={LucidColors.error} />
+                  </View>
+                ) : status ? (
+                  <Ionicons
+                    name={status === 'sending' ? 'time-outline' : 'checkmark'}
+                    size={14}
+                    color={textColor}
+                    style={styles.statusIcon}
+                  />
+                ) : null}
+              </View>
+            );
+            const retry = () => {
+              if (retrying.current.has(item.id)) return;
+              retrying.current.add(item.id);
+              // A failed retry shows up as a failed bubble again.
+              onRetry(peer, item.id).catch(() => undefined).finally(() => retrying.current.delete(item.id));
+            };
             return (
-              <View
+              <Pressable
+                disabled={!isFailed}
+                onPress={retry}
+                accessible
+                accessibilityRole={isFailed ? 'button' : undefined}
+                accessibilityLabel={messageAccessibilityLabel(item)}
+                accessibilityHint={isFailed ? 'Double tap to retry sending' : undefined}
                 needsOffscreenAlphaCompositing={isPending}
                 style={[
                   styles.bubble,
@@ -168,10 +206,25 @@ export default function ChatView({
                     transform={isSent ? undefined : 'translate(12 0) scale(-1 1)'}
                   />
                 </Svg>
-                <Text style={{ fontSize: 16, color: isSent ? LucidColors.onAction : LucidColors.onReceivedBubble }}>
-                  {item.text}{isSent && item.failed ? ' (not sent)' : ''}
-                </Text>
-              </View>
+                {isSent ? (
+                  <>
+                    {/* The invisible spacer reserves room on the last line for the time pinned to the corner. */}
+                    <Text style={[styles.messageText, { color: textColor }]}>
+                      {item.text}{isFailed ? ' (not sent – tap to retry)' : ''}
+                      <Text style={styles.metaSpacer} accessible={false} importantForAccessibility="no">
+                        {` \u00a0${time}${'\u00a0'.repeat(7)}`}
+                      </Text>
+                    </Text>
+                    {meta}
+                  </>
+                ) : (
+                  // The time sits in its own column left of the text.
+                  <View style={styles.receivedContent}>
+                    {meta}
+                    <Text style={[styles.messageText, { color: textColor }]}>{item.text}</Text>
+                  </View>
+                )}
+              </Pressable>
             );
           }}
           keyExtractor={(item) => item.id}
@@ -324,6 +377,26 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     marginTop: 5,
     maxWidth: '75%',
   },
+  receivedContent: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+  },
+  messageText: { fontSize: 16, lineHeight: 21, flexShrink: 1 },
+  // Margins instead of gap: Yoga leaves gaps out of a content-sized bubble's width,
+  // which squeezed the text and wrapped it early.
+  meta: {
+    height: 21,
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexShrink: 0,
+  },
+  receivedMeta: { marginRight: 6 },
+  // Pinned to the bubble's bottom padding so it lines up with the last text line.
+  sentMeta: { position: 'absolute', right: 10, bottom: 10 },
+  metaSpacer: { fontSize: 11, color: 'transparent' },
+  time: { fontSize: 11, opacity: 0.7 },
+  statusIcon: { marginLeft: 3, opacity: 0.7 },
+  failedIcon: { marginLeft: 3, borderRadius: 7, backgroundColor: LucidColors.onAction },
   sentBubble: {
     alignSelf: 'flex-end',
     marginLeft: '20%',

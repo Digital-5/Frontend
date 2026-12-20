@@ -248,3 +248,36 @@ test('a handshake from a contact with a new key shows the notice before their me
   // Sessions with the old key can never decrypt anything again.
   expect(storeValues.has('sessionold_dave_0')).toBe(false);
 });
+
+// --- retrying failed texts ---
+
+test('tapping a failed text re-sends it in place, and a second failure marks it failed again', async () => {
+  storeValues.set('session_frank', 'session');
+  jest.mocked(api.sendEnvelope).mockRejectedValueOnce(new Error('offline'));
+  await expect(Messenger.sendText('frank', 'retry me')).rejects.toThrow('offline');
+  const [failed] = await Messenger.getMessages('frank');
+  expect(failed).toMatchObject({ failed: true });
+
+  jest.mocked(api.sendEnvelope).mockRejectedValueOnce(new Error('still offline'));
+  await expect(Messenger.retryMessage('frank', failed.id)).rejects.toThrow('still offline');
+  expect(await Messenger.getMessages('frank')).toEqual([expect.objectContaining({ id: failed.id, failed: true })]);
+
+  jest.mocked(api.sendEnvelope).mockResolvedValueOnce({} as never);
+  await Messenger.retryMessage('frank', failed.id);
+  const messages = await Messenger.getMessages('frank');
+  expect(messages).toEqual([expect.objectContaining({ id: failed.id, text: 'retry me', timestamp: failed.timestamp })]);
+  expect(messages[0].failed).toBeUndefined();
+  expect(messages[0].pending).toBeUndefined();
+});
+
+test('texts left pending by a closed app become retryable, held texts stay queued', async () => {
+  const Local = jest.requireMock('../src/service/LocalStore') as { write: (_name: string, _value: unknown) => Promise<void> };
+  const text = (id: string) => ({ id, text: id, isSent: true, timestamp: 1, pending: true });
+  await Local.write('chat_grace', [text('interrupted'), text('held')]);
+  await Local.write('outbox', [{ peer: 'grace', id: 'held', text: 'held' }]);
+
+  const [interrupted, held] = await Messenger.getMessages('grace');
+  expect(interrupted).toMatchObject({ id: 'interrupted', failed: true, pending: undefined });
+  expect(held).toMatchObject({ id: 'held', pending: true });
+  expect(held.failed).toBeUndefined();
+});

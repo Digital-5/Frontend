@@ -175,8 +175,28 @@ export async function getContacts(): Promise<Contact[]> {
   return contacts.map((c) => ({ ...c })).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
+// Text ids being delivered by this app run. Anything else still pending (and not
+// held in the outbox) was interrupted by the app closing and can only be retried by hand.
+const sending = new Set<string>();
+const recovered = new Set<string>();
+
 export async function getMessages(peer: string): Promise<ChatMessage[]> {
+  if (!recovered.has(peer)) {
+    recovered.add(peer);
+    await failInterruptedSends(peer);
+  }
   return [...await committed<ChatMessage[]>(K.chat(peer), [])];
+}
+
+async function failInterruptedSends(peer: string) {
+  const held = new Set((await Local.read<HeldText[]>(K.outbox, [])).map(o => o.id));
+  const interrupted = (m: ChatMessage) => m.isSent && m.pending && !m.photo && !held.has(m.id) && !sending.has(m.id);
+  if (!(await committed<ChatMessage[]>(K.chat(peer), [])).some(interrupted)) return;
+  await editMessages(peer, (messages) => {
+    for (const [i, m] of messages.entries()) {
+      if (interrupted(m)) messages[i] = { ...m, pending: undefined, failed: true };
+    }
+  });
 }
 
 // Contact edits apply synchronously to the latest cached list, so they never wait for crypto or network.
@@ -355,7 +375,29 @@ export async function sendText(peer: string, text: string): Promise<void> {
   void editMessages(peer, (messages) => { messages.push(entry); });
   void upsertContact(peer, { lastMessage: text, updatedAt: entry.timestamp });
 
-  await exclusive(() => deliver(peer, entry.id, text));
+  sending.add(entry.id);
+  try {
+    await exclusive(() => deliver(peer, entry.id, text));
+  } finally {
+    sending.delete(entry.id);
+  }
+}
+
+/** Retries a failed sent message in place: texts are re-sent with the same id, photos via retryPhoto. */
+export async function retryMessage(peer: string, id: string): Promise<void> {
+  const message = (await committed<ChatMessage[]>(K.chat(peer), [])).find(m => m.id === id);
+  if (!message || message.photo) return retryPhoto(peer, id);
+  if (!message.isSent || !message.failed || sending.has(id)) return;
+  sending.add(id);
+  try {
+    await editMessages(peer, (messages) => {
+      const i = messages.findIndex(m => m.id === id);
+      if (i >= 0) messages[i] = { ...messages[i], failed: undefined, pending: true };
+    });
+    await exclusive(() => deliver(peer, id, message.text));
+  } finally {
+    sending.delete(id);
+  }
 }
 
 function markDelivered(peer: string, id: string, patch: Partial<ChatMessage>) {
