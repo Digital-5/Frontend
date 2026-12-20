@@ -150,7 +150,7 @@ export default function ChatView({
             const textColor = isSent ? LucidColors.onAction : LucidColors.onReceivedBubble;
             const time = formatMessageTime(item.timestamp);
             const meta = (
-              <View style={[styles.meta, isSent && styles.sentMeta]}>
+              <View style={[styles.meta, isSent ? styles.sentMeta : styles.receivedMeta]}>
                 <Text style={[styles.time, { color: textColor }]}>{time}</Text>
                 {isFailed ? (
                   <View style={styles.failedIcon}>
@@ -204,10 +204,10 @@ export default function ChatView({
                     {meta}
                   </>
                 ) : (
-                  // Mirrored: the time sits in its own column left of the right-aligned text.
+                  // The time sits in its own column left of the text.
                   <View style={styles.receivedContent}>
                     {meta}
-                    <Text style={[styles.messageText, styles.receivedText, { color: textColor }]}>{item.text}</Text>
+                    <Text style={[styles.messageText, { color: textColor }]}>{item.text}</Text>
                   </View>
                 )}
               </View>
@@ -366,22 +366,23 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   receivedContent: {
     flexDirection: 'row',
     alignItems: 'flex-end',
-    columnGap: 6,
   },
   messageText: { fontSize: 16, lineHeight: 21, flexShrink: 1 },
-  receivedText: { textAlign: 'right' },
+  // Margins instead of gap: Yoga leaves gaps out of a content-sized bubble's width,
+  // which squeezed the text and wrapped it early.
   meta: {
     height: 21,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 3,
+    flexShrink: 0,
   },
+  receivedMeta: { marginRight: 6 },
   // Pinned to the bubble's bottom padding so it lines up with the last text line.
   sentMeta: { position: 'absolute', right: 10, bottom: 10 },
   metaSpacer: { fontSize: 11, color: 'transparent' },
   time: { fontSize: 11, opacity: 0.7 },
-  statusIcon: { opacity: 0.7 },
-  failedIcon: { borderRadius: 7, backgroundColor: LucidColors.onAction },
+  statusIcon: { marginLeft: 3, opacity: 0.7 },
+  failedIcon: { marginLeft: 3, borderRadius: 7, backgroundColor: LucidColors.onAction },
   sentBubble: {
     alignSelf: 'flex-end',
     marginLeft: '20%',
