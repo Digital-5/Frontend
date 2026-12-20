@@ -108,7 +108,7 @@ Der Pfeil nutzt für beide Seiten denselben gespiegelten SVG-Pfad. Er überlappt
 
 ### Kontaktprofil im Chat
 
-Ein Tipp auf den Namen im Chat-Kopf zeigt den lokal gespeicherten Namen, den verfügbaren `@Benutzernamen` und das Profilbild (aktuell ein Platzhalter). Der Stift zum Umbenennen bleibt separat; das Profil lädt keine weiteren Daten.
+Ein Tipp auf den Namen im Chat-Kopf zeigt den lokal gespeicherten Namen, den verfügbaren `@Benutzernamen` und das Profilbild (aktuell ein Platzhalter). Der Stift neben dem Anzeigenamen bearbeitet ihn direkt im Profil, ohne den Benutzernamen zu ändern oder weitere Daten zu laden.
 
 ### Icon-Nutzung
 

@@ -5,6 +5,7 @@ import {
   Image,
   KeyboardAvoidingView,
   Modal,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -79,12 +80,16 @@ export default function ChatView({
     setRenameError('');
     try {
       await onRename(alias);
-      setActiveModal(null);
+      setActiveModal('profile');
     } catch (e) {
       setRenameError(e instanceof Error ? e.message : String(e));
     } finally {
       setSaving(false);
     }
+  };
+
+  const closeProfile = () => {
+    if (!saving) setActiveModal(activeModal === 'rename' ? 'profile' : null);
   };
 
   const handleSend = () => {
@@ -170,50 +175,62 @@ export default function ChatView({
         username={username}
         onBack={onBack}
         onOpenProfile={() => setActiveModal('profile')}
-        onRename={() => {
-          setAlias(chatPartnerName);
-          setRenameError('');
-          setActiveModal('rename');
-        }}
         topInset={insets.top}
       />
-      <Modal visible={activeModal === 'profile'} transparent animationType="fade" onRequestClose={() => setActiveModal(null)}>
-        <View style={styles.modalOverlay}>
-          <View style={[styles.modalCard, styles.profileCard]} accessibilityViewIsModal>
-            <Image source={avatar} style={styles.profileAvatar} accessible={false} />
-            <Text accessibilityRole="header" style={[styles.emptyText, styles.profileName]}>{chatPartnerName}</Text>
-            {!!username && <Text style={styles.emptySubtext}>@{username}</Text>}
-            <TouchableOpacity accessibilityRole="button" onPress={() => setActiveModal(null)} style={styles.profileClose}>
-              <Text style={styles.modalAction}>Close</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
-      <Modal visible={activeModal === 'rename'} transparent animationType="fade" onRequestClose={() => !saving && setActiveModal(null)}>
+      <Modal visible={activeModal !== null} transparent animationType="fade" onRequestClose={closeProfile}>
         <KeyboardAvoidingView style={styles.modalOverlay} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-          <View style={styles.modalCard}>
-            <Text style={styles.emptyText}>Rename contact</Text>
-            <Text style={styles.emptySubtext}>Only you will see this name.</Text>
-            <TextInput
-              accessibilityLabel="Contact name"
-              autoFocus
-              editable={!saving}
-              maxLength={60}
-              value={alias}
-              onChangeText={setAlias}
-              onSubmitEditing={() => void saveName()}
-              style={styles.renameInput}
-            />
-            {!!renameError && <Text style={styles.renameError}>{renameError}</Text>}
-            <View style={styles.renameActions}>
-              <TouchableOpacity disabled={saving} onPress={() => setActiveModal(null)}>
-                <Text style={styles.emptySubtext}>Cancel</Text>
-              </TouchableOpacity>
-              <TouchableOpacity disabled={saving || !alias.trim()} onPress={() => void saveName()}>
-                <Text style={[styles.modalAction, !alias.trim() && { opacity: 0.5 }]}>{saving ? 'Saving...' : 'Save'}</Text>
-              </TouchableOpacity>
+          <ScrollView contentContainerStyle={styles.modalContent} keyboardShouldPersistTaps="handled">
+            <View style={styles.profileCard} accessibilityViewIsModal>
+              <Image source={avatar} style={styles.profileAvatar} accessible={false} />
+              {activeModal === 'rename' ? (
+                <>
+                  <Text style={styles.emptySubtext}>Only you will see this name.</Text>
+                  <TextInput
+                    accessibilityLabel="Contact name"
+                    autoFocus
+                    editable={!saving}
+                    maxLength={60}
+                    value={alias}
+                    onChangeText={setAlias}
+                    onSubmitEditing={() => void saveName()}
+                    style={styles.renameInput}
+                  />
+                  {!!renameError && <Text accessibilityRole="alert" style={styles.renameError}>{renameError}</Text>}
+                </>
+              ) : (
+                <View style={styles.profileNameRow}>
+                  <Text accessibilityRole="header" style={[styles.emptyText, styles.profileName]}>{chatPartnerName}</Text>
+                  <TouchableOpacity
+                    accessibilityLabel="Edit display name"
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setAlias(chatPartnerName);
+                      setRenameError('');
+                      setActiveModal('rename');
+                    }}
+                    style={styles.editName}
+                  >
+                    <Ionicons name="pencil-outline" size={22} color={LucidColors.onSurfaceVariant} />
+                  </TouchableOpacity>
+                </View>
+              )}
+              {!!username && <Text style={styles.emptySubtext}>@{username}</Text>}
+              {activeModal === 'rename' ? (
+                <View style={styles.renameActions}>
+                  <TouchableOpacity accessibilityRole="button" disabled={saving} onPress={closeProfile} style={styles.profileAction}>
+                    <Text style={styles.emptySubtext}>Cancel</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity accessibilityRole="button" disabled={saving || !alias.trim()} onPress={() => void saveName()} style={styles.profileAction}>
+                    <Text style={[styles.modalAction, !alias.trim() && { opacity: 0.5 }]}>{saving ? 'Saving...' : 'Save'}</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : (
+                <TouchableOpacity accessibilityRole="button" onPress={closeProfile} style={styles.profileAction}>
+                  <Text style={styles.modalAction}>Close</Text>
+                </TouchableOpacity>
+              )}
             </View>
-          </View>
+          </ScrollView>
         </KeyboardAvoidingView>
       </Modal>
 
@@ -261,15 +278,17 @@ export default function ChatView({
 }
 
 const styles = StyleSheet.create({
-  modalOverlay: { flex: 1, justifyContent: 'center', padding: 24, backgroundColor: 'rgba(0, 0, 0, 0.55)' },
-  modalCard: { padding: 20, gap: 12, borderRadius: 16, backgroundColor: LucidColors.surfaceContainerLow },
+  modalOverlay: { flex: 1, backgroundColor: 'rgba(0, 0, 0, 0.55)' },
+  modalContent: { flexGrow: 1, justifyContent: 'center', padding: 16 },
   modalAction: { color: LucidColors.primary, fontFamily: LucidFonts.interSemiBold },
-  profileCard: { width: '100%', maxWidth: 360, alignSelf: 'center', alignItems: 'center' },
-  profileAvatar: { width: 72, height: 72, borderRadius: 36 },
-  profileName: { textAlign: 'center' },
-  profileClose: { minHeight: 44, paddingHorizontal: 16, justifyContent: 'center' },
-  renameInput: { padding: 12, borderRadius: 8, backgroundColor: LucidColors.surfaceContainerHigh, color: LucidColors.onSurface },
-  renameActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 24, paddingTop: 8 },
+  profileCard: { width: '100%', maxWidth: 440, alignSelf: 'center', alignItems: 'center', padding: 28, gap: 16, borderRadius: 24, backgroundColor: LucidColors.surfaceContainerLow },
+  profileAvatar: { width: 96, height: 96, borderRadius: 48 },
+  profileNameRow: { flexDirection: 'row', alignItems: 'center' },
+  profileName: { flexShrink: 1, textAlign: 'center', fontSize: 22 },
+  editName: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
+  profileAction: { minHeight: 44, paddingHorizontal: 16, justifyContent: 'center' },
+  renameInput: { width: '100%', padding: 12, borderRadius: 8, backgroundColor: LucidColors.surfaceContainerHigh, color: LucidColors.onSurface },
+  renameActions: { flexDirection: 'row', gap: 8 },
   renameError: { color: '#ff8080' },
 
   bubble: {

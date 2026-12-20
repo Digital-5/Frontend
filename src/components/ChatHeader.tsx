@@ -10,7 +10,6 @@ type ChatHeaderProps = {
   username?: string;
   onBack: () => void;
   onOpenProfile: () => void;
-  onRename: () => void;
   topInset?: number;
 };
 
@@ -22,7 +21,6 @@ export default function ChatHeader({
   username,
   onBack,
   onOpenProfile,
-  onRename,
   topInset = 0,
 }: ChatHeaderProps) {
   return (
@@ -56,10 +54,6 @@ export default function ChatHeader({
             <Text style={styles.name} numberOfLines={1}>{chatPartnerName}</Text>
             {username && username !== chatPartnerName && <Text style={styles.username}>@{username}</Text>}
           </View>
-        </TouchableOpacity>
-
-        <TouchableOpacity accessibilityLabel="Rename contact" onPress={onRename} style={styles.moreButton} activeOpacity={0.7}>
-          <Ionicons name="pencil-outline" size={22} color={LucidColors.onSurfaceVariant} />
         </TouchableOpacity>
       </View>
     </BlurView>
@@ -116,13 +110,5 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontFamily: LucidFonts.interRegular,
     color: LucidColors.onSurfaceVariant,
-  },
-  moreButton: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    alignItems: 'center',
-    justifyContent: 'center',
-    flexShrink: 0,
   },
 });
