@@ -32,7 +32,8 @@ import { PhotoAction } from '../components/PhotoAction';
 import { PhotoBubble } from '../components/PhotoBubble';
 import { PhotoAccessError } from './photoPicker';
 import type { ChatMessage } from '../service/Messenger';
-import { formatMessageTime, messageAccessibilityLabel, sendStatus, textStatusLabel } from './messageMeta';
+import { failureHint, formatMessageTime, messageAccessibilityLabel, sendStatus, textStatusLabel } from './messageMeta';
+import { MessageMeta } from '../components/MessageMeta';
 
 const HEADER_CONTENT_HEIGHT = 60;
 const INPUT_BAR_CONTENT_HEIGHT = 68;
@@ -164,8 +165,7 @@ export default function ChatView({
               return <IdentityChangedNotice name={chatPartnerName} fingerprint={item.fingerprint} timestamp={item.timestamp} />;
             }
             if (item.photo) {
-              return <PhotoBubble id={item.id} peer={peer} state={item.photo.state} isSent={item.isSent}
-                onLoad={onLoadPhoto} onRetry={onRetry} />;
+              return <PhotoBubble message={item} peer={peer} onLoad={onLoadPhoto} onRetry={onRetry} />;
             }
             const { isSent } = item;
             const isPending = isSent && item.pending;
@@ -176,21 +176,8 @@ export default function ChatView({
             const textColor = isSent ? LucidColors.onAction : LucidColors.onReceivedBubble;
             const time = formatMessageTime(item.timestamp);
             const meta = (
-              <View style={[styles.meta, isSent ? styles.sentMeta : styles.receivedMeta]}>
-                <Text style={[styles.time, { color: textColor }]}>{time}</Text>
-                {isFailed || item.textOutcome ? (
-                  <View style={styles.failedIcon}>
-                    <Ionicons name="alert-circle" size={14} color={LucidColors.error} />
-                  </View>
-                ) : status === 'sending' ? (
-                  <Ionicons
-                    name="time-outline"
-                    size={14}
-                    color={textColor}
-                    style={styles.statusIcon}
-                  />
-                ) : null}
-              </View>
+              <MessageMeta timestamp={item.timestamp} status={status} color={textColor}
+                style={isSent ? styles.sentMeta : styles.receivedMeta} />
             );
             const retry = () => {
               if (retrying.current.has(item.id)) return;
@@ -232,7 +219,7 @@ export default function ChatView({
                   <>
                     {/* Glyph-free spacer that reserves room on the last line for the time pinned to the corner. */}
                     <Text style={[styles.messageText, { color: textColor }]}>
-                      {item.text}{isFailed ? ' (not sent – tap to retry)' : ''}
+                      {item.text}{isFailed ? ` ${failureHint(item)}` : ''}
                       {status && status !== 'failed' && status !== 'sending' && (
                         <Text style={styles.statusCaption}>{`\n${textStatusLabel(item)}${item.retryExact ? ' — tap to retry' : ''}`}</Text>
                       )}
@@ -429,20 +416,11 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   messageText: { fontSize: 16, lineHeight: 21, flexShrink: 1 },
   // Margins instead of gap: Yoga leaves gaps out of a content-sized bubble's width,
   // which squeezed the text and wrapped it early.
-  meta: {
-    height: 21,
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexShrink: 0,
-  },
   receivedMeta: { marginRight: 6 },
   // Pinned to the bubble's bottom padding so it lines up with the last text line.
   sentMeta: { position: 'absolute', right: 10, bottom: 10 },
   statusCaption: { fontSize: 11 },
   metaSpacer: { fontSize: 11 },
-  time: { fontSize: 11, opacity: 0.7, fontVariant: ['tabular-nums'] },
-  statusIcon: { marginLeft: 3, opacity: 0.7 },
-  failedIcon: { marginLeft: 3, borderRadius: 7, backgroundColor: LucidColors.onAction },
   sentBubble: {
     alignSelf: 'flex-end',
     marginLeft: '20%',

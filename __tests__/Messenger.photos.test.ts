@@ -10,7 +10,7 @@ const mockWrite = jest.fn(async (name: string, value: unknown) => {
 const mockSave = jest.fn(async (name: string, value: string) => { mockSecure.set(name, value); });
 const mockDelete = jest.fn(async (name: string) => { mockSecure.delete(name); });
 const mockApi = { enablePhotos: jest.fn(), uploadPhoto: jest.fn(), photoStatus: jest.fn(), downloadPhoto: jest.fn(), ackPhoto: jest.fn() };
-const mockRelay = { ...jest.requireActual<typeof import('../src/service/api')>('../src/service/api'), textReplaySupported: jest.fn(async () => false), pendingEnvelopes: jest.fn(), sendEnvelope: jest.fn(), acknowledge: jest.fn(), fetchBundle: jest.fn() };
+const mockRelay = { ...jest.requireActual<typeof import('../src/service/api')>('../src/service/api'), textReplaySupported: jest.fn(async () => false), pendingEnvelopes: jest.fn(), sendEnvelope: jest.fn(), acknowledge: jest.fn(), fetchBundle: jest.fn(), pendingSenderIdentity: jest.fn() };
 const mockCrypto = jest.fn();
 let mockSeq = 0;
 const mockProtocol = {
@@ -46,6 +46,8 @@ beforeEach(() => {
   jest.clearAllMocks(); Object.values(mockApi).forEach(fn => fn.mockReset());
   mockRelay.sendEnvelope.mockReset(); mockRelay.acknowledge.mockReset(); mockDisk.clear(); mockSecure.clear(); mockSeq = 0;
   mockSecure.set('account', JSON.stringify({ userId: 'self', username: 'self' }));
+  mockRelay.pendingSenderIdentity.mockReset().mockResolvedValue({ identityKey: 'peer-key' });
+  for (const k of ['spk_1', 'kem_3', 'opk_2']) mockSecure.set(k, 'fixture-key');
   mockRelay.fetchBundle.mockReset().mockResolvedValue({ identityKey: 'peer-key' });
   mockSecure.set('identity', 'fixture identity'); mockSecure.set('session_peer', 'start');
   mockApi.enablePhotos.mockResolvedValue(undefined); mockRelay.pendingEnvelopes.mockResolvedValue([]);
@@ -56,6 +58,7 @@ beforeEach(() => {
   }));
   mockCrypto.mockImplementation(async (op, args) => {
     if (op === 'authToken') return 'auth';
+    if (op === 'ownFingerprint') return 'self-fp';
     if (op === 'bundlePeer') return { remoteIdentityKey: args.identityKey, fingerprint: args.identityKey === 'peer-key' ? 'fp' : 'new-fp' };
     if (op === 'sessionPeer') {
       if (args.session.startsWith('{')) {
@@ -157,7 +160,7 @@ test('a suspended download does not block the next inbox poll; proof follows val
 
 test('decryption result survives failed initial-session commit: no consumed prekey, duplicate bubble or second decrypt', async () => {
   mockSecure.delete('session_peer');
-  const text = 'handshake text'; mockRelay.pendingEnvelopes.mockResolvedValueOnce([envelope(3, text)]);
+  const text = 'handshake text'; mockRelay.pendingEnvelopes.mockResolvedValueOnce([{ ...envelope(3, text), type: 'INITIAL' }]);
   mockSave.mockRejectedValueOnce(Error('disk full'));
   await expect(messenger.pollMessages()).rejects.toThrow();
   expect(mockDelete).not.toHaveBeenCalled(); expect(mockRelay.acknowledge).not.toHaveBeenCalled();
@@ -370,7 +373,7 @@ test.each(['alpha', 'zulu'])('crossed authenticated INITIAL from %s preserves bo
   mockCrypto.mockImplementation(async (op, args) => {
     if (op === 'decrypt') {
       const { tag } = JSON.parse(args.session);
-      if (args.content !== 'on-' + tag) throw Error('cannot decrypt on this branch');
+      if (args.content !== 'on-' + tag) return null;
       return { session: branch(tag), text: tag, fingerprint: 'fp' };
     }
     if (op === 'respond') return { session: inbound, text: 'crossed', fingerprint: 'fp', usedOneTimePreKeyId: 2 };
@@ -390,7 +393,7 @@ test('crossed INITIAL authenticated by a different identity neither replaces a s
   mockSecure.set('session_peer', primary);
   const base = mockCrypto.getMockImplementation()!;
   mockCrypto.mockImplementation(async (op, args) => {
-    if (op === 'decrypt') throw Error('wrong session');
+    if (op === 'decrypt') return null;
     if (op === 'respond') return { session: JSON.stringify({ v: 1, type: 'session', remoteIdentityKey: 'different' }),
       fingerprint: 'untrusted', usedOneTimePreKeyId: 2, text: 'untrusted' };
     return base(op, args);
@@ -417,6 +420,57 @@ test('a newer descriptor on cold launch does not discard the durable, unacknowle
   expect(mockApi.ackPhoto.mock.calls).toEqual([['auth', d.transfer, d.proof]]);
   expect(await messenger.getPhotoData('peer', d.id)).toBe(jpeg);
   expect((await messenger.getMessages('peer'))[0].photo?.state).toBe('delivered');
+});
+
+// Stop immediately after persisting the mismatch, before cancellation can touch the jobs.
+async function restartAfterMismatch() {
+  const comparison = await messenger.compareIdentity('peer');
+  const persist = mockWrite.getMockImplementation()!;
+  mockWrite.mockImplementationOnce(async (name, value) => {
+    expect(name).toBe('contacts');
+    expect(value).toEqual([expect.objectContaining({ fingerprint: 'fp', trustRequired: true })]);
+    await persist(name, value);
+    throw Error('process stopped');
+  });
+  await expect(messenger.cancelIdentity(comparison)).rejects.toThrow('process stopped');
+  messenger = launch(); // the session and relay still agree on peer-key
+  mockApi.uploadPhoto.mockClear(); mockRelay.sendEnvelope.mockClear(); mockProtocol.sealPhoto.mockClear();
+}
+
+test.each([
+  ['upload', 'poll'], ['post', 'poll'], ['upload', 'manual retry'], ['post', 'manual retry'],
+])('recorded mismatch stops a cold %s on %s', async (phase, action) => {
+  const endpoint = phase === 'upload' ? mockApi.uploadPhoto : mockRelay.sendEnvelope;
+  endpoint.mockRejectedValueOnce(action === 'poll' ? Error('offline') : new mockRelay.ApiError(403, 'denied'));
+  await expect(messenger.sendPhoto('peer', jpeg)).rejects.toThrow();
+  const [row] = await messenger.getMessages('peer');
+  await restartAfterMismatch();
+
+  if (action === 'poll') await messenger.pollMessages();
+  else await expect(messenger.retryMessage('peer', row.id)).rejects.toThrow(/retry/i);
+  expect(mockApi.uploadPhoto).not.toHaveBeenCalled();
+  expect(mockRelay.sendEnvelope).not.toHaveBeenCalled();
+  expect(mockProtocol.sealPhoto).not.toHaveBeenCalled();
+  expect((await messenger.getMessages('peer'))[0]).toMatchObject({ id: row.id, photo: { state: 'cancelled' } });
+});
+
+test('recorded mismatch stops a cold superseded POST even with no outgoing job', async () => {
+  mockRelay.sendEnvelope.mockRejectedValueOnce(Error('offline'));
+  await expect(messenger.sendPhoto('peer', jpeg)).rejects.toThrow();
+  const [row] = await messenger.getMessages('peer');
+  await messenger.retryPhoto('peer', row.id);
+  const transfer = (await messenger.getMessages('peer'))[0].photo!.transfer;
+  mockApi.photoStatus.mockImplementation(async (_token, id) => id === transfer
+    ? { ...queued, state: 'DELIVERED', receipt: 'proof-' + transfer } : queued);
+  mockRelay.sendEnvelope.mockRejectedValueOnce(Error('offline'));
+  messenger = launch(); await messenger.pollMessages();
+  expect(mockDisk.get('photo_jobs_4_self')).toMatchObject({ out: [], pendingPosts: [{ transfer: row.photo!.transfer }] });
+
+  await restartAfterMismatch();
+  await messenger.pollMessages();
+  expect(mockRelay.sendEnvelope).not.toHaveBeenCalled();
+  expect(mockApi.uploadPhoto).not.toHaveBeenCalled();
+  expect(mockDisk.get('photo_jobs_4_self')).toMatchObject({ pendingPosts: [] });
 });
 
 test.each(['upload', 'post'] as const)('a restarted %s job stops on identity change; no stale automatic or manual resend', async phase => {
@@ -499,10 +553,10 @@ test('an authenticated new phone invalidates a suspended download and superseded
   mockRelay.pendingEnvelopes.mockResolvedValueOnce([envelope(1, mockProtocol.encodePhoto(orig))]);
   await messenger.pollMessages(); await until(() => !!finish);
   mockSecure.set('crossed_peer', 'secondary'); mockSecure.set('sessionold_peer_0', 'archived');
-  mockRelay.fetchBundle.mockResolvedValue({ identityKey: 'new-key' });
+  mockRelay.pendingSenderIdentity.mockResolvedValue({ identityKey: 'new-key' });
   const base = mockCrypto.getMockImplementation()!;
   mockCrypto.mockImplementation((op, args) => {
-    if (op === 'decrypt') throw Error('wrong branch');
+    if (op === 'decrypt') return null;
     if (op === 'respond') return { fingerprint: 'new-fp', session: 'new-session', text: 'new phone' };
     return base(op, args);
   });
@@ -539,7 +593,7 @@ test('a stale secondary session cannot roll back a contact pin or resurrect phot
   mockSecure.set('session_peer', 'new-session'); mockSecure.set('crossed_peer', 'old-session');
   const base = mockCrypto.getMockImplementation()!;
   mockCrypto.mockImplementation((op, args) => {
-    if (op === 'decrypt' && args.session === 'new-session') throw Error('wrong branch');
+    if (op === 'decrypt' && args.session === 'new-session') return null;
     return base(op, args);
   });
   mockRelay.pendingEnvelopes.mockResolvedValueOnce([envelope(1, mockProtocol.encodePhoto(descriptor()))]);

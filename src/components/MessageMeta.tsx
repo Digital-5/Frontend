@@ -1,0 +1,38 @@
+import { StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { palettes } from '../theme/lucidColors';
+import { themedStyles, useTheme } from '../theme/useTheme';
+import { formatMessageTime, type SendStatus } from '../views/messageMeta';
+
+type MessageMetaProps = {
+  timestamp: number;
+  status?: SendStatus;
+  color: string;
+  style?: StyleProp<ViewStyle>;
+};
+
+/** Time and send-status icon shown inside text and photo bubbles. */
+export function MessageMeta({ timestamp, status, color, style }: MessageMetaProps) {
+  const colors = palettes[useTheme()];
+  const styles = useStyles();
+  return (
+    <View style={[styles.meta, style]}>
+      <Text style={[styles.time, { color }]}>{formatMessageTime(timestamp)}</Text>
+      {status === 'failed' || status === 'delivery uncertain' || status === 'not sent' ? (
+        <View style={styles.failedIcon}>
+          <Ionicons name="alert-circle" size={14} color={colors.error} />
+        </View>
+      ) : status === 'sending' || status === 'sent' ? (
+        <Ionicons name={status === 'sending' ? 'time-outline' : 'checkmark'} size={14} color={color} style={styles.statusIcon} />
+      ) : null}
+    </View>
+  );
+}
+
+const useStyles = themedStyles(colors => StyleSheet.create({
+  // Margins instead of gap: Yoga leaves gaps out of a content-sized bubble's width.
+  meta: { height: 21, flexDirection: 'row', alignItems: 'center', flexShrink: 0 },
+  time: { fontSize: 11, opacity: 0.7, fontVariant: ['tabular-nums'] },
+  statusIcon: { marginLeft: 3, opacity: 0.7 },
+  failedIcon: { marginLeft: 3, borderRadius: 7, backgroundColor: colors.onAction },
+}));

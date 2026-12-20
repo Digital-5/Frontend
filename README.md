@@ -24,14 +24,12 @@ Ein modernes **React Native** Projekt mit **Expo** für iOS, Android und Web.
 - Die Diagnose zeigt Versions- und Build-Informationen, HTTP-Status, Dauer und
   Zeitpunkt der letzten Serverprüfung sowie den letzten erfassten App-Fehler mit
   vorhandenem JavaScript-Stacktrace. App-Fehler bleiben bis zum Löschen,
-  nächsten Fehler oder Neustart sichtbar. Ungefangene JavaScript-Fehler werden
-  nach Möglichkeit separat gespeichert und beim nächsten Start unter
-  **Last crash** angezeigt. Die App überträgt diese Diagnoseinfos nicht.
+  nächsten Fehler oder Neustart sichtbar. Unter **Last crash** wird nach Möglichkeit nur die Kategorie des letzten
+  ungefangenen Fehlers mit Anzahl 1 gespeichert, kein Fehlertext oder Stacktrace. Die App überträgt diese Diagnoseinfos nicht.
   Release-Stacktraces können minifizierte Funktionsnamen enthalten.
 - Fehler in der Diagnose sind standardmäßig eingeklappt und zeigen nur die
   erste Zeile; **Expand** zeigt die vollständigen Details mit Stacktrace.
-  Ein Tipp auf den roten Fehlerblock öffnet das Teilen-Menü mit dem
-  vollständigen Fehlertext, z. B. zum Kopieren.
+  Das Teilen-Menü enthält nur Fehlerkategorie und Anzahl, auch nach dem Aufklappen.
 
 ## Messaging and Firebase notifications (Android)
 
@@ -91,7 +89,7 @@ If the contact’s identity changes, verification is cleared. Text stays on this
 
 Open the updated app on both devices at least once so the recipient advertises support. In a one-to-one chat, choose a photo from the gallery. The sender resizes and re-encodes it as a still JPEG, then encrypts it on-device. Only ciphertext is uploaded: the file key and receipt proof travel in a separate end-to-end encrypted chat message. The sender and recipient do not need to be online at the same time.
 
-“Sent to server” means the relay accepted the message. Only a photo with a matching receipt says “Saved on recipient’s device.” Neither label means the recipient opened the message. If 14 days pass without confirmation, use **Retry sending** on the original bubble while the local photo is still available. This creates a fresh encrypted transfer, not a duplicate chat message. Expiry applies to the server transfer, not local chat history or the next text in the conversation.
+A clock on an outgoing photo means it is uploading or queued. Only a matching receipt earns the photo checkmark (“Saved on recipient’s device”); the text checkmark means “Sent to server”. Neither means the message was opened. If 14 days pass without confirmation, tap the grey bubble (“delivery unconfirmed – tap to retry”) while the local photo is still available. This creates a fresh encrypted transfer, not a duplicate chat message. Expiry applies to the server transfer, not local chat history or the next text in the conversation.
 
 If a contact’s identity changes, old photo jobs stop rather than forwarding an old file key or retrying the photo for the new identity. Check the new safety number in the chat and choose the photo again if you still want to send it. The matching backend must check `X-Recipient-Identity-Key` on blob uploads and `recipientIdentityKey` on descriptor envelopes under its account-transfer lock.
 

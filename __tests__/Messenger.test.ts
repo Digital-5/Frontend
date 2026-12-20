@@ -24,7 +24,7 @@ jest.mock('../src/service/api', () => {
     IDENTITY_CHANGED: actual.IDENTITY_CHANGED,
     TRANSFER_IN_PROGRESS: actual.TRANSFER_IN_PROGRESS,
     textReplaySupported: jest.fn(async () => false), RETRY_WINDOW_SECONDS: 86400,
-    fetchBundle: jest.fn(),
+    fetchBundle: jest.fn(), pendingSenderIdentity: jest.fn(),
     lookupUsername: jest.fn(),
     pendingEnvelopes: jest.fn(),
     acknowledge: jest.fn(),
@@ -208,7 +208,7 @@ test('a new handshake replaces the session and keeps the old one for late messag
     if (op === 'respond') return { session: 'carol-new', text: 'hi again', fingerprint: 'fp-carol' };
     if (op === 'decrypt') {
       if (args.content !== 'initial' && args.session === 'carol-old') return { session: 'carol-old-2', text: 'late message', fingerprint: 'fp-carol' };
-      throw new Error('bad MAC');
+      return null;
     }
     return initialAware(op, args);
   });
@@ -231,13 +231,13 @@ test('a new handshake replaces the session and keeps the old one for late messag
 test('a handshake from a contact with a new key shows the notice before their message', async () => {
   storeValues.set('spk_1', 'spk');
   storeValues.set('kem_1', 'kem');
-  jest.mocked(api.fetchBundle).mockResolvedValueOnce({ identityKey: 'dave-new-key' } as never);
+  jest.mocked(api.pendingSenderIdentity).mockResolvedValueOnce({ identityKey: 'dave-new-key' });
   let fingerprint = 'fp-dave';
   mockCall((op, args) => {
     if (op === 'sessionPeer') return { remoteIdentityKey: 'old-key', fingerprint: 'fp-dave', pending: false };
     if (op === 'bundlePeer') return { remoteIdentityKey: 'dave-new-key', fingerprint: 'fp-dave-new' };
     if (op === 'respond') return { session: `dave-${fingerprint}`, text: `hello from ${fingerprint}`, fingerprint };
-    if (op === 'decrypt') throw new Error('bad MAC');
+    if (op === 'decrypt') return null;
     return initialAware(op, args);
   });
   jest.mocked(api.pendingEnvelopes).mockResolvedValueOnce([envelopeFrom('dave', 20, 'initial')]);

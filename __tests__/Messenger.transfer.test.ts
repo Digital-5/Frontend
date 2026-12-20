@@ -5,7 +5,7 @@ import * as Store from '../src/service/StoreKeys';
 import { call } from '../src/crypto/engine';
 
 jest.mock('../src/service/PhotoApi', () => ({ enablePhotos: jest.fn() }));
-jest.mock('../src/service/PhotoProtocol', () => ({ decodePhoto: () => null,
+jest.mock('../src/service/PhotoProtocol', () => ({ newPhotoId: () => require('node:crypto').randomUUID(), decodePhoto: () => null,
   escapePhotoText: (text: string) => text, unescapePhotoText: (text: string) => text }));
 jest.mock('../src/crypto/engine', () => ({ call: jest.fn() }));
 jest.mock('../src/service/LocalStore', () => {
@@ -33,6 +33,7 @@ jest.mock('../src/service/api', () => {
     cancelTransfer: jest.fn(),
     completeTransfer: jest.fn(),
     accountStatus: jest.fn(),
+    register: jest.fn(),
   };
 });
 jest.mock('../src/service/StoreKeys', () => ({ getValue: jest.fn(), saveValue: jest.fn(), deleteValue: jest.fn() }));
@@ -61,6 +62,7 @@ function useStore(entries: [string, string][]) {
 beforeEach(() => {
   jest.clearAllMocks();
   jest.mocked(call).mockImplementation((async (op: string, args: { payload?: string }) => {
+    if (op === 'inspect') return null; // Malformed wire fixture, not a failed engine call.
     if (op === 'authToken') return 'auth';
     if (op === 'bundlePeer') return { fingerprint: '11111 22222 33333 44444 55555 66666', remoteIdentityKey: NEW_KEY };
     if (op === 'signTransfer') return `signed(${args.payload})`;
@@ -151,6 +153,15 @@ describe('old phone', () => {
     expect(api.approveTransfer).not.toHaveBeenCalled();
   });
 
+  test('an interrupted inspect cannot authorize discard, even for previously reviewed IDs', async () => {
+    jest.mocked(api.pendingEnvelopes).mockResolvedValueOnce([stuck]);
+    jest.mocked(call).mockRejectedValueOnce(new Error('Crypto engine stopped'));
+    await expect(Messenger.approveTransfer(NEW_KEY, undefined, [stuck.id])).rejects.toThrow('retry');
+    expect(api.acknowledge).not.toHaveBeenCalled();
+    expect(api.approveTransfer).not.toHaveBeenCalled();
+    expect(api.cancelTransfer).toHaveBeenCalled();
+  });
+
   test('same count but different unreadable IDs require fresh consent', async () => {
     jest.mocked(api.pendingEnvelopes).mockResolvedValue([{ ...stuck, id: 10 }]);
     await expect(Messenger.approveTransfer(NEW_KEY, undefined, [9])).rejects.toMatchObject({ ids: [10] });
@@ -231,4 +242,70 @@ test("shows this phone's own safety number, computed from its identity key", asy
   }) as typeof call);
   await expect(Messenger.getOwnSafetyNumber()).resolves.toMatch(/^fp-of-/);
   expect(call).toHaveBeenCalledWith('ownFingerprint', { identity: expect.any(String) });
+});
+
+describe('two accounts on the same phone without restarting', () => {
+  const peer = 'shared-peer';
+  const key = `chat_${peer}`;
+  beforeEach(async () => {
+    useStore([]);
+    jest.mocked(api.register).mockResolvedValueOnce('account-a').mockResolvedValueOnce('account-b');
+    await Messenger.register('first');
+  });
+
+  afterEach(() => Messenger.forgetMovedAccount());
+
+  test('the next account reads and recovers its own history for the same peer', async () => {
+    const row = { id: 'a', isSent: true, text: 'first account', timestamp: 1 };
+    await Local.write(key, [row]);
+    expect(await Messenger.getMessages(peer)).toEqual([row]); // warm the confirmed cache
+    await Messenger.forgetMovedAccount();
+    await Messenger.register('second');
+
+    const own = { ...row, id: 'b', text: 'second account' };
+    await Local.write(key, [{ ...own, pending: true }]);
+    expect(await Messenger.getMessages(peer)).toEqual([{ ...own, textOutcome: 'delivery uncertain' }]);
+  });
+
+  test('a poll started by the erased account cannot append its late inbox page', async () => {
+    let fetched!: () => void, deliver!: (page: Awaited<ReturnType<typeof api.pendingEnvelopes>>) => void;
+    const started = new Promise<void>(r => { fetched = r; });
+    const page = new Promise<Awaited<ReturnType<typeof api.pendingEnvelopes>>>(r => { deliver = r; });
+    jest.mocked(api.pendingEnvelopes).mockImplementationOnce(() => { fetched(); return page; });
+    const poll = Messenger.pollMessages();
+    await started;
+    await Messenger.forgetMovedAccount();
+    await Messenger.register('second');
+    jest.mocked(call).mockImplementation((async (op: string) => {
+      if (op === 'inspect') return { initial: true };
+      if (op === 'respond') return { session: 'fixture', fingerprint: 'fp', text: 'first account' };
+      throw Error('Unexpected crypto operation');
+    }) as typeof call);
+    deliver([{ id: 1, type: 'INITIAL', senderUserId: peer, senderDeviceId: 1,
+      recipientUserId: 'account-a', recipientDeviceId: 1, content: 'fixture' }]);
+    await poll;
+    expect(await Messenger.getMessages(peer)).toEqual([]);
+    expect(api.acknowledge).not.toHaveBeenCalled();
+  });
+
+  test('an in-flight append and a queued append cannot repopulate the erased chat or preview', async () => {
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>(r => { entered = r; });
+    const resume = new Promise<void>(r => { release = r; });
+    jest.mocked(Local.write).mockImplementationOnce(async (name, value) => {
+      expect(name).toBe(key);
+      entered(); await resume;
+      localValues.set(name, value);
+    });
+    const sends = Promise.allSettled(['in flight', 'queued'].map(text => Messenger.sendText(peer, text)));
+    await started;
+    const erase = Messenger.forgetMovedAccount();
+    await new Promise(r => setTimeout(r, 0)); // let erasure proceed up to any pending-write barrier
+    release(); await erase;
+    await Messenger.register('second');
+    await sends;
+    expect(localValues.has(key)).toBe(false);
+    expect(await Messenger.getMessages(peer)).toEqual([]);
+    expect(await Messenger.getContacts()).toEqual([]);
+  });
 });

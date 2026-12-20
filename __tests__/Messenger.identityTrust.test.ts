@@ -5,11 +5,14 @@ let currentKey = 'first';
 const mockPost = jest.fn();
 const mockBundle = jest.fn();
 const mockInbox = jest.fn();
+const mockIdentity = jest.fn();
 jest.mock('../src/service/config', () => ({ DEVICE_ID: 1, getApiUrl: () => 'fixture' }));
 jest.mock('../src/service/api', () => {
   const { ApiError, hasCode, IDENTITY_CHANGED, TRANSFER_IN_PROGRESS } = jest.requireActual('../src/service/api');
   return { ApiError, hasCode, IDENTITY_CHANGED, TRANSFER_IN_PROGRESS, textReplaySupported: async () => true, RETRY_WINDOW_SECONDS: 86400,
     sendEnvelope: mockPost, fetchBundle: mockBundle, pendingEnvelopes: mockInbox, acknowledge: jest.fn(),
+    pendingSenderIdentity: mockIdentity,
+    transferChallenge: async () => ({ transferId: 'test', nonce: 'nonce' }), approveTransfer: jest.fn(), cancelTransfer: jest.fn(async () => {}),
     lookupUsername: async () => ({ userId: 'peer', username: 'fixture' }) };
 });
 jest.mock('../src/service/PhotoApi', () => ({ enablePhotos: async () => {} }));
@@ -33,10 +36,11 @@ jest.mock('../src/crypto/engine', () => ({ call: async (op: string, args: {
   const pin = { fingerprint: `code-${key}`, remoteIdentityKey: key };
   switch (op) {
     case 'authToken': return 'fixture-auth';
+    case 'signTransfer': return 'fixture-signature';
     case 'ownFingerprint': return args.identity === 'fixture' ? 'code-self' : 'code-other';
     case 'bundlePeer': case 'sessionPeer': return pin;
     case 'initiate': case 'encrypt': return { ...pin, session: key, content: `fixture:${args.text}`, type: op === 'initiate' ? 'INITIAL' : 'RATCHET' };
-    case 'decrypt': throw Error('different fixture branch');
+    case 'decrypt': return null;
     case 'inspect': return { initial: true, signedPreKeyId: 1, kemPreKeyId: 1 };
     case 'respond': return { ...pin, text: 'incoming', session: key };
     default: throw Error('unexpected fixture operation');
@@ -48,7 +52,9 @@ function launch(): typeof import('../src/service/Messenger') {
 let m: ReturnType<typeof launch>;
 beforeEach(() => {
   mockKeys.clear(); mockDisk.clear(); currentKey = 'first';
+  for (const k of ['spk_1', 'kem_1']) mockKeys.set(k, 'fixture-key');
   mockKeys.set('identity', 'fixture'); mockKeys.set('account', JSON.stringify({ userId: 'self', username: 'local' }));
+  mockIdentity.mockReset().mockImplementation(async () => ({ identityKey: currentKey }));
   mockBundle.mockReset().mockImplementation(async () => ({ identityKey: currentKey }));
   mockPost.mockReset().mockImplementation(async (_token, envelope) => {
     if (envelope.recipientIdentityKey !== currentKey) {
@@ -108,6 +114,33 @@ test('match releases the reviewed texts once; an incoming replacement invalidate
   expect(sentTo('second')).toEqual(['fixture:one', 'fixture:two']);
   expect((await m.getContacts())[0].verifiedFingerprint).toBe('code-second');
   expect((await m.getMessages('peer')).filter(row => row.held)).toEqual([]);
+});
+
+test('transfer drains a verified replacement INITIAL without a reverse send bundle', async () => {
+  await m.sendText('peer', 'old'); currentKey = 'second';
+  mockBundle.mockClear().mockRejectedValue(Error('no reverse permission'));
+  const api = require('../src/service/api');
+  mockInbox.mockResolvedValueOnce([{ id: 72, senderUserId: 'peer', type: 'INITIAL', content: currentKey }]);
+  await m.approveTransfer('fixture-new-phone');
+  expect(mockIdentity).toHaveBeenCalledWith('fixture-auth', 72);
+  expect(mockBundle).not.toHaveBeenCalled();
+  expect((await m.getMessages('peer')).map(row => row.kind ?? row.text)).toEqual(['old', 'identity-changed', 'incoming']);
+  expect((await m.getContacts())[0]).toMatchObject({ fingerprint: 'code-second', trustRequired: true });
+  expect(api.acknowledge).toHaveBeenCalledWith('fixture-auth', 72);
+  expect(api.approveTransfer).toHaveBeenCalled();
+});
+
+test.each(['denied', 'offline', 'superseded'])('transfer cannot discard an unverified INITIAL (%s)', async failure => {
+  await m.sendText('peer', 'old'); currentKey = 'third';
+  const api = require('../src/service/api');
+  if (failure !== 'superseded') mockIdentity.mockRejectedValueOnce(new api.ApiError(failure === 'denied' ? 403 : 0, failure));
+  mockInbox.mockResolvedValueOnce([{ id: 72, senderUserId: 'peer', type: 'INITIAL', content: 'second' }]);
+  await expect(m.approveTransfer('fixture-new-phone', undefined, [72])).rejects.toThrow('retry');
+  expect(api.acknowledge).not.toHaveBeenCalled(); expect(api.approveTransfer).not.toHaveBeenCalled();
+  expect(api.cancelTransfer).toHaveBeenCalled();
+  expect(mockKeys.get('session_peer')).toBe('first');
+  expect((await m.getMessages('peer')).map(row => row.text)).toEqual(['old']);
+  expect((await m.getContacts())[0].fingerprint).toBe('code-first');
 });
 
 test('cancel retains unsent text but never releases it, even after a later match', async () => {

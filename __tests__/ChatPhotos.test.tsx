@@ -5,6 +5,7 @@ import { pickChatPhoto, PhotoAccessError } from '../src/views/photoPicker';
 import { Alert, Platform } from 'react-native';
 import { loadThemePreference } from '../src/service/config';
 import { palettes } from '../src/theme/lucidColors';
+import { formatMessageTime } from '../src/views/messageMeta';
 
 // This project runs Jest in Node: replace native host views, not chat UI or hooks.
 jest.mock('react-native', () => {
@@ -105,7 +106,11 @@ const message = (state: State, isSent = true): Messenger.ChatMessage => ({
   id: 'logical-id', text: 'private descriptor never shown', isSent, timestamp: 1, photo: { state, transfer: 'transfer-id' },
 });
 
-test.each(['light', 'dark'] as const)('photo status uses the chat bubble colors in %s mode', async mode => {
+const time = formatMessageTime(1);
+const icon = (name: string) => screen.UNSAFE_queryAllByProps({ name }).length > 0;
+const oldLabels = ['Uploading', 'Queued', 'Delivered', 'Not sent', 'Delivery unconfirmed', 'Transfer stopped'];
+
+test.each(['light', 'dark'] as const)('photo bubbles use the chat bubble colors in %s mode', async mode => {
   jest.mocked(loadThemePreference).mockResolvedValue(mode);
   jest.mocked(Messenger.getMessages).mockResolvedValue([
     message('failed'), { ...message('waiting', false), id: 'incoming' },
@@ -116,31 +121,38 @@ test.each(['light', 'dark'] as const)('photo status uses the chat bubble colors 
   const incoming = screen.getByText('Waiting for photo');
   expect(incoming.props.style).toMatchObject({ color: colors.onReceivedBubble });
   expect(incoming.parent?.props.style).toEqual(expect.arrayContaining([expect.objectContaining({ backgroundColor: colors.receivedBubble })]));
-  const outgoing = screen.getByText('Not sent');
-  expect(outgoing.parent?.props.style).toEqual(expect.arrayContaining([expect.objectContaining({ backgroundColor: colors.sentBubble })]));
+  // A failed photo is greyed out like a failed text.
+  const outgoing = screen.getByText('(not sent – tap to retry)');
   expect(outgoing.props.style).toMatchObject({ color: colors.onAction });
-  expect(screen.getByText('Retry sending').props.style).toMatchObject({ color: colors.onAction });
+  expect(outgoing.parent?.props.style).toEqual(expect.arrayContaining([expect.objectContaining({ backgroundColor: colors.outline })]));
 });
 
 test.each([
-  ['uploading', 'Uploading', false], ['queued', 'Sent to server', false],
-  ['expired', 'Delivery unconfirmed', true], ['delivered', 'Saved on recipient’s device', false],
-  ['cancelled', 'Transfer stopped', false], ['failed', 'Not sent', true], ['waiting', 'Waiting for photo', false],
-] as const)('renders %s with sender retry only when appropriate', async (state, label, retry) => {
+  ['uploading', 'sending', 'time-outline', ''], ['queued', 'Sent to server', 'time-outline', ''],
+  ['waiting', 'sending', 'time-outline', ''],
+  ['delivered', 'Saved on recipient’s device', 'checkmark', ''],
+  ['failed', 'failed', 'alert-circle', '(not sent – tap to retry)'],
+  ['expired', 'Delivery unconfirmed', 'alert-circle', '(delivery unconfirmed – tap to retry)'],
+  ['cancelled', 'Transfer stopped', 'alert-circle', '(not sent)'],
+] as const)('a sent %s photo shows the time and the %s icon like a text', async (state, status, iconName, hint) => {
   jest.mocked(Messenger.getMessages).mockResolvedValue([message(state)]);
   jest.mocked(Messenger.getPhotoData).mockResolvedValue('/9j/');
   await openChat();
   expect(screen.queryByText('private descriptor never shown')).toBeNull();
-  expect(screen.getByText(label)).toBeTruthy();
+  for (const label of oldLabels) expect(screen.queryByText(label)).toBeNull();
+  expect(screen.getByText(time)).toBeTruthy();
+  expect(icon(iconName)).toBe(true);
+  expect(screen.getByLabelText(`Sent photo, ${time}, ${status}`)).toBeTruthy();
   expect(screen.getByLabelText('Sent photo').props.source.uri).toBe('data:image/jpeg;base64,/9j/');
   expect(Messenger.getPhotoData).toHaveBeenCalledWith('peer', 'logical-id');
-  if (retry) {
-    await tap(screen.getByLabelText('Retry sending photo'));
+  if (hint) expect(screen.getByText(hint)).toBeTruthy();
+  if (hint.includes('retry')) {
+    await tap(screen.getByText(hint));
     expect(Messenger.retryMessage).toHaveBeenCalledWith('peer', 'logical-id');
-  } else expect(screen.queryByLabelText('Retry sending photo')).toBeNull();
+  } else expect(screen.queryByHintText('Double tap to retry sending')).toBeNull();
 });
 
-test('an open recipient chat updates from waiting to image without reopening or allowing sender retry', async () => {
+test('an open recipient chat updates from waiting to image, showing only the time', async () => {
   jest.mocked(Messenger.getMessages).mockResolvedValueOnce([message('waiting', false)])
     .mockResolvedValue([message('delivered', false)]);
   jest.mocked(Messenger.getPhotoData).mockResolvedValueOnce(null).mockResolvedValue('/9j/');
@@ -148,7 +160,11 @@ test('an open recipient chat updates from waiting to image without reopening or 
   expect(screen.getByText('Waiting for photo')).toBeTruthy();
   await act(async () => notify());
   expect(screen.getByLabelText('Received photo').props.source.uri).toBe('data:image/jpeg;base64,/9j/');
-  expect(screen.queryByLabelText('Retry sending photo')).toBeNull();
+  expect(screen.queryByText('Waiting for photo')).toBeNull();
+  for (const label of oldLabels) expect(screen.queryByText(label)).toBeNull();
+  expect(screen.getByLabelText(`Received photo, ${time}, Saved on this device`)).toBeTruthy();
+  expect(icon('checkmark')).toBe(false);
+  expect(screen.queryByHintText('Double tap to retry sending')).toBeNull();
 });
 
 test('stale subscription snapshots cannot roll a delivered message back to queued', async () => {
@@ -159,9 +175,12 @@ test('stale subscription snapshots cannot roll a delivered message back to queue
   await openChat();
   await act(async () => { notify(); notify(); });
   await act(async () => finish([message('queued')]));
-  expect(screen.getByText('Saved on recipient’s device')).toBeTruthy();
-  expect(screen.queryByText('Sent to server')).toBeNull();
+  expect(icon('checkmark')).toBe(true);
+  expect(icon('time-outline')).toBe(false);
+  expect(screen.getByLabelText(`Sent photo, ${time}, Saved on recipient’s device`)).toBeTruthy();
+  expect(screen.queryByLabelText(`Sent photo, ${time}, Sent to server`)).toBeNull();
 });
+
 test('web also reports send errors (React Native Web Alert is a no-op)', async () => {
   const original = Platform.OS;
   const alert = jest.fn();
@@ -187,9 +206,21 @@ test('the safety notice and stopped photo render as distinct rows; the old photo
   jest.mocked(Messenger.getPhotoData).mockResolvedValue(null);
   await openChat();
   expect(screen.getByText('Friend: new safety number')).toBeTruthy();
-  expect(screen.getByText('Transfer stopped')).toBeTruthy();
-  expect(screen.queryByLabelText('Retry sending photo')).toBeNull();
+  expect(screen.getByText('(not sent)')).toBeTruthy();
+  expect(screen.queryByHintText('Double tap to retry sending')).toBeNull();
 });
+test.each([
+  [{ held: true }, 'Not sent — awaiting verification'], [{ cancelled: true }, 'Not sent — cancelled'],
+  [{ textOutcome: 'delivery uncertain' }, 'delivery uncertain'], [{ textOutcome: 'not sent' }, 'not sent'],
+] as const)('an unsent or unconfirmed text never gets a checkmark or ordinary retry: %j', async (flags, label) => {
+  jest.mocked(Messenger.getMessages).mockResolvedValue([{ id: 'draft', text: 'hello', isSent: true, timestamp: 1, ...flags }]);
+  await openChat();
+  expect(screen.getByLabelText(`hello, ${time}, ${label}`)).toBeTruthy();
+  expect(icon('checkmark')).toBe(false);
+  expect(screen.queryByHintText('Double tap to retry sending')).toBeNull();
+  expect(Messenger.retryMessage).not.toHaveBeenCalled();
+});
+
 test('a sent text bubble draws its time once; the space reserved for it has no glyphs', async () => {
   const timestamp = new Date(2026, 0, 1, 12, 34).getTime();
   jest.mocked(Messenger.getMessages).mockResolvedValue([{ id: 'text', text: 'Hi', isSent: true, timestamp }]);

@@ -76,7 +76,7 @@ function ServerStatus({ baseUrl }: { baseUrl: string }) {
             {result.readiness ? `${result.readiness} · ` : ''}
             {result.durationMs} ms · Checked at {new Date(result.checkedAt).toLocaleTimeString()}
           </Text>
-          {!!result.details && <ErrorDetails details={result.details} />}
+          {!!result.details && <ErrorDetails source="server" details={result.details} />}
         </>
       )}
       <TouchableOpacity
@@ -269,7 +269,7 @@ export default function SettingsView({ account, inboxActions, lastError, onClear
         </View>
         <View style={styles.card}>
           <Text style={styles.rowLabel}>Last crash (previous runs)</Text>
-          {crashReport ? <ErrorDetails details={crashReport} onError={onError} /> : <Text style={styles.rowValueSmall}>None</Text>}
+          {crashReport ? <ErrorDetails source="crash" details={crashReport} onError={onError} /> : <Text style={styles.rowValueSmall}>None</Text>}
           {!!crashReport && (
             <TouchableOpacity
               onPress={() => clearCrashReport().then(() => setCrashReport('')).catch((e: unknown) => onError('Clear crash report', e))}

@@ -210,6 +210,9 @@ export async function textReplaySupported(token: string): Promise<boolean> {
 export const pendingEnvelopes = (token: string) =>
   request<(Envelope & { senderUsername?: string | null })[]>('GET', '/messages', token);
 
+export const pendingSenderIdentity = (token: string, id: number) =>
+  request<{ identityKey: string }>('GET', `/messages/${id}/sender-identity`, token);
+
 export const acknowledge = (token: string, id: number) => request<void>('DELETE', `/messages/${id}`, token);
 
 // --- moving an account to a new phone (see Backend AccountTransferService) ---

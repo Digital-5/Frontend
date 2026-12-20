@@ -4,8 +4,9 @@ import { PhotoBubble } from '../src/components/PhotoBubble';
 import { messageAccessibilityLabel, textStatusLabel } from '../src/views/messageMeta';
 import type { ChatMessage } from '../src/service/Messenger';
 
-jest.mock('react-native', () => ({ ScrollView: 'ScrollView', View: 'View', Text: 'Text', Image: 'Image', TouchableOpacity: 'TouchableOpacity',
+jest.mock('react-native', () => ({ ScrollView: 'ScrollView', View: 'View', Text: 'Text', Image: 'Image', Pressable: 'Pressable', TouchableOpacity: 'TouchableOpacity',
   ActivityIndicator: 'ActivityIndicator', Platform: { select: (options: { default: string }) => options.default }, StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s } }));
+jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
 Object.assign(globalThis, { IS_REACT_NATIVE_TEST_ENVIRONMENT: true });
 const comparison = { peer: 'peer', fingerprint: 'peer-code', ownFingerprint: 'my-code', heldIds: ['id1'] };
 const tap = (s: string) => act(async () => { fireEvent.press(screen.getByText(s)); });
@@ -48,8 +49,8 @@ test('accepted texts say sent to server; held and cancelled texts never show as 
 
 test.each([[true, 'Saved on recipient’s device'], [false, 'Saved on this device']] as const)(
   'receipt-backed photo label (outgoing: %s)', async (isSent, label) => {
-    render(<PhotoBubble peer="peer" id="id" state="delivered" isSent={isSent} onLoad={async () => null} onRetry={jest.fn()} />);
-    expect(await screen.findByText(label)).toBeTruthy();
+    render(<PhotoBubble peer="peer" message={{ id: 'id', timestamp: 0, text: 'Photo', photo: { state: 'delivered', transfer: 't' }, isSent }} onLoad={async () => null} onRetry={jest.fn()} />);
+    expect(await screen.findByLabelText(new RegExp(label))).toBeTruthy();
   });
 
 test('a held send can be cancelled without fetching a replacement code', async () => {

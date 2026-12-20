@@ -44,7 +44,7 @@ export function device(userId, publicKeys, relay, photos) {
       const result = await ops[op](args);
       if (op === 'initiate' || op === 'encrypt') encryptions.push(op);
       // Observe the recipient's authenticated plaintext, not the sender's copy.
-      if (op === 'respond' || op === 'decrypt') {
+      if (result && (op === 'respond' || op === 'decrypt')) {
         const descriptor = decodePhoto(result.text);
         if (descriptor) receivedPhotos.push(descriptor);
       }
@@ -83,6 +83,11 @@ export function device(userId, publicKeys, relay, photos) {
         if (retry) relay.accepted?.set(request, envelope);
         if (relay.drop) { relay.drop = false; throw new Error('lost response'); }
         return envelope;
+      },
+      pendingSenderIdentity: async (_token, id) => {
+        const e = inbox.find(row => row.id === id && row.type === 'INITIAL');
+        if (!e) throw new ApiError(404, 'Envelope not found');
+        return { identityKey: publicKeys.get(e.senderUserId).identityKey };
       },
       pendingEnvelopes: async () => [...inbox],
       acknowledge: async (_token, id) => { const i = inbox.findIndex(e => e.id === id); if (i >= 0) inbox.splice(i, 1); },
