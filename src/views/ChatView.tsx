@@ -22,7 +22,7 @@ import { Ionicons } from '@expo/vector-icons';
 import Svg, { Path } from 'react-native-svg';
 import LucidColors from '../theme/lucidColors';
 import LucidFonts from '../theme/lucidFonts';
-import { ChatHeader } from '../components';
+import { ChatHeader, IdentityChangedNotice } from '../components';
 import type { ChatMessage } from '../service/Messenger';
 
 const HEADER_CONTENT_HEIGHT = 60;
@@ -121,6 +121,9 @@ export default function ChatView({
           onContentSizeChange={() => flatListRef.current?.scrollToEnd({ animated: true })}
           ref={flatListRef}
           renderItem={({ item }) => {
+            if (item.kind === 'identity-changed') {
+              return <IdentityChangedNotice name={chatPartnerName} fingerprint={item.fingerprint} timestamp={item.timestamp} />;
+            }
             const { isSent } = item;
             const isPending = isSent && item.pending;
             const bubbleColor = isSent ? SENT_BUBBLE_COLOR : RECEIVED_BUBBLE_COLOR;

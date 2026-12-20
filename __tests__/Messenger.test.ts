@@ -12,17 +12,25 @@ jest.mock('../src/service/LocalStore', () => {
     write: jest.fn(async (name: string, value: unknown) => { values.set(name, value); }),
   };
 });
-jest.mock('../src/service/api', () => ({
-  ApiError: class ApiError extends Error {},
-  lookupUsername: jest.fn(),
-  pendingEnvelopes: jest.fn(),
-  acknowledge: jest.fn(),
-  sendEnvelope: jest.fn(),
-}));
+jest.mock('../src/service/api', () => {
+  const actual = jest.requireActual('../src/service/api');
+  return {
+    ApiError: actual.ApiError,
+    hasCode: actual.hasCode,
+    IDENTITY_CHANGED: actual.IDENTITY_CHANGED,
+    TRANSFER_IN_PROGRESS: actual.TRANSFER_IN_PROGRESS,
+    fetchBundle: jest.fn(),
+    lookupUsername: jest.fn(),
+    pendingEnvelopes: jest.fn(),
+    acknowledge: jest.fn(),
+    sendEnvelope: jest.fn(),
+  };
+});
 jest.mock('../src/service/StoreKeys', () => ({ getValue: jest.fn(), saveValue: jest.fn(), deleteValue: jest.fn() }));
 jest.mock('../src/service/config', () => ({ DEVICE_ID: 1 }));
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+let storeValues: Map<string, string>;
 
 beforeEach(() => {
   const values = new Map([
@@ -30,13 +38,18 @@ beforeEach(() => {
     ['identity', 'identity'],
     ['session_peer', 'session'],
   ]);
+  storeValues = values;
   jest.mocked(Store.getValue).mockImplementation(async (key) => values.get(key) ?? null);
   jest.mocked(Store.saveValue).mockImplementation(async (key, value) => { values.set(key, value); });
+  jest.mocked(Store.deleteValue).mockImplementation(async (key) => { values.delete(key); });
   jest.mocked(api.lookupUsername).mockResolvedValue({ userId: 'peer', username: 'bob123' });
   jest.mocked(call).mockImplementation((async (op: string) => {
     if (op === 'authToken') return 'auth';
+    if (op === 'inspect') return { initial: false };
     if (op === 'decrypt') return { session: 'session', text: 'hello', fingerprint: 'fp' };
-    if (op === 'encrypt') return { session: 'session', content: 'ct', type: 'RATCHET', fingerprint: 'fp' };
+    if (op === 'encrypt') {
+      return { session: 'session', content: 'ct', type: 'RATCHET', fingerprint: 'fp', remoteIdentityKey: 'old-key' };
+    }
     throw new Error(`unexpected op ${op}`);
   }) as typeof call);
 });
@@ -71,7 +84,8 @@ test('a sent message appears immediately, before encryption and delivery finish'
   deliver();
   await sending;
   expect((await Messenger.getMessages('peer')).at(-1)).toMatchObject({ text: 'hi', pending: undefined });
-  expect(api.sendEnvelope).toHaveBeenCalledWith('auth', expect.objectContaining({ content: 'ct', type: 'RATCHET' }));
+  expect(api.sendEnvelope).toHaveBeenCalledWith('auth',
+    expect.objectContaining({ content: 'ct', type: 'RATCHET', recipientIdentityKey: 'old-key' }));
 });
 
 test('a failed send stays visible and is marked as not sent', async () => {
@@ -98,4 +112,113 @@ test('a stalled inbox request does not block marking read or renaming contacts',
 
 test('does not rename an unknown contact', async () => {
   await expect(Messenger.renameContact('missing', 'Nobody')).rejects.toThrow('Contact not found.');
+});
+
+// --- contacts moving to a new phone ---
+
+type CallArgs = { session?: string; content?: string };
+const baseCall = () => jest.mocked(call).getMockImplementation()!;
+const mockCall = (override: (op: string, args: CallArgs) => unknown) => {
+  const fallback = baseCall();
+  jest.mocked(call).mockImplementation((async (op: string, args: CallArgs) => {
+    const result = await override(op, args);
+    return result === undefined ? fallback(op as never, args as never) : result;
+  }) as typeof call);
+};
+
+const envelopeFrom = (peer: string, id: number, content = 'encrypted') => ({
+  id, senderUserId: peer, senderUsername: peer, senderDeviceId: 1,
+  recipientUserId: 'self', recipientDeviceId: 1, type: 'RATCHET' as const, content,
+});
+
+const initialAware = (op: string, args: CallArgs) =>
+  op === 'inspect'
+    ? (args.content === 'initial' ? { initial: true, signedPreKeyId: 1, kemPreKeyId: 1 } : { initial: false })
+    : undefined;
+
+test('a contact who moved to a new phone gets a fresh handshake and a visible notice', async () => {
+  await Messenger.startChat('bob123');
+  jest.mocked(api.sendEnvelope)
+    .mockRejectedValueOnce(new api.ApiError(409, 'moved', api.IDENTITY_CHANGED))
+    .mockResolvedValueOnce({} as never);
+  jest.mocked(api.fetchBundle).mockResolvedValueOnce({ identityKey: 'new-key' } as never);
+  mockCall((op) => (op === 'initiate'
+    ? { session: 'fresh', content: 'init', type: 'INITIAL', fingerprint: 'fp-new', remoteIdentityKey: 'new-key' }
+    : undefined));
+
+  await Messenger.sendText('peer', 'are you there?');
+
+  expect(api.sendEnvelope).toHaveBeenLastCalledWith('auth',
+    expect.objectContaining({ type: 'INITIAL', content: 'init', recipientIdentityKey: 'new-key' }));
+  expect(storeValues.get('session_peer')).toBe('fresh');
+  const messages = await Messenger.getMessages('peer');
+  expect(messages.at(-2)).toMatchObject({ text: 'are you there?', pending: undefined });
+  expect(messages.at(-1)).toMatchObject({ kind: 'identity-changed', fingerprint: 'fp-new' });
+  expect((await Messenger.getContacts()).find((c) => c.userId === 'peer'))
+    .toMatchObject({ fingerprint: 'fp-new', identityChangedAt: expect.any(Number) });
+});
+
+test('messages to a contact who is moving stay pending and are sent on a later poll', async () => {
+  jest.mocked(api.sendEnvelope).mockRejectedValueOnce(new api.ApiError(423, 'moving', api.TRANSFER_IN_PROGRESS));
+  const held = async () => (await Messenger.getMessages('peer')).find((m) => m.text === 'later please');
+  await expect(Messenger.sendText('peer', 'later please')).resolves.toBeUndefined();
+  expect(await held()).toMatchObject({ pending: true });
+  expect((await held())?.failed).toBeUndefined();
+
+  jest.mocked(api.sendEnvelope).mockResolvedValueOnce({} as never);
+  jest.mocked(api.pendingEnvelopes).mockResolvedValueOnce([]);
+  await Messenger.pollMessages();
+  expect(await held()).toMatchObject({ pending: undefined });
+  expect(api.sendEnvelope).toHaveBeenLastCalledWith('auth', expect.objectContaining({ recipientUserId: 'peer' }));
+});
+
+test('a new handshake replaces the session and keeps the old one for late messages', async () => {
+  storeValues.set('session_carol', 'carol-old');
+  storeValues.set('spk_1', 'spk');
+  storeValues.set('kem_1', 'kem');
+  mockCall((op, args) => {
+    if (op === 'respond') return { session: 'carol-new', text: 'hi again', fingerprint: 'fp-carol' };
+    if (op === 'decrypt') {
+      if (args.session === 'carol-old') return { session: 'carol-old-2', text: 'late message', fingerprint: 'fp-carol' };
+      throw new Error('bad MAC');
+    }
+    return initialAware(op, args);
+  });
+
+  jest.mocked(api.pendingEnvelopes).mockResolvedValueOnce([envelopeFrom('carol', 10, 'initial')]);
+  await Messenger.pollMessages();
+  expect(storeValues.get('session_carol')).toBe('carol-new');
+  expect(storeValues.get('sessionold_carol_0')).toBe('carol-old');
+
+  // A message on the older session still decrypts, and that session becomes current again.
+  jest.mocked(api.pendingEnvelopes).mockResolvedValueOnce([envelopeFrom('carol', 11)]);
+  await expect(Messenger.pollMessages()).resolves.toBe(1);
+  expect(storeValues.get('session_carol')).toBe('carol-old-2');
+  expect(storeValues.get('sessionold_carol_0')).toBe('carol-new');
+  const messages = await Messenger.getMessages('carol');
+  // Same safety number throughout: a crossed handshake is not a new phone.
+  expect(messages.map((m) => m.kind ?? m.text)).toEqual(['hi again', 'late message']);
+});
+
+test('a handshake from a contact with a new key shows the notice before their message', async () => {
+  storeValues.set('spk_1', 'spk');
+  storeValues.set('kem_1', 'kem');
+  let fingerprint = 'fp-dave';
+  mockCall((op, args) => {
+    if (op === 'respond') return { session: `dave-${fingerprint}`, text: `hello from ${fingerprint}`, fingerprint };
+    if (op === 'decrypt') throw new Error('bad MAC');
+    return initialAware(op, args);
+  });
+  jest.mocked(api.pendingEnvelopes).mockResolvedValueOnce([envelopeFrom('dave', 20, 'initial')]);
+  await Messenger.pollMessages();
+
+  fingerprint = 'fp-dave-new';
+  jest.mocked(api.pendingEnvelopes).mockResolvedValueOnce([envelopeFrom('dave', 21, 'initial')]);
+  await Messenger.pollMessages();
+  const messages = await Messenger.getMessages('dave');
+  expect(messages.map((m) => m.kind ?? m.text))
+    .toEqual(['hello from fp-dave', 'identity-changed', 'hello from fp-dave-new']);
+  expect(storeValues.get('session_dave')).toBe('dave-fp-dave-new');
+  // Sessions with the old key can never decrypt anything again.
+  expect(storeValues.has('sessionold_dave_0')).toBe(false);
 });

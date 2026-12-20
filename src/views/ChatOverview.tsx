@@ -28,6 +28,8 @@ export interface Chat {
   timestamp: string;
   avatar: ImageSourcePropType;
   unreadCount: number;
+  /** The contact moved to a new phone in the last few days. */
+  movedRecently?: boolean;
 }
 
 // TODO: Status-Funktion — kann später reaktiviert werden
@@ -136,7 +138,19 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
       {/* Chat info */}
       <View style={styles.chatContent}>
         <View style={styles.chatMeta}>
-          <Text style={styles.chatName} numberOfLines={1}>{item.name}</Text>
+          <Text style={[styles.chatName, item.movedRecently && styles.chatNameWithChip]} numberOfLines={1}>{item.name}</Text>
+          {item.movedRecently && (
+            <LinearGradient
+              colors={['rgba(126, 81, 255, 0.35)', 'rgba(0, 212, 236, 0.25)']}
+              start={{ x: 0, y: 0 }}
+              end={{ x: 1, y: 0 }}
+              style={styles.movedChip}
+              accessibilityLabel="Moved to a new phone"
+            >
+              <Ionicons name="phone-portrait-outline" size={10} color={LucidColors.tertiary} />
+              <Text style={styles.movedChipText}>New phone</Text>
+            </LinearGradient>
+          )}
           <Text
             style={[
               styles.timestamp,
@@ -367,6 +381,19 @@ const styles = StyleSheet.create({
     flex: 1,
     marginRight: 8,
   },
+  chatNameWithChip: { flex: 0, flexShrink: 1, marginRight: 6 },
+  movedChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    marginRight: 'auto',
+    borderRadius: 9999,
+    borderWidth: 1,
+    borderColor: 'rgba(129, 236, 255, 0.35)',
+  },
+  movedChipText: { fontSize: 10, fontFamily: LucidFonts.interRegular, color: LucidColors.tertiary },
   timestamp: {
     fontSize: 11,
     fontFamily: LucidFonts.interMedium,

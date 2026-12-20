@@ -13,6 +13,9 @@ import type { Chat } from './ChatOverview';
 
 type ViewName = 'chats' | 'chat' | 'settings';
 
+// How long the chat list marks a contact who moved to a new phone.
+const MOVED_CHIP_MS = 3 * 24 * 60 * 60 * 1000;
+
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export default function AppShell() {
@@ -230,6 +233,8 @@ export default function AppShell() {
               : '',
             avatar: require('../../assets/profile.jpeg'),
             unreadCount: contact.unread,
+            movedRecently: contact.identityChangedAt !== undefined
+              && Date.now() - contact.identityChangedAt < MOVED_CHIP_MS,
           }))}
           onChatPress={(chat: Chat) => {
             const contact = contacts.find((item) => item.userId === chat.uuid);
