@@ -22,6 +22,10 @@ Ein modernes **React Native** Projekt mit **Expo** für iOS, Android und Web.
   nach Möglichkeit separat gespeichert und beim nächsten Start unter
   **Last crash** angezeigt. Die App überträgt diese Diagnoseinfos nicht.
   Release-Stacktraces können minifizierte Funktionsnamen enthalten.
+- Fehler in der Diagnose sind standardmäßig eingeklappt und zeigen nur die
+  erste Zeile; **Expand** zeigt die vollständigen Details mit Stacktrace.
+  Ein Tipp auf den roten Fehlerblock öffnet das Teilen-Menü mit dem
+  vollständigen Fehlertext, z. B. zum Kopieren.
 
 ## Messaging and Firebase notifications (Android)
 

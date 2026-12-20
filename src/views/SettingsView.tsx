@@ -10,6 +10,7 @@ import { getAppStats } from '../service/AppStats';
 import { DEFAULT_API_URL, getApiUrl, setApiUrl } from '../service/config';
 import { errorText } from '../service/errorDetails';
 import { clearCrashReport, loadCrashReport } from '../service/crashLog';
+import ErrorDetails from '../components/ErrorDetails';
 import type { Account } from '../service/Messenger';
 
 type Props = {
@@ -72,7 +73,7 @@ function ServerStatus({ baseUrl }: { baseUrl: string }) {
             {result.readiness ? `${result.readiness} · ` : ''}
             {result.durationMs} ms · Checked at {new Date(result.checkedAt).toLocaleTimeString()}
           </Text>
-          {!!result.details && <Text selectable style={[styles.rowValueSmall, styles.error]}>{result.details}</Text>}
+          {!!result.details && <ErrorDetails details={result.details} />}
         </>
       )}
       <TouchableOpacity
@@ -244,7 +245,7 @@ export default function SettingsView({ account, lastError, onClearError, onError
         </View>
         <View style={styles.card}>
           <Text style={styles.rowLabel}>Last app error (this session)</Text>
-          <Text selectable style={[styles.rowValueSmall, !!lastError && styles.error]}>{lastError || 'None'}</Text>
+          {lastError ? <ErrorDetails details={lastError} onError={onError} /> : <Text style={styles.rowValueSmall}>None</Text>}
           {!!lastError && (
             <TouchableOpacity onPress={onClearError} style={styles.rowGap}>
               <Text style={styles.link}>Clear</Text>
@@ -253,7 +254,7 @@ export default function SettingsView({ account, lastError, onClearError, onError
         </View>
         <View style={styles.card}>
           <Text style={styles.rowLabel}>Last crash (previous runs)</Text>
-          <Text selectable style={[styles.rowValueSmall, !!crashReport && styles.error]}>{crashReport || 'None'}</Text>
+          {crashReport ? <ErrorDetails details={crashReport} onError={onError} /> : <Text style={styles.rowValueSmall}>None</Text>}
           {!!crashReport && (
             <TouchableOpacity
               onPress={() => clearCrashReport().then(() => setCrashReport('')).catch((e: unknown) => onError('Clear crash report', e))}
