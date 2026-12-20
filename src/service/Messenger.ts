@@ -18,6 +18,10 @@ const ARCHIVED_SESSIONS = 3;
 
 export type Account = { userId: string; username: string };
 
+/** Editable profile details, kept only on this device. The username is not part of it and cannot change. */
+export type Profile = { displayName: string; status: string };
+export const PROFILE_LIMITS = { displayName: 60, status: 140 };
+
 export type Contact = {
   userId: string;
   name: string;
@@ -64,6 +68,7 @@ const K = {
   crossed: (peer: string) => `crossed_${peer}`,
   archived: (peer: string, i: number) => `sessionold_${peer}_${i}`,
   outbox: 'outbox',
+  profile: 'profile',
   chat: (peer: string) => `chat_${peer}`,
 };
 
@@ -215,6 +220,27 @@ export async function renameContact(userId: string, name: string) {
   });
 }
 
+export async function getProfile(): Promise<Profile> {
+  const saved = await Local.read<Partial<Profile>>(K.profile, {});
+  return { displayName: saved.displayName ?? '', status: saved.status ?? '' };
+}
+
+export async function updateProfile(changes: Partial<Profile>): Promise<Profile> {
+  const current = await getProfile();
+  const displayName = (changes.displayName ?? current.displayName).trim();
+  const status = (changes.status ?? current.status).trim();
+  if (displayName.length > PROFILE_LIMITS.displayName) {
+    throw new Error(`Enter a display name with at most ${PROFILE_LIMITS.displayName} characters.`);
+  }
+  if (status.length > PROFILE_LIMITS.status) {
+    throw new Error(`Enter a status with at most ${PROFILE_LIMITS.status} characters.`);
+  }
+  const profile = { displayName, status };
+  await Local.write(K.profile, profile);
+  notify();
+  return profile;
+}
+
 export async function registerPushToken(deviceToken: string) {
   await api.registerPushToken(await authToken(), deviceToken);
 }
@@ -340,7 +366,7 @@ async function deliver(peer: string, id: string, text: string, rebuilt = false):
     const out = await encryptFor(token, peer, Protocol.escapePhotoText(text));
     if (!isNewSession) {
       const known = (await loadContacts()).find(c => c.userId === peer)?.fingerprint;
-      if (known && known !== out.fingerprint) throw new api.ApiError(409, 'Obsolete session', api.IDENTITY_CHANGED);
+      if (known && known !== out.fingerprint) throw new api.ApiError(409, 'Obsolete session', { code: api.IDENTITY_CHANGED });
     }
     await recordIdentity(peer, out.fingerprint);
     await saveSession(peer, out.session);

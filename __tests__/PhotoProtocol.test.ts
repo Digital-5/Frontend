@@ -22,6 +22,16 @@ test('the v1 encoder emits the canonical, reserved wire record', () => {
   expect(decodePhoto(JSON.stringify(fields))).toBeNull();
 });
 
+test('rejects a duplicate version even when both values are valid and identical', () => {
+  const wire = encodePhoto(fields);
+  expect(decodePhoto(wire)).toEqual(fields);
+  const json = wire.slice(PHOTO_PREFIX.length);
+  const duplicate = '{"v":1,' + json.slice(1);
+  expect(duplicate.match(/"v":1\b/g)).toHaveLength(2);
+  expect(JSON.parse(duplicate)).toEqual(JSON.parse(json));
+  expect(decodePhoto(PHOTO_PREFIX + duplicate)).toBeNull();
+});
+
 test('rejects unknown, ambiguous, noncanonical or out-of-range descriptor fields', () => {
   for (const changes of [
     { v: 2 }, { kind: 'image' }, { id: fields.id.replace('-4000', '-1000') },
@@ -35,7 +45,7 @@ test('rejects unknown, ambiguous, noncanonical or out-of-range descriptor fields
     expect(decodePhoto(PHOTO_PREFIX + JSON.stringify(bad))).toBeNull();
   }
   const json = JSON.stringify(fields);
-  for (const bad of ['{"v":2,' + json.slice(1), json.slice(0, -1), 'null', '[]', '{}', json + ' ', ' '.repeat(4096) + json]) {
+  for (const bad of [json.slice(0, -1), 'null', '[]', '{}', json + ' ', ' '.repeat(4096) + json]) {
     expect(decodePhoto(PHOTO_PREFIX + bad)).toBeNull();
   }
   const { id, ...rest } = fields;

@@ -33,7 +33,7 @@ async function request<T>(
           if (JSON.parse(new TextDecoder().decode(body)).code === IDENTITY_CHANGED) code = IDENTITY_CHANGED;
         } catch { /* Unrecognized error body: never display it. */ }
       }
-      throw new ApiError(response.status, `HTTP ${response.status}`, code);
+      throw new ApiError(response.status, `HTTP ${response.status}`, { code });
     }
     return read(response);
   }

@@ -76,7 +76,7 @@ function device(userId, publicKeys, relay, photos) {
       },
       sendEnvelope: async (_token, msg) => {
         if (publicKeys.get(msg.recipientUserId).identityKey !== msg.recipientIdentityKey) {
-          throw new ApiError(409, 'Moved', IDENTITY_CHANGED);
+          throw new ApiError(409, 'Moved', { code: IDENTITY_CHANGED });
         }
         const envelope = { ...msg, id: ++relay.sequence, senderUserId: userId, senderDeviceId: 1 };
         relay.inboxes.get(msg.recipientUserId).push(envelope);

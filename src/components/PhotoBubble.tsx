@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Image, StyleSheet, Text, View } from 'react-native';
 import type { ChatMessage } from '../service/Messenger';
-import LucidColors from '../theme/lucidColors';
+import { themedStyles } from '../theme/useTheme';
 import { PhotoAction } from './PhotoAction';
 
 const statusText = {
@@ -19,6 +19,8 @@ type PhotoBubbleProps = {
 };
 
 export function PhotoBubble({ id, peer, isSent, state, onLoad, onRetry }: PhotoBubbleProps) {
+  const styles = useStyles();
+  const textStyle = isSent ? styles.sentText : styles.receivedText;
   const [uri, setUri] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
@@ -32,11 +34,11 @@ export function PhotoBubble({ id, peer, isSent, state, onLoad, onRetry }: PhotoB
     <View style={[styles.bubble, isSent ? styles.sent : styles.received]}>
       {uri ? <Image accessible accessibilityLabel={isSent ? 'Sent photo' : 'Received photo'}
         style={styles.image} source={{ uri }} resizeMode="contain" onError={() => setUri(null)} />
-        : <Text style={styles.text}>{state === 'delivered' ? 'Photo unavailable' : 'Photo'}</Text>}
-      <Text style={styles.text} accessibilityLiveRegion="polite">
+        : <Text style={textStyle}>{state === 'delivered' ? 'Photo unavailable' : 'Photo'}</Text>}
+      <Text style={textStyle} accessibilityLiveRegion="polite">
         {state === 'failed' && !isSent ? 'Photo unavailable' : statusText[state]}
       </Text>
-      {retryable && <PhotoAction label="Retry sending photo" onPress={() => onRetry(peer, id)}
+      {retryable && <PhotoAction label="Retry sending photo" busyColor={styles.sentText.color} onPress={() => onRetry(peer, id)}
         onError={() => 'Could not retry this photo. Try again or choose another photo.'}>
         <Text style={styles.retry}>Retry sending</Text>
       </PhotoAction>}
@@ -44,11 +46,12 @@ export function PhotoBubble({ id, peer, isSent, state, onLoad, onRetry }: PhotoB
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themedStyles(colors => StyleSheet.create({
   bubble: { gap: 4, borderRadius: 16, padding: 10, marginVertical: 4, maxWidth: '80%' },
-  sent: { alignSelf: 'flex-end', backgroundColor: LucidColors.surfaceContainerHighest },
-  received: { alignSelf: 'flex-start', backgroundColor: LucidColors.surfaceContainerHigh },
+  sent: { alignSelf: 'flex-end', backgroundColor: colors.sentBubble },
+  received: { alignSelf: 'flex-start', backgroundColor: colors.receivedBubble },
   image: { width: 196, height: 148, maxWidth: '100%', borderRadius: 8 },
-  text: { color: LucidColors.onSurface },
-  retry: { color: LucidColors.primary },
-});
+  sentText: { color: colors.onAction },
+  receivedText: { color: colors.onReceivedBubble },
+  retry: { color: colors.onAction, textDecorationLine: 'underline' },
+}));

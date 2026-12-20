@@ -3,6 +3,8 @@ import AppShell from '../src/views/AppShell';
 import * as Messenger from '../src/service/Messenger';
 import { pickChatPhoto, PhotoAccessError } from '../src/views/photoPicker';
 import { Alert, Platform } from 'react-native';
+import { loadThemeMode } from '../src/service/config';
+import { palettes } from '../src/theme/lucidColors';
 
 // This project runs Jest in Node: replace native host views, not chat UI or hooks.
 jest.mock('react-native', () => {
@@ -18,6 +20,7 @@ jest.mock('react-native', () => {
   };
 });
 jest.mock('expo-blur', () => ({ BlurView: 'View' }));
+jest.mock('expo-status-bar', () => ({ StatusBar: () => null }));
 jest.mock('react-native-svg', () => ({ __esModule: true, default: 'Svg', Path: 'Path' }));
 jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
@@ -31,10 +34,11 @@ jest.mock('../src/views/ChatOverview', () => ({ __esModule: true, default: ({ ch
   require('react').createElement('Text', { onPress: () => onChatPress(chats[0]) }, 'Open chat') }));
 jest.mock('../src/views/SignupView', () => () => null);
 jest.mock('../src/views/SettingsView', () => () => null);
-jest.mock('../src/service/config', () => ({ loadApiUrl: async () => {}, POLL_INTERVAL_MS: 60000 }));
+jest.mock('../src/service/config', () => ({ loadApiUrl: async () => {}, loadThemeMode: jest.fn(), POLL_INTERVAL_MS: 60000 }));
 jest.mock('../src/service/Notifications', () => ({ pushAvailable: false }));
 jest.mock('../src/service/Messenger', () => ({
   getAccount: async () => ({ userId: 'me' }), getContacts: async () => [{ userId: 'peer', name: 'Friend' }],
+  getProfile: async () => ({ displayName: '', status: '' }),
   pollMessages: async () => 0, replenishPreKeys: async () => {}, markRead: async () => {}, subscribe: jest.fn(),
   getMessages: jest.fn(), sendPhoto: jest.fn(), getPhotoData: jest.fn(), retryPhoto: jest.fn(), sendText: jest.fn(),
 }));
@@ -52,6 +56,7 @@ async function openChat() {
 }
 beforeEach(() => {
   jest.resetAllMocks();
+  jest.mocked(loadThemeMode).mockResolvedValue('dark');
   jest.mocked(Messenger.subscribe).mockImplementation(listener => { notify = listener; return () => {}; });
   jest.mocked(Messenger.getMessages).mockResolvedValue([]);
 });
@@ -94,6 +99,23 @@ test('leaving while the picker is open discards a late selection, even after reo
 type State = NonNullable<Messenger.ChatMessage['photo']>['state'];
 const message = (state: State, isSent = true): Messenger.ChatMessage => ({
   id: 'logical-id', text: 'private descriptor never shown', isSent, timestamp: 1, photo: { state, transfer: 'transfer-id' },
+});
+
+test.each(['light', 'dark'] as const)('photo status uses the chat bubble colors in %s mode', async mode => {
+  jest.mocked(loadThemeMode).mockResolvedValue(mode);
+  jest.mocked(Messenger.getMessages).mockResolvedValue([
+    message('failed'), { ...message('waiting', false), id: 'incoming' },
+  ]);
+  jest.mocked(Messenger.getPhotoData).mockResolvedValue(null);
+  await openChat();
+  const colors = palettes[mode];
+  const incoming = screen.getByText('Waiting for photo');
+  expect(incoming.props.style).toMatchObject({ color: colors.onReceivedBubble });
+  expect(incoming.parent?.props.style).toEqual(expect.arrayContaining([expect.objectContaining({ backgroundColor: colors.receivedBubble })]));
+  const outgoing = screen.getByText('Not sent');
+  expect(outgoing.parent?.props.style).toEqual(expect.arrayContaining([expect.objectContaining({ backgroundColor: colors.sentBubble })]));
+  expect(outgoing.props.style).toMatchObject({ color: colors.onAction });
+  expect(screen.getByText('Retry sending').props.style).toMatchObject({ color: colors.onAction });
 });
 
 test.each([

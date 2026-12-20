@@ -423,7 +423,7 @@ test.each(['upload', 'post'] as const)('a restarted %s job stops on identity cha
   (phase === 'upload' ? mockApi.uploadPhoto : mockRelay.sendEnvelope).mockRejectedValueOnce(Error('offline'));
   await expect(messenger.sendPhoto('peer', jpeg)).rejects.toThrow();
   const [original] = await messenger.getMessages('peer');
-  const moved = new mockRelay.ApiError(409, 'moved', mockRelay.IDENTITY_CHANGED);
+  const moved = new mockRelay.ApiError(409, 'moved', { code: mockRelay.IDENTITY_CHANGED });
   mockRelay.fetchBundle.mockResolvedValue({ identityKey: 'new-key' });
   (phase === 'upload' ? mockApi.uploadPhoto : mockRelay.sendEnvelope).mockRejectedValueOnce(moved);
   messenger = launch(); await messenger.pollMessages();
@@ -464,7 +464,7 @@ test.each(['upload', 'commit', 'post', 'superseded'] as const)('legacy %s work w
 test('held literal text survives restart and rebuild; an old uncertain photo POST does not follow it', async () => {
   mockRelay.sendEnvelope.mockRejectedValueOnce(Error('offline'));
   await expect(messenger.sendPhoto('peer', jpeg)).rejects.toThrow();
-  mockRelay.sendEnvelope.mockRejectedValueOnce(new mockRelay.ApiError(423, 'moving', mockRelay.TRANSFER_IN_PROGRESS));
+  mockRelay.sendEnvelope.mockRejectedValueOnce(new mockRelay.ApiError(423, 'moving', { code: mockRelay.TRANSFER_IN_PROGRESS }));
   await messenger.sendText('peer', 'control:literal');
   expect((await messenger.getMessages('peer')).at(-1)).toMatchObject({ pending: true });
   messenger = launch();
@@ -472,7 +472,7 @@ test('held literal text survives restart and rebuild; an old uncertain photo POS
   mockCrypto.mockImplementation((op, args) => op === 'initiate' ? { type: 'INITIAL', content: 'fresh text',
     session: 'fresh session', fingerprint: 'new-fp', remoteIdentityKey: 'new-key' } : base(op, args));
   mockRelay.fetchBundle.mockResolvedValue({ identityKey: 'new-key' });
-  mockRelay.sendEnvelope.mockClear().mockRejectedValueOnce(new mockRelay.ApiError(409, 'moved', mockRelay.IDENTITY_CHANGED));
+  mockRelay.sendEnvelope.mockClear().mockRejectedValueOnce(new mockRelay.ApiError(409, 'moved', { code: mockRelay.IDENTITY_CHANGED }));
   await messenger.pollMessages();
   expect(mockRelay.sendEnvelope.mock.calls.map(([, e]) => [e.recipientIdentityKey, e.content])).toEqual([
     ['peer-key', 'ct-start++'], ['new-key', 'fresh text'],
@@ -517,7 +517,7 @@ test('an authenticated new phone invalidates a suspended download and superseded
 });
 
 test('flushing held texts leaves the durable queue intact while the first POST is in flight', async () => {
-  const moving = new mockRelay.ApiError(423, 'moving', mockRelay.TRANSFER_IN_PROGRESS);
+  const moving = new mockRelay.ApiError(423, 'moving', { code: mockRelay.TRANSFER_IN_PROGRESS });
   for (const text of ['first', 'second']) {
     mockRelay.sendEnvelope.mockRejectedValueOnce(moving); await messenger.sendText('peer', text);
   }
@@ -546,7 +546,7 @@ test('a stale secondary session cannot roll back a contact pin or resurrect phot
 });
 
 test('temporary transfer lock on a descriptor keeps the exact pinned POST for a cold-launch retry', async () => {
-  mockRelay.sendEnvelope.mockRejectedValueOnce(new mockRelay.ApiError(423, 'moving', mockRelay.TRANSFER_IN_PROGRESS));
+  mockRelay.sendEnvelope.mockRejectedValueOnce(new mockRelay.ApiError(423, 'moving', { code: mockRelay.TRANSFER_IN_PROGRESS }));
   await expect(messenger.sendPhoto('peer', jpeg)).rejects.toThrow();
   const request = mockRelay.sendEnvelope.mock.calls[0][1];
   expect(request.recipientIdentityKey).toBe('peer-key');

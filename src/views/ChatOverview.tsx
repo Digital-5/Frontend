@@ -15,7 +15,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurView } from 'expo-blur';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
-import LucidColors from '../theme/lucidColors';
+import { palettes } from '../theme/lucidColors';
+import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
 import { Icon } from '../components';
 import AddChatView from './AddChatView';
@@ -53,9 +54,13 @@ type ChatOverviewProps = {
   onChatPress?: (_chat: Chat) => void;
   onAddChat: (_username: string) => Promise<void>;
   onOpenSettings: () => void;
+  onOpenProfile: () => void;
 };
 
-export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSettings }: ChatOverviewProps) {
+export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSettings, onOpenProfile }: ChatOverviewProps) {
+  const mode = useTheme();
+  const LucidColors = palettes[mode];
+  const styles = useStyles();
   const insets = useSafeAreaInsets();
   const HEADER_HEIGHT = insets.top + HEADER_CONTENT_HEIGHT;
 
@@ -83,6 +88,7 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
       <View style={styles.searchContainer}>
         <Ionicons name="search" size={18} color={LucidColors.outline} style={styles.searchIcon} />
         <TextInput
+          keyboardAppearance={mode}
           style={styles.searchInput}
           placeholder="Search chats"
           value={searchText}
@@ -166,7 +172,7 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
           </Text>
           {item.unreadCount > 0 && (
             <LinearGradient
-              colors={[LucidColors.primary, LucidColors.primaryDim]}
+              colors={[LucidColors.actionGradientStart, LucidColors.primaryDim]}
               start={{ x: 0, y: 0 }}
               end={{ x: 1, y: 1 }}
               style={styles.unreadBadge}
@@ -208,24 +214,30 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
       {/* ── Glassmorphism Header ──────────────────────────────────────────── */}
       <BlurView
         intensity={50}
-        tint="dark"
+        tint={mode}
         style={[
           styles.header,
           {
             height: HEADER_HEIGHT,
             paddingTop: insets.top,
-            backgroundColor: 'rgba(37, 34, 63, 0.65)',
+            backgroundColor: LucidColors.glassSurface,
           },
         ]}
       >
         <View style={styles.headerInner}>
           <View style={styles.headerLeft}>
-            <View style={styles.headerAvatarWrapper}>
+            <TouchableOpacity
+              accessibilityLabel="My profile"
+              accessibilityRole="button"
+              style={styles.headerAvatarWrapper}
+              activeOpacity={0.7}
+              onPress={onOpenProfile}
+            >
               <Image
                 source={require('../../assets/profile.jpeg')}
                 style={styles.headerAvatar}
               />
-            </View>
+            </TouchableOpacity>
             <Text style={styles.headerTitle}>Chats</Text>
           </View>
           <View style={styles.headerRight}>
@@ -244,12 +256,12 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
         activeOpacity={0.85}
       >
         <LinearGradient
-          colors={[LucidColors.primary, LucidColors.primaryDim]}
+          colors={[LucidColors.actionGradientStart, LucidColors.primaryDim]}
           start={{ x: 0, y: 0 }}
           end={{ x: 1, y: 1 }}
           style={styles.fab}
         >
-          <Icon name="chat-plus-outline" size={26} color="#fff" />
+          <Icon name="chat-plus-outline" size={26} color={LucidColors.onAction} />
         </LinearGradient>
       </TouchableOpacity>
 
@@ -266,7 +278,7 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: LucidColors.surface,
@@ -427,7 +439,7 @@ const styles = StyleSheet.create({
   unreadText: {
     fontSize: 11,
     fontFamily: LucidFonts.interBold,
-    color: '#fff',
+    color: LucidColors.onAction,
   },
 
   // ── Empty state ───────────────────────────────────────────────────────────
@@ -517,4 +529,4 @@ const styles = StyleSheet.create({
     shadowRadius: 12,
     elevation: 10,
   },
-});
+}));

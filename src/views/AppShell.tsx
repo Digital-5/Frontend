@@ -1,33 +1,76 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, AppState, BackHandler, View } from 'react-native';
+import { StatusBar } from 'expo-status-bar';
 import ChatOverview from './ChatOverview';
 import SignupView from './SignupView';
 import ChatView from './ChatView';
 import { pickChatPhoto } from './photoPicker';
 import SettingsView from './SettingsView';
-import LucidColors from '../theme/lucidColors';
-import { loadApiUrl, POLL_INTERVAL_MS } from '../service/config';
+import ProfileView from './ProfileView';
+import { palettes, type ThemeMode } from '../theme/lucidColors';
+import { ThemeContext, useTheme } from '../theme/useTheme';
+import { loadApiUrl, loadThemeMode, POLL_INTERVAL_MS, saveThemeMode } from '../service/config';
+import { errorDetails, errorText } from '../service/errorDetails';
 import { pushAvailable, syncPushToken, watchPush } from '../service/Notifications';
 import * as Messenger from '../service/Messenger';
-import type { Account, ChatMessage, Contact } from '../service/Messenger';
+import type { Account, ChatMessage, Contact, Profile } from '../service/Messenger';
 import type { Chat } from './ChatOverview';
 
-type ViewName = 'chats' | 'chat' | 'settings';
+type ViewName = 'chats' | 'chat' | 'settings' | 'profile';
 
 // How long the chat list marks a contact who moved to a new phone.
 const MOVED_CHIP_MS = 3 * 24 * 60 * 60 * 1000;
 
-const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+function LoadingView() {
+  const colors = palettes[useTheme()];
+  return (
+    <View style={{ flex: 1, backgroundColor: colors.surface, justifyContent: 'center' }}>
+      <ActivityIndicator color={colors.primary} />
+    </View>
+  );
+}
 
 export default function AppShell() {
+  const [mode, setMode] = useState<ThemeMode>('dark');
+  const [themeReady, setThemeReady] = useState(false);
+  const [themeError, setThemeError] = useState('');
+
+  useEffect(() => {
+    void loadThemeMode().then(setMode)
+      .catch((e: unknown) => setThemeError(`Load appearance\n${errorDetails(e)}`))
+      .finally(() => setThemeReady(true));
+  }, []);
+
+  return (
+    <ThemeContext.Provider value={mode}>
+      <StatusBar style={mode === 'dark' ? 'light' : 'dark'} />
+      {themeReady ? (
+        <AppContent
+          initialError={themeError}
+          onChangeTheme={async (nextMode) => {
+            await saveThemeMode(nextMode);
+            setMode(nextMode);
+          }}
+        />
+      ) : <LoadingView />}
+    </ThemeContext.Provider>
+  );
+}
+
+function AppContent({ initialError, onChangeTheme }: {
+  initialError: string;
+  onChangeTheme: (mode: ThemeMode) => Promise<void>;
+}) {
+  const LucidColors = palettes[useTheme()];
   const [ready, setReady] = useState(false);
   const [currentView, setCurrentView] = useState<ViewName>('chats');
   const [selectedChat, setSelectedChat] = useState<Contact | null>(null);
   const [account, setAccount] = useState<Account | null>(null);
+  const [profile, setProfile] = useState<Profile>({ displayName: '', status: '' });
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(initialError);
   const [signupError, setSignupError] = useState('');
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushError, setPushError] = useState('');
@@ -52,26 +95,32 @@ export default function AppShell() {
     }
   }, []);
 
+  const recordError = useCallback((operation: string, e: unknown) => {
+    setError(`${operation}\n${errorDetails(e)}`);
+  }, []);
+
   const refresh = async () => {
-    const [savedAccount, savedContacts] = await Promise.all([
+    const [savedAccount, savedContacts, savedProfile] = await Promise.all([
       Messenger.getAccount(),
       Messenger.getContacts(),
+      Messenger.getProfile(),
     ]);
     setAccount(savedAccount);
     setContacts(savedContacts);
+    setProfile(savedProfile);
   };
 
   useEffect(() => {
     loadApiUrl()
       .then(refresh)
-      .catch((e: unknown) => setError(errorText(e)))
+      .catch((e: unknown) => recordError('Load app data', e))
       .finally(() => setReady(true));
-  }, []);
+  }, [recordError]);
 
   useEffect(() => {
     if (!accountUserId) return;
-    Messenger.replenishPreKeys().catch((e: unknown) => setError(errorText(e)));
-  }, [accountUserId]);
+    Messenger.replenishPreKeys().catch((e: unknown) => recordError('Replenish prekeys', e));
+  }, [accountUserId, recordError]);
 
   useEffect(() => {
     if (currentView === 'chats') return;
@@ -90,7 +139,10 @@ export default function AppShell() {
     let nextPollAt = 0;
     let stopPush: (() => void) | undefined;
     const showPushError = (e: unknown) => {
-      if (active) setPushError(errorText(e));
+      if (active) {
+        setPushError(errorText(e));
+        recordError('Notifications', e);
+      }
     };
     const run = async (force = false) => {
       if (!active || running || (!force && Date.now() < nextPollAt)) return;
@@ -101,11 +153,10 @@ export default function AppShell() {
           await Messenger.markRead(selectedChatRef.current.userId);
         }
         if (active && received > 0) await Messenger.replenishPreKeys();
-        if (active) setError('');
         failures = 0;
         nextPollAt = 0;
       } catch (e) {
-        if (active) setError(errorText(e));
+        if (active) recordError('Poll messages', e);
         failures++;
         nextPollAt = Date.now() + Math.min(POLL_INTERVAL_MS * 2 ** failures, 60000);
       } finally {
@@ -130,9 +181,9 @@ export default function AppShell() {
     }
     const unsubscribe = Messenger.subscribe(() => {
       if (!active) return;
-      void refresh().catch((e: unknown) => setError(errorText(e)));
+      void refresh().catch((e: unknown) => { if (active) recordError('Refresh app data', e); });
       const peer = selectedChatRef.current?.userId;
-      if (peer) void loadChatMessages(peer).catch((e: unknown) => { if (active) setError(errorText(e)); });
+      if (peer) void loadChatMessages(peer).catch((e: unknown) => { if (active) recordError('Load messages', e); });
     });
     return () => {
       active = false;
@@ -142,7 +193,7 @@ export default function AppShell() {
       unsubscribe();
       selectedChatRef.current = null;
     };
-  }, [accountUserId, loadChatMessages]);
+  }, [accountUserId, loadChatMessages, recordError]);
 
   const openChat = async (contact: Contact) => {
     chatSession.current++;
@@ -155,25 +206,37 @@ export default function AppShell() {
     if (selectedChatRef.current?.userId === contact.userId) await Messenger.markRead(contact.userId);
   };
 
-  if (!ready) {
+  if (!ready) return <LoadingView />;
+
+  if (currentView === 'settings') {
     return (
-      <View style={{ flex: 1, backgroundColor: LucidColors.surface, justifyContent: 'center' }}>
-        <ActivityIndicator color={LucidColors.primary} />
-      </View>
+      <SettingsView
+        account={account}
+        lastError={error}
+        onClearError={() => setError('')}
+        onError={recordError}
+        onChangeTheme={onChangeTheme}
+        onBack={() => setCurrentView('chats')}
+        notifications={account && pushAvailable ? {
+          enabled: pushEnabled,
+          error: pushError,
+          onEnable: async () => {
+            setPushError('');
+            try {
+              const enabled = await syncPushToken(true);
+              setPushEnabled(enabled);
+              if (!enabled) setPushError('Allow notifications for D5 in Android settings and try again.');
+            } catch (e) {
+              setPushError(errorText(e));
+              recordError('Enable notifications', e);
+            }
+          },
+        } : undefined}
+      />
     );
   }
 
   if (!account) {
-    if (currentView === 'settings') {
-      return (
-        <SettingsView
-          account={null}
-          lastError={error}
-          onClearError={() => setError('')}
-          onBack={() => setCurrentView('chats')}
-        />
-      );
-    }
     return (
       <SignupView
         error={signupError}
@@ -185,6 +248,26 @@ export default function AppShell() {
             setCurrentView('chats');
           } catch (e) {
             setSignupError(errorText(e));
+            recordError('Register account', e);
+          }
+        }}
+      />
+    );
+  }
+
+  if (currentView === 'profile') {
+    return (
+      <ProfileView
+        account={account}
+        profile={profile}
+        avatar={require('../../assets/profile.jpeg')}
+        onBack={() => setCurrentView('chats')}
+        onSave={async (changes) => {
+          try {
+            setProfile(await Messenger.updateProfile(changes));
+          } catch (e) {
+            recordError('Save profile', e);
+            throw e;
           }
         }}
       />
@@ -193,28 +276,6 @@ export default function AppShell() {
 
   return (
     <View style={{ flex: 1, backgroundColor: LucidColors.surface }}>
-      {currentView === 'settings' && (
-        <SettingsView
-          account={account}
-          lastError={error}
-          onClearError={() => setError('')}
-          onBack={() => setCurrentView('chats')}
-          notifications={pushAvailable ? {
-            enabled: pushEnabled,
-            error: pushError,
-            onEnable: async () => {
-              setPushError('');
-              try {
-                const enabled = await syncPushToken(true);
-                setPushEnabled(enabled);
-                if (!enabled) setPushError('Allow notifications for D5 in Android settings and try again.');
-              } catch (e) {
-                setPushError(errorText(e));
-              }
-            },
-          } : undefined}
-        />
-      )}
       {currentView === 'chat' && selectedChat && (
         <ChatView
           key={selectedChat.userId}
@@ -235,10 +296,15 @@ export default function AppShell() {
             }
           }}
           onSend={(text) => {
-            void Messenger.sendText(selectedChat.userId, text).catch((e: unknown) => setError(errorText(e)));
+            void Messenger.sendText(selectedChat.userId, text).catch((e: unknown) => recordError('Send message', e));
           }}
           onRename={async (name) => {
-            await Messenger.renameContact(selectedChat.userId, name);
+            try {
+              await Messenger.renameContact(selectedChat.userId, name);
+            } catch (e) {
+              recordError('Rename contact', e);
+              throw e;
+            }
             setSelectedChat((contact) =>
               contact?.userId === selectedChat.userId ? { ...contact, name: name.trim() } : contact);
           }}
@@ -261,13 +327,21 @@ export default function AppShell() {
           }))}
           onChatPress={(chat: Chat) => {
             const contact = contacts.find((item) => item.userId === chat.uuid);
-            if (contact) void openChat(contact).catch((e: unknown) =>
-              Alert.alert('Could not open chat', errorText(e)));
+            if (contact) void openChat(contact).catch((e: unknown) => {
+              recordError('Open chat', e);
+              Alert.alert('Could not open chat', errorText(e));
+            });
           }}
           onAddChat={async (username) => {
-            await openChat(await Messenger.startChat(username));
+            try {
+              await openChat(await Messenger.startChat(username));
+            } catch (e) {
+              recordError('Start chat', e);
+              throw e;
+            }
           }}
           onOpenSettings={() => setCurrentView('settings')}
+          onOpenProfile={() => setCurrentView('profile')}
         />
       )}
     </View>

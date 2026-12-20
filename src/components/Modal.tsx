@@ -1,7 +1,8 @@
 import { Modal as RNModal, View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
-import LucidColors from '../theme/lucidColors';
+import { palettes } from '../theme/lucidColors';
+import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
 
 type ModalProps = {
@@ -19,12 +20,12 @@ type IoniconName = React.ComponentProps<typeof Ionicons>['name'];
 
 const TYPE_CONFIG: Record<
   NonNullable<ModalProps['type']>,
-  { icon: IoniconName; color: string }
+  IoniconName
 > = {
-  info:    { icon: 'information-circle',  color: LucidColors.primary },
-  success: { icon: 'checkmark-circle',    color: '#4CAF50' },
-  error:   { icon: 'alert-circle',        color: LucidColors.error },
-  warning: { icon: 'warning',             color: '#FF9800' },
+  info: 'information-circle',
+  success: 'checkmark-circle',
+  error: 'alert-circle',
+  warning: 'warning',
 };
 
 export default function Modal({
@@ -37,7 +38,10 @@ export default function Modal({
   onConfirm,
   type = 'info',
 }: ModalProps) {
-  const { icon, color } = TYPE_CONFIG[type];
+  const LucidColors = palettes[useTheme()];
+  const styles = useStyles();
+  const icon = TYPE_CONFIG[type];
+  const color = { info: LucidColors.primary, success: '#4CAF50', error: LucidColors.error, warning: '#FF9800' }[type];
 
   const handleConfirm = () => {
     onConfirm?.();
@@ -78,7 +82,7 @@ export default function Modal({
 
             <TouchableOpacity onPress={handleConfirm} activeOpacity={0.85} style={styles.confirmWrapper}>
               <LinearGradient
-                colors={[LucidColors.primary, LucidColors.primaryDim]}
+                colors={[LucidColors.actionGradientStart, LucidColors.primaryDim]}
                 start={{ x: 0, y: 0 }}
                 end={{ x: 1, y: 1 }}
                 style={styles.confirmButton}
@@ -93,7 +97,7 @@ export default function Modal({
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   overlay: {
     flex: 1,
     backgroundColor: 'rgba(0, 0, 0, 0.6)',
@@ -168,6 +172,6 @@ const styles = StyleSheet.create({
   confirmButtonText: {
     fontSize: 15,
     fontFamily: LucidFonts.interSemiBold,
-    color: '#fff',
+    color: LucidColors.onAction,
   },
-});
+}));

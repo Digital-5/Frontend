@@ -1,16 +1,16 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ActivityIndicator, Alert, Platform, StyleSheet, TouchableOpacity } from 'react-native';
-import LucidColors from '../theme/lucidColors';
 
 type PhotoActionProps = {
   label: string;
+  busyColor: string;
   onPress: () => Promise<unknown>;
   onError: (_error: unknown) => string;
   children: ReactNode;
 };
 
 /** Lock immediately, including two taps before the disabled state renders. */
-export function PhotoAction({ label, onPress, onError, children }: PhotoActionProps) {
+export function PhotoAction({ label, busyColor, onPress, onError, children }: PhotoActionProps) {
   const [isBusy, setBusy] = useState(false);
   const locked = useRef(false);
   const mounted = useRef(false);
@@ -38,7 +38,7 @@ export function PhotoAction({ label, onPress, onError, children }: PhotoActionPr
   return (
     <TouchableOpacity accessible accessibilityRole="button" accessibilityLabel={label}
       accessibilityState={{ busy: isBusy, disabled: isBusy }} disabled={isBusy} onPress={press} style={styles.button}>
-      {isBusy ? <ActivityIndicator color={LucidColors.primary} /> : children}
+      {isBusy ? <ActivityIndicator color={busyColor} /> : children}
     </TouchableOpacity>
   );
 }

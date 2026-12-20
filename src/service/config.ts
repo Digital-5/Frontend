@@ -1,5 +1,7 @@
 import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
+import * as FS from 'expo-file-system/legacy';
+import type { ThemeMode } from '../theme/lucidColors';
 
 // Override with EXPO_PUBLIC_API_URL (e.g. http://192.168.1.20:8080/api/v1 for a physical phone).
 // 10.0.2.2 is the Android emulator's alias for the host machine.
@@ -11,7 +13,27 @@ export const DEVICE_ID = 1;
 export const POLL_INTERVAL_MS = 3000;
 
 const API_URL_KEY = 'settings.apiUrl';
+const THEME_KEY = 'settings.theme';
+const THEME_FILE = `${FS.documentDirectory}settings.theme`;
 let currentApiUrl = DEFAULT_API_URL;
+
+export async function loadThemeMode(): Promise<ThemeMode> {
+  let saved: string | null;
+  if (Platform.OS === 'web') {
+    saved = localStorage.getItem(THEME_KEY);
+  } else {
+    const info = await FS.getInfoAsync(THEME_FILE);
+    saved = info.exists ? await FS.readAsStringAsync(THEME_FILE) : null;
+  }
+  if (saved === 'light' || saved === 'dark') return saved;
+  if (saved !== null) throw new Error('Invalid saved appearance setting.');
+  return 'dark';
+}
+
+export async function saveThemeMode(mode: ThemeMode): Promise<void> {
+  if (Platform.OS === 'web') localStorage.setItem(THEME_KEY, mode);
+  else await FS.writeAsStringAsync(THEME_FILE, mode);
+}
 
 export const getApiUrl = () => currentApiUrl;
 
