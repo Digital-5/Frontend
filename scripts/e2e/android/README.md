@@ -1,50 +1,42 @@
-# Native Android protected-inbox test
+# Native Android protected-inbox journey
 
-From the **Frontend checkout**, run the guards (Python 3.11+, standard library only):
+Run `run.py` **on the emulator/relay host** (Windows Python on Windows, not WSL localhost forwarding). It drives two installed apps with UIAutomator and Android input. It does not build an APK, start a server, choose a connected device, install, clear data, or tear down someone else’s fixture.
 
-```sh
-python3 -B -m unittest discover -s scripts/e2e/android -p test_guards.py -v
-```
+### Fixture contract
 
-## Inputs
+* **APK:** use the candidate’s signed, standalone x86_64 `com.digital5.messenger` APK with the bundled WebView crypto and a throwaway signing key. Build the release variant (`:app:assembleRelease`) with the matching sibling protocol library; set `EXPO_NO_DOTENV=1`, `D5_ALLOW_LOCAL_HTTP=1` and `EXPO_PUBLIC_API_URL=http://127.0.0.1:18880/api/v1` before prebuild/bundling. Supply the SHA-256 from that build, not from the device. Do not use a Metro shell or a production build.
+* **Guests:** the fixture owner creates two **new**, English stock x86_64 AVDs in a fresh private Android/AVD home (`avdmanager create avd`, then `emulator -avd NAME -port PORT -no-snapshot`). The launch names must be `d5Alice` / `d5Bob` each followed by a fresh `secrets.token_hex(16)` generated **before launch**. Keep the expected names, explicit serials (`emulator-PORT`), and launch handles. Do not discover names on connected devices and pass them back as ownership proof.
+* **ADB:** use current SDK platform-tools. The owner starts an empty non-default loopback adb server in the same private home, with USB restricted to a nonexistent serial (`adb -L tcp:localhost:$ADB_PORT --one-device d5-no-usb server nodaemon`), `ADB_LOCAL_TRANSPORT_MAX_PORT=1`, `ADB_MDNS_AUTO_CONNECT=0` and `ANDROID_ADB_SERVER_PORT=$ADB_PORT` for the emulators. Use a dedicated OS user or job with no personal AVDs, keys or credentials. Pin all provisioning commands to this server and the two verified launch transports. On each clean guest, install the APK (no reinstall), unlock the screen and set `adb -H 127.0.0.1 -P "$ADB_PORT" -t "$TID" reverse --no-rebind tcp:18880 "tcp:$RELAY_PORT"`. Do not substitute the default adb server, reuse an AVD, or perform a data wipe.
+* **Relay:** use `NativeLeaseTest.java` with the candidate backend: a real Spring Boot server on a random loopback port, fresh migrated in-memory H2, no push. The directory with `bound-port` and `lease-proof` is the handoff. Generic HTTP 200 or an arbitrary API URL is not sufficient.
 
-* **App:** obtain a signed, standalone x86_64 `com.digital5.messenger` APK and its SHA-256 from the candidate build. The APK must contain the production JS bundle and WebView crypto built from the matching sibling `SignalProtocolReactLib`. Build with `EXPO_NO_DOTENV=1`, `D5_ALLOW_LOCAL_HTTP=1` and `EXPO_PUBLIC_API_URL=http://127.0.0.1:18880/api/v1`. Do not use production credentials, a personal signing key, Expo Go or Metro. Keep build provenance with the test result. The runner checks the bytes, not their source history, and does not build the APK.
-* **Relay:** Linux or WSL, Git, JDK 21 (`JAVA_HOME`) and Maven 3.9 (`mvn` on PATH or `MVN` set to its executable). The default relay input is the committed `HEAD` of `../Backend`, not dirty files. Override with `--backend PATH --backend-ref REF` to use the matching candidate commit or tree. Only the POM, main Java, migration SQL, and **test** properties are exported. The launcher uses a fresh, migrated in-memory H2 and random loopback port with push disabled. Maven uses private settings/home and a fresh repository; allow Maven Central or supply `--m2 PATH` for an offline copy of a prewarmed dependencies-only repository (mirror id `central-only`). No personal settings or deployment files are required.
-* **Android host:** a current SDK with `adb`, `emulator`, hardware acceleration, an English stock x86_64 system image with WebView and UIAutomator, and disk/RAM for two simultaneous **new** guests. The tested selector is `android-36.1/google_apis_playstore/x86_64`; change `--image` for another installed stock image. No serial, pre-existing AVD, backend URL or personal Android profile is an input.
-
-## Run
-
-Linux example (bash); `SDK`, `APK` and `APK_SHA256` are inputs:
+For example, from a frontend checkout with a sibling `../Backend`, run the fixture as follows in a clean QA shell with JDK 21 and Maven 3.9. Use a fresh **private** directory on the emulator host. Export only committed sources and test properties, never deployment config. Bash example (use equivalent native paths on Windows):
 
 ```bash
-run=(python3 -B scripts/e2e/android/run.py)
-relay=(--backend ../Backend --backend-ref HEAD)
-# Optional for offline use:
-if [[ -n ${M2_REPO:-} ]]; then relay+=(--m2 "$M2_REPO"); fi
-guest=(--sdk "${SDK:?path to installed SDK}")
+RELAY_DIR=$(mktemp -d); export RELAY_DIR
+BACKEND_REF=${BACKEND_REF:?matching backend commit required}
+git -C ../Backend archive "$BACKEND_REF" pom.xml src/main/java src/main/resources/db/migration \
+    src/test/resources/application.properties | tar -x -C "$RELAY_DIR"
+mkdir -p "$RELAY_DIR/src/test/java/com/digital5" "$RELAY_DIR/home"
+cp scripts/e2e/android/NativeLeaseTest.java "$RELAY_DIR/src/test/java/com/digital5/"
+(cd "$RELAY_DIR" && python3 -c 'import pathlib,secrets; pathlib.Path("lease-proof").write_bytes(secrets.token_hex(16).encode())' &&
+  printf '<settings/>' > settings.xml && env -i PATH="$PATH" JAVA_HOME="$JAVA_HOME" HOME="$PWD/home" \
+    MAVEN_SKIP_RC=1 JAVA_TOOL_OPTIONS="-Duser.home=\"$PWD/home\"" mvn -B -ntp -s settings.xml -gs settings.xml \
+    -Dmaven.repo.local="$PWD/m2" '-Dtest=NativeLeaseTest#serveUntilReleased' test) &
+fixture=$!    # wait for bound-port (or fail if Maven exits); leave the fixture running
 ```
 
-For **WSL with the Windows SDK**, use WSL paths for `SDK` and `WINDOWS_PYTHON` (Windows Python 3.11+). Add the following **before** the commands below. `NTFS_QA` must be an existing access-controlled local NTFS directory outside the source repos, not a WSL UNC path. The worker, private adb home and AVDs are created beneath a unique child and deleted on exit. Windows localhost forwarding to WSL must work; the runner checks a per-run readiness header **from Windows** before launching the app. Do not expose the relay on a LAN.
+### Run and interpret
+
+From the frontend checkout, with the two launch receipts and fresh relay directory:
 
 ```bash
-guest+=(--windows-python "${WINDOWS_PYTHON:?Windows Python executable}" \
-        --guest-scratch "${NTFS_QA:?local NTFS scratch parent}")
+python3 -B scripts/e2e/android/run.py --adb "$SDK/platform-tools/adb" --adb-port "$ADB_PORT" \
+  --alice "$ALICE_SERIAL" "$ALICE_LAUNCH_NAME" --bob "$BOB_SERIAL" "$BOB_LAUNCH_NAME" \
+  --relay-dir "$RELAY_DIR" --sha256 "$APK_SHA256"
 ```
 
-```bash
-# Independent checks. Neither command installs the APK or proves messaging.
-"${run[@]}" --relay-check "${relay[@]}"
-"${run[@]}" --boot-check "${guest[@]}"
+Both transports, running AVD names, installed APK hashes, reverse mappings and the lease-marked readiness response are checked before launch. The runner pins transport IDs and checks the boot identity inside each device shell command. The signup screen must show the loopback URL and **Online** before registration on each guest.
 
-# Acceptance: both private guests + real relay + the build-provenance-matched APK.
-"${run[@]}" "${relay[@]}" "${guest[@]}" \
-  --apk "${APK:?candidate standalone APK}" --sha256 "${APK_SHA256:?builder digest}"
-```
+Require exit 0 and `NATIVE_UI_COMPLETE`: request alone did not authorize, approval did not silently send, explicit retry delivered the original bubble to Bob, and new messages arrived in both directions. After revoke, Alice saw a permission denial; Bob’s known live conversation excluded that body for ≥15 seconds, and a new reverse-direction message still reached Alice. Then `touch "$RELAY_DIR/released"; wait "$fixture"` and require **one** passing `NativeLeaseTest`, zero skipped. Release the fixture also on failure; stop only the owned processes and discard both AVDs and private state. Never retain raw UI dumps or app databases.
 
-The boot check requires **both** launch receipts, matching per-run AVD names and two concurrently boot-complete, transport-ID-pinned guests on a private loopback ADB server. USB is restricted to a nonexistent serial; automatic emulator scanning and mDNS auto-connect are disabled. The runner stops only owned process groups/jobs. No `adb kill-server`, global config edits, data clear or personal AVD reuse. Keep only the exit status, phase lines and build provenance, not private keys, databases or UI dumps.
-
-## What counts as a pass
-
-The runner drives the installed app screens with Android input and UIAutomator. Alice and Bob register synthetic accounts. Bob enables inbox protection. Alice requests access and observes a permission-specific denial; approval does not silently retry. After explicit retry Bob must see the exact incoming bubble, and a new message and reply must arrive in both directions. After Bob revokes access Alice must see another permission-specific denial. Bob’s open conversation must retain a known good message and not show the revoked body for at least 15 seconds, and a reverse-direction liveness message must reach Alice.
-
-Require exit 0 **and** `PASS native protected inbox`, after the fixture releases and exactly one unskipped relay test passes. `TWO_GUEST_BOOT_ONLY`, relay readiness alone and guard-test success are not native messaging results. A timeout means a required condition was not observed.
+Host-only guards (not a native pass): `python3 -B -m unittest discover -s scripts/e2e/android -p test_guards.py`.

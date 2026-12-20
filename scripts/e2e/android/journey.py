@@ -21,6 +21,22 @@ def one(root, pred):
 def label(s):
     return lambda n: s in (n.get('text'), n.get('content-desc'), n.get('hint'))
 
+def action(root, text):
+    # Android may expose both a button description and the text inside it.
+    # Each exact label must resolve to the same in-app clickable ancestor.
+    parents = {child: parent for parent in root.iter() for child in parent}
+    targets = set()
+    for node in nodes(root):
+        if not label(text)(node): continue
+        while node.get('clickable') != 'true':
+            node = parents.get(node)
+            if node is None or node.get('package') != APP: break
+        if node is not None and node.get('package') == APP and node.get('clickable') == 'true':
+            targets.add(node)
+    if len(targets) > 1: raise Fail('ambiguous UI action')
+    return next(iter(targets), None)
+
+
 def bubble(body, status):
     suffix = {'received':'', 'sent':', Sent to server', 'failed':', failed'}[status]
     return re.compile(re.escape(body) + r', [0-2]\d:[0-5]\d' + re.escape(suffix)).fullmatch
@@ -43,14 +59,14 @@ class UI:
     def tree(self):
         # A failed dump must not allow the previous tree to be consumed.
         p='/data/local/tmp/d5-ui.xml'
-        self.dev.cmd('shell','rm','-f',p)
-        self.dev.cmd('shell','uiautomator','dump',p)
-        try: return ET.fromstring(self.dev.cmd('exec-out','cat',p))
+        self.dev.shell('rm','-f',p)
+        self.dev.shell('uiautomator','dump',p)
+        try: return ET.fromstring(self.dev.shell('cat',p))
         except ET.ParseError: raise Fail(self.role+': invalid hierarchy') from None
 
     def swipe(self, rect):
         x1,y1,x2,y2=rect; x=(x1+x2)//2; h=y2-y1
-        self.dev.cmd('shell','input','swipe',str(x),str(y1+3*h//4),str(x),str(y1+h//4),'350')
+        self.dev.shell('input','swipe',str(x),str(y1+3*h//4),str(x),str(y1+h//4),'350')
 
     def until(self, lookup, what, scroll=False, timeout=55):
         end=time.monotonic()+timeout; last=0
@@ -69,19 +85,19 @@ class UI:
     def tap(self,n):
         if n.get('enabled')=='false': raise Fail(self.role+': control disabled')
         x1,y1,x2,y2=rect(n)
-        self.dev.cmd('shell','input','tap',str((x1+x2)//2),str((y1+y2)//2))
+        self.dev.shell('input','tap',str((x1+x2)//2),str((y1+y2)//2))
 
-    def click(self,s,scroll=False): self.tap(self.see(s,scroll))
+    def click(self,s,scroll=False): self.tap(self.until(lambda root:action(root,s),s,scroll))
 
     def fill(self,placeholder,value):
         if not re.fullmatch(r'[a-zA-Z0-9 ]+',value): raise Fail('unsafe input')
         def edit(root): return one(root,lambda n:n.get('class')=='android.widget.EditText' and label(placeholder)(n))
         self.tap(self.until(edit,'empty '+placeholder))
-        self.dev.cmd('shell','input','text',value.replace(' ','%s'))
+        self.dev.shell('input','text',value.replace(' ','%s'))
         self.until(lambda root:one(root,lambda n:n.get('class')=='android.widget.EditText' and n.get('text')==value),'typed value readback')
         # Never send Back blindly: with a hardware keyboard that would navigate away.
-        if re.search(r'\bmInputShown=true\b',self.dev.cmd('shell','dumpsys','input_method')):
-            self.dev.cmd('shell','input','keyevent','4')
+        if re.search(r'\bmInputShown=true\b',self.dev.shell('dumpsys','input_method')):
+            self.dev.shell('input','keyevent','4')
 
     def signup(self,name):
         self.see('Sign Up'); self.click('Settings')

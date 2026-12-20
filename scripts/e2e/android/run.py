@@ -1,214 +1,106 @@
 #!/usr/bin/env python3
-"""Native protected-inbox acceptance on Linux/WSL. See README.md for build inputs."""
+"""Run the native journey on a pair supplied by the disposable fixture owner."""
 import argparse
-from contextlib import contextmanager
+import http.client
 import json
-import os
 from pathlib import Path
 import re
-import secrets
-import shutil
-import signal
-import subprocess as sp
+import shlex
+import subprocess
 import sys
-import tarfile
-import tempfile
-import time
-from xml.etree import ElementTree as ET
-import zipfile
 
-from android_host import artifact, readiness
-from journey import Fail
-
-HERE = Path(__file__).resolve().parent
-FRONTEND = HERE.parents[2]
-STOCK = 'android-36.1/google_apis_playstore/x86_64'
-SOURCES = ('pom.xml', 'src/main/java', 'src/main/resources/db/migration',
-           'src/test/resources/application.properties')
+from journey import APP, Fail, journey
 
 
-def stage(out, backend, ref):
-    git = ['git', '-C', str(backend)]
-    tree = sp.check_output([*git, 'rev-parse', '--verify', '--end-of-options', ref + '^{tree}'],
-                           text=True, timeout=10).strip()
-    with sp.Popen([*git, 'archive', tree, '--', *SOURCES], stdout=sp.PIPE) as g:
-        with tarfile.open(fileobj=g.stdout, mode='r|') as archive:
-            for m in archive:
-                if m.isdir():
-                    continue
-                if not m.isfile() or not (m.name in (SOURCES[0], SOURCES[3]) or re.fullmatch(
-                    r'src/(?:main/java/(?:\w+/)*\w+\.java|main/resources/db/migration/[\w.-]+\.sql)', m.name
-                )):
-                    raise Fail('unexpected relay source entry')
-                dest = out / m.name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                source = archive.extractfile(m)
-                if source is None:
-                    raise Fail('missing backend input')
-                with source, dest.open('xb') as f:
-                    shutil.copyfileobj(source, f)
-        if g.wait():
-            raise Fail('could not stage backend tree')
-    dest = out / 'src/test/java/com/digital5/NativeLeaseTest.java'
-    dest.parent.mkdir(parents=True)
-    shutil.copyfile(HERE / dest.name, dest)
-    print('Relay source tree:', tree, flush=True)
+def transports(listing, serials):
+    if len(set(serials)) != 2 or not all(re.fullmatch(r'emulator-[0-9]+', s) for s in serials):
+        raise Fail('require two distinct emulator serials from the owner')
+    header, *rows = listing.splitlines()
+    if header != 'List of devices attached' or len(rows) != 2:
+        raise Fail('private adb inventory must contain exactly the designated pair')
+    found = {}
+    for row in rows:
+        serial, state, *fields = row.split()
+        ids = [x.removeprefix('transport_id:') for x in fields if x.startswith('transport_id:')]
+        if serial not in serials or state != 'device' or len(ids) != 1 or not re.fullmatch('[1-9][0-9]*', ids[0]):
+            raise Fail('missing or unexpected transport on private adb server')
+        found[serial] = ids[0]
+    if len(set(found.values())) != 2:
+        raise Fail('ambiguous adb transport')
+    return [found[s] for s in serials]
 
 
-@contextmanager
-def relay(a):
-    java = os.environ.get('JAVA_HOME')
-    mvn = shutil.which(os.environ.get('MVN', 'mvn'))
-    if not java or not (Path(java) / 'bin/java').is_file() or not mvn:
-        raise Fail('need JDK 21 JAVA_HOME and Maven (PATH or MVN)')
-    with tempfile.TemporaryDirectory(prefix='native-relay-') as tmp:
-        out = Path(tmp)
-        stage(out, a.backend, a.backend_ref)
-        for d in ('home', 'tmp'):
-            (out / d).mkdir()
-        repo = out / 'm2'
-        if a.m2:
-            # Supply a dependencies-only repository, not a Maven home or settings file.
-            if not (a.m2 / 'org/apache/maven').is_dir():
-                raise Fail('--m2 must be a prewarmed Maven repository')
-            shutil.copytree(a.m2, repo, symlinks=True)
-            if any(p.is_symlink() for p in repo.rglob('*')):
-                raise Fail('linked cache entry; require a self-contained dependency cache')
-        settings = out / 'settings.xml'
-        settings.write_text('<settings><mirrors><mirror><id>central-only</id><mirrorOf>*</mirrorOf>'
-                            '<url>https://repo.maven.apache.org/maven2</url></mirror></mirrors></settings>')
-        env = {'HOME': str(out / 'home'), 'JAVA_HOME': java, 'TMPDIR': str(out / 'tmp'),
-               'PATH': java + '/bin:/usr/bin:/bin', 'MAVEN_SKIP_RC': '1', 'LANG': 'C.UTF-8',
-               'JAVA_TOOL_OPTIONS': f'-Duser.home="{out}/home" -Djava.io.tmpdir="{out}/tmp"'}
-        args = [mvn, *(['-o'] if a.m2 else []), '-B', '-ntp', '-s', settings, '-gs', settings,
-                f'-Dmaven.repo.local={repo}', '-Dtest=NativeLeaseTest#serveUntilReleased', 'test']
-        proof = secrets.token_hex(16)
-        (out / 'lease-proof').write_text(proof, encoding='ascii')
-        with (out / 'build.log').open('wb') as log:
-            proc = sp.Popen(args, cwd=out, env=env, stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT,
-                            start_new_session=True)
-            try:
-                lease = out / 'bound-port'
-                end = time.monotonic() + (150 if a.m2 else 360)
-                while not lease.exists():
-                    if proc.poll() is not None or time.monotonic() > end:
-                        raise Fail('backend did not publish port; check JDK, dependencies and candidate sources')
-                    time.sleep(.35)
-                port = int(lease.read_text('ascii'))
-                readiness(port, proof)
-                print('Owned relay: loopback HTTP readiness 200 UP', flush=True)
-                yield (port, proof)
-                (out / 'released').touch()
-                rc = proc.wait(timeout=40)
-                report = ET.parse(out / 'target/surefire-reports/TEST-com.digital5.NativeLeaseTest.xml').getroot()
-                if rc or [report.get(k) for k in ('tests', 'errors', 'failures', 'skipped')] != ['1', '0', '0', '0']:
-                    raise Fail('relay fixture did not finish cleanly')
-            finally:
-                if proc.poll() is None:
-                    try:
-                        os.killpg(proc.pid, signal.SIGTERM)
-                        proc.wait(timeout=10)
-                    except sp.TimeoutExpired:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                        proc.wait()
+def owned_command(name, args):
+    # Check the launch nonce inside the same shell that would perform the action.
+    return f'[ "$(getprop ro.boot.qemu.avd_name)" = {shlex.quote(name)} ] && ' + shlex.join(args)
 
 
-def windows_local_path(path):
-    if not re.match(r'^[a-zA-Z]:\\', path):
-        raise Fail('Windows guest state must be on a local drive, not UNC')
-    return path
+def reverse_matches(listing, port):
+    routes = [r.split()[1:] for r in listing.splitlines() if r.split()[1:2] == ['tcp:18880']]
+    return routes == [['tcp:18880', f'tcp:{port}']]
 
 
-def host_path(a, p):
-    path = str(p.resolve(strict=True))
-    if a.windows_python:
-        path = windows_local_path(sp.check_output(['wslpath', '-w', path], text=True, timeout=5).strip())
-    return path
+def adb(args):
+    p = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
+    if p.returncode: raise Fail('adb command failed (transport lost or ownership check refused)')
+    return p.stdout.decode('utf-8').strip()
 
 
-def android(a, work, mode):
-    for name in ('android_host.py', 'devices.py', 'journey.py'):
-        shutil.copyfile(HERE / name, work / name)
-    args = [str(a.windows_python or sys.executable), '-E', '-s', '-B', host_path(a, work / 'android_host.py'),
-            host_path(a, a.sdk), a.image, mode]
-    if mode == 'journey':
-        args.append(a.sha256)
-    expected = 'NATIVE_UI_COMPLETE' if mode == 'journey' else 'TWO_GUEST_BOOT_ONLY'
-    # The worker owns cleanup. On Linux its internal deadline unwinds emulator process groups;
-    # on Windows each process tree belongs to a kill-on-close job.
-    res = sp.run(args, cwd=work, stdin=sp.DEVNULL, stdout=sp.PIPE, text=True,
-                 timeout=1450 if mode == 'journey' else 590)
-    print(res.stdout, end='')
-    if res.returncode or expected not in res.stdout.splitlines():
-        raise Fail(mode + ' did not finish')
+class Guest:
+    def __init__(self, base, tid, name):
+        self.adb, self.name = [*base, '-t', tid], name
+
+    def shell(self, *args):
+        return adb([*self.adb, 'shell', '-T', owned_command(self.name, args)])
+
+    def check(self, sha, port):
+        if self.shell('getprop', 'sys.boot_completed') != '1': raise Fail('guest not booted')
+        path = self.shell('pm', 'path', APP)
+        if not re.fullmatch(r'package:/data/app/[^\s]+/base\.apk', path): raise Fail('need standalone installed APK')
+        if self.shell('sha256sum', path.removeprefix('package:')).split()[0] != sha: raise Fail('wrong installed APK')
+        if not reverse_matches(adb([*self.adb, 'reverse', '--list']), port): raise Fail('wrong reverse mapping')
 
 
-@contextmanager
-def guest_dir(parent):
-    # Windows can retain image-file handles briefly as a terminated job drains.
-    root = Path(tempfile.mkdtemp(dir=parent, prefix='native-guests-')).resolve()
+def relay(directory):
+    port = int((directory / 'bound-port').read_text('ascii'))
+    proof = (directory / 'lease-proof').read_text('ascii')
+    if not 1024 <= port <= 65535 or not re.fullmatch('[0-9a-f]{32}', proof): raise Fail('invalid fixture lease')
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
     try:
-        yield root
+        conn.request('GET', '/api/v1/actuator/health/readiness')
+        r = conn.getresponse()
+        if r.status != 200 or r.getheader('X-Test-Lease') != proof or json.loads(r.read(4096))['status'] != 'UP':
+            raise Fail('readiness did not identify this relay')
     finally:
-        for attempt in range(21):
-            try:
-                shutil.rmtree(root)
-                break
-            except PermissionError:
-                if attempt == 20:
-                    raise Fail('guest files still locked; inspect private run ' + root.name)
-                time.sleep(.5)
+        conn.close()
+    return port
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    checks = p.add_mutually_exclusive_group()
-    checks.add_argument('--relay-check', action='store_true')
-    checks.add_argument('--boot-check', action='store_true')
-    p.add_argument('--backend', type=Path, default=FRONTEND.parent / 'Backend')
-    p.add_argument('--backend-ref', default='HEAD', help='commit or tree in the backend checkout')
-    p.add_argument('--m2', type=Path, help='copy an offline Maven dependency repository; otherwise use Central')
-    p.add_argument('--apk', type=Path)
-    p.add_argument('--sha256', help='digest from the candidate APK builder')
-    p.add_argument('--sdk', type=Path)
-    p.add_argument('--windows-python', type=Path, help='WSL path to Windows Python 3.11+ for a Windows SDK')
-    p.add_argument('--guest-scratch', type=Path, help='existing private parent; local NTFS required on Windows')
-    p.add_argument('--image', default=STOCK)
+    p.add_argument('--adb', default='adb')
+    p.add_argument('--adb-port', type=int, required=True)
+    for role in ('alice', 'bob'):
+        p.add_argument('--' + role, nargs=2, metavar=('SERIAL', 'LAUNCH_NAME'), required=True)
+    p.add_argument('--relay-dir', type=Path, required=True)
+    p.add_argument('--sha256', required=True, help='builder digest of the standalone loopback APK')
     a = p.parse_args()
-    os.umask(0o077)
-    if a.relay_check:
-        if any((a.apk, a.sha256, a.sdk, a.windows_python, a.guest_scratch)):
-            p.error('--relay-check takes no Android inputs')
-        with relay(a):
-            pass
-        print('Relay fixture only; app NOT RUN')
-        return
-    if not a.sdk or (a.windows_python and not a.guest_scratch):
-        p.error('need --sdk; Windows also requires --guest-scratch on a local drive')
-    if a.windows_python:
-        host_path(a, a.guest_scratch)
-    if a.boot_check and (a.apk or a.sha256):
-        p.error('--boot-check takes no APK')
-    if not a.boot_check and not (a.apk and a.sha256):
-        p.error('need --apk and --sha256 from the candidate build')
-    with guest_dir(a.guest_scratch) as work:
-        if a.boot_check:
-            android(a, work, 'boot')
-            print('Boot only; app NOT RUN')
-            return
-        artifact(a.apk.absolute(), a.sha256)
-        shutil.copyfile(a.apk, work / 'candidate.apk')
-        artifact(work / 'candidate.apk', a.sha256)
-        with relay(a) as lease:
-            (work / 'relay.json').write_text(json.dumps(lease), encoding='ascii')
-            android(a, work, 'journey')
-    print('PASS native protected inbox')
+    if not 1024 <= a.adb_port <= 65535 or a.adb_port == 5037: raise Fail('require non-default private adb port')
+    if not re.fullmatch('[a-f0-9]{64}', a.sha256): raise Fail('require builder SHA-256')
+    for role, (_, name) in zip(('Alice','Bob'), (a.alice, a.bob)):
+        if not re.fullmatch('d5' + role + '[0-9a-f]{32}', name): raise Fail('require fresh role-specific launch name')
+    port = relay(a.relay_dir)
+    base = [a.adb, '-H', '127.0.0.1', '-P', str(a.adb_port)]
+    ids = transports(adb([*base, 'devices', '-l']), [a.alice[0], a.bob[0]])
+    pair = [Guest(base, tid, name) for tid, (_, name) in zip(ids, (a.alice, a.bob))]
+    for guest in pair: guest.check(a.sha256, port)
+    for guest in pair:
+        if 'Error' in guest.shell('am', 'start', '-W', '-n', APP + '/.MainActivity'): raise Fail('launch failed')
+    journey(*pair, mark=lambda phase: print('observed', phase, flush=True))
+    print('NATIVE_UI_COMPLETE', flush=True)
 
 
 if __name__ == '__main__':
-    try:
-        main()
-    except Fail as e:
-        sys.exit('BLOCK/FAIL: ' + str(e))
-    except (OSError, ValueError, sp.SubprocessError, zipfile.BadZipFile, ET.ParseError, tarfile.TarError) as e:
-        sys.exit('BLOCK/FAIL: runner: ' + type(e).__name__)
+    try: main()
+    except (Fail, OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError, http.client.HTTPException) as exc:
+        sys.exit('BLOCK/FAIL: ' + (str(exc) if isinstance(exc, Fail) else type(exc).__name__))
