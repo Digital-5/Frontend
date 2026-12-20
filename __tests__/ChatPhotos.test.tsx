@@ -40,7 +40,7 @@ jest.mock('../src/service/Messenger', () => ({
   getAccount: async () => ({ userId: 'me' }), getContacts: async () => [{ userId: 'peer', name: 'Friend' }],
   getProfile: async () => ({ displayName: '', status: '' }),
   pollMessages: async () => 0, replenishPreKeys: async () => {}, markRead: async () => {}, subscribe: jest.fn(),
-  getMessages: jest.fn(), sendPhoto: jest.fn(), getPhotoData: jest.fn(), retryPhoto: jest.fn(), sendText: jest.fn(),
+  getMessages: jest.fn(), sendPhoto: jest.fn(), getPhotoData: jest.fn(), retryMessage: jest.fn(), sendText: jest.fn(),
 }));
 jest.mock('../src/views/photoPicker', () => ({ pickChatPhoto: jest.fn(), PhotoAccessError: class extends Error {} }));
 
@@ -132,7 +132,7 @@ test.each([
   expect(Messenger.getPhotoData).toHaveBeenCalledWith('peer', 'logical-id');
   if (retry) {
     await tap(screen.getByLabelText('Retry sending photo'));
-    expect(Messenger.retryPhoto).toHaveBeenCalledWith('peer', 'logical-id');
+    expect(Messenger.retryMessage).toHaveBeenCalledWith('peer', 'logical-id');
   } else expect(screen.queryByLabelText('Retry sending photo')).toBeNull();
 });
 

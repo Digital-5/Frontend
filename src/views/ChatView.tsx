@@ -14,6 +14,7 @@ import {
   Keyboard,
   ImageSourcePropType,
   Platform,
+  Pressable,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurView } from 'expo-blur';
@@ -45,7 +46,8 @@ type ChatViewProps = {
   peer: string;
   onChoosePhoto: () => Promise<void>;
   onLoadPhoto: (_peer: string, _id: string) => Promise<string | null>;
-  onRetryPhoto: (_peer: string, _id: string) => Promise<unknown>;
+  /** Retries a failed sent message (text or photo). */
+  onRetry: (_peer: string, _id: string) => Promise<unknown>;
   onRename: (_name: string) => Promise<void>;
 };
 
@@ -60,7 +62,7 @@ export default function ChatView({
   peer,
   onChoosePhoto,
   onLoadPhoto,
-  onRetryPhoto,
+  onRetry,
   onRename,
 }: ChatViewProps) {
   const mode = useTheme();
@@ -78,6 +80,8 @@ export default function ChatView({
   const [alias, setAlias] = useState('');
   const [renameError, setRenameError] = useState('');
   const [saving, setSaving] = useState(false);
+  // Locks a retry before the bubble re-renders as pending, so double taps send once.
+  const retrying = useRef(new Set<string>());
 
   useEffect(() => {
     const show = Keyboard.addListener('keyboardDidShow', () => setKeyboardVisible(true));
@@ -140,7 +144,7 @@ export default function ChatView({
             }
             if (item.photo) {
               return <PhotoBubble id={item.id} peer={peer} state={item.photo.state} isSent={item.isSent}
-                onLoad={onLoadPhoto} onRetry={onRetryPhoto} />;
+                onLoad={onLoadPhoto} onRetry={onRetry} />;
             }
             const { isSent } = item;
             const isPending = isSent && item.pending;
@@ -166,10 +170,20 @@ export default function ChatView({
                 ) : null}
               </View>
             );
+            const retry = () => {
+              if (retrying.current.has(item.id)) return;
+              retrying.current.add(item.id);
+              // A failed retry shows up as a failed bubble again.
+              onRetry(peer, item.id).catch(() => undefined).finally(() => retrying.current.delete(item.id));
+            };
             return (
-              <View
+              <Pressable
+                disabled={!isFailed}
+                onPress={retry}
                 accessible
+                accessibilityRole={isFailed ? 'button' : undefined}
                 accessibilityLabel={messageAccessibilityLabel(item)}
+                accessibilityHint={isFailed ? 'Double tap to retry sending' : undefined}
                 needsOffscreenAlphaCompositing={isPending}
                 style={[
                   styles.bubble,
@@ -196,7 +210,7 @@ export default function ChatView({
                   <>
                     {/* The invisible spacer reserves room on the last line for the time pinned to the corner. */}
                     <Text style={[styles.messageText, { color: textColor }]}>
-                      {item.text}{item.failed ? ' (not sent)' : ''}
+                      {item.text}{isFailed ? ' (not sent – tap to retry)' : ''}
                       <Text style={styles.metaSpacer} accessible={false} importantForAccessibility="no">
                         {` \u00a0${time}${'\u00a0'.repeat(7)}`}
                       </Text>
@@ -210,7 +224,7 @@ export default function ChatView({
                     <Text style={[styles.messageText, { color: textColor }]}>{item.text}</Text>
                   </View>
                 )}
-              </View>
+              </Pressable>
             );
           }}
           keyExtractor={(item) => item.id}
