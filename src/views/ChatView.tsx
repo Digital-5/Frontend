@@ -22,7 +22,10 @@ import { Ionicons } from '@expo/vector-icons';
 import Svg, { Path } from 'react-native-svg';
 import LucidColors from '../theme/lucidColors';
 import LucidFonts from '../theme/lucidFonts';
-import { ChatHeader } from '../components';
+import { ChatHeader, Icon } from '../components';
+import { PhotoAction } from '../components/PhotoAction';
+import { PhotoBubble } from '../components/PhotoBubble';
+import { PhotoAccessError } from './photoPicker';
 import type { ChatMessage } from '../service/Messenger';
 
 const HEADER_CONTENT_HEIGHT = 60;
@@ -39,6 +42,10 @@ type ChatViewProps = {
   messages: ChatMessage[];
   loadingMessages: boolean;
   onSend: (_text: string) => void;
+  peer: string;
+  onChoosePhoto: () => Promise<void>;
+  onLoadPhoto: (_peer: string, _id: string) => Promise<string | null>;
+  onRetryPhoto: (_peer: string, _id: string) => Promise<unknown>;
   onRename: (_name: string) => Promise<void>;
 };
 
@@ -50,6 +57,10 @@ export default function ChatView({
   messages,
   loadingMessages,
   onSend,
+  peer,
+  onChoosePhoto,
+  onLoadPhoto,
+  onRetryPhoto,
   onRename,
 }: ChatViewProps) {
   const insets = useSafeAreaInsets();
@@ -121,6 +132,10 @@ export default function ChatView({
           onContentSizeChange={() => flatListRef.current?.scrollToEnd({ animated: true })}
           ref={flatListRef}
           renderItem={({ item }) => {
+            if (item.photo) {
+              return <PhotoBubble id={item.id} peer={peer} state={item.photo.state} isSent={item.isSent}
+                onLoad={onLoadPhoto} onRetry={onRetryPhoto} />;
+            }
             const { isSent } = item;
             const isPending = isSent && item.pending;
             const bubbleColor = isSent ? SENT_BUBBLE_COLOR : RECEIVED_BUBBLE_COLOR;
@@ -248,6 +263,11 @@ export default function ChatView({
         ]}
       >
         <View style={styles.inputBarInner}>
+          <PhotoAction label="Choose a photo" onPress={onChoosePhoto} onError={(error) => error instanceof PhotoAccessError
+            ? 'Access to the selected photo was denied. Choose a photo you can open.'
+            : 'Could not send this photo. Try again or choose another still image.'}>
+            <Icon name="image" size={24} color={LucidColors.primary} />
+          </PhotoAction>
           <TextInput
             style={styles.input}
             placeholder="Type a message..."

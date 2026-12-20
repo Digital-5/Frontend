@@ -4,6 +4,10 @@ import * as api from './api';
 import { DEVICE_ID } from './config';
 import * as Local from './LocalStore';
 import * as Store from './StoreKeys';
+import * as Protocol from './PhotoProtocol';
+import * as Photos from './PhotoApi';
+import { committed, updateFile, readMedia, writeMedia, matches } from './ChatFiles';
+import { jobs, editJobs, putOut, mediaKey, uploadKey, pack, unpack, scope, type Incoming, type Outgoing, type PhotoView } from './PhotoJobs';
 
 const ONE_TIME_TARGET = 10;
 // Refill to ONE_TIME_TARGET once the server-side pool drops below this.
@@ -27,6 +31,7 @@ export type ChatMessage = {
   text: string;
   isSent: boolean;
   timestamp: number;
+  photo?: PhotoView;
   pending?: boolean;
   failed?: boolean;
 };
@@ -45,13 +50,18 @@ const K = {
   kem: (id: number) => `kem_${id}`,
   otk: (id: number) => `opk_${id}`,
   session: (peer: string) => `session_${peer}`,
+  crossed: (peer: string) => `crossed_${peer}`,
   chat: (peer: string) => `chat_${peer}`,
 };
 
 // Serialises all operations touching ratchet state (spec: one operation per session at a time).
 let queue: Promise<unknown> = Promise.resolve();
 function exclusive<T>(task: () => Promise<T>): Promise<T> {
-  const run = queue.then(task, task);
+  const run = queue.then(async () => {
+    const account = await getAccount();
+    if (account) await recoverCommits(account.userId);
+    return task();
+  });
   queue = run.catch(() => undefined);
   return run;
 }
@@ -140,7 +150,7 @@ export async function getContacts(): Promise<Contact[]> {
 }
 
 export async function getMessages(peer: string): Promise<ChatMessage[]> {
-  return [...await Local.read<ChatMessage[]>(K.chat(peer), [])];
+  return [...await committed<ChatMessage[]>(K.chat(peer), [])];
 }
 
 // Contact edits apply synchronously to the latest cached list, so they never wait for crypto or network.
@@ -197,12 +207,12 @@ export async function registerPushToken(deviceToken: string) {
 }
 
 async function editMessages(peer: string, edit: (messages: ChatMessage[]) => void): Promise<void> {
-  await Local.read<ChatMessage[]>(K.chat(peer), []);
-  const next = [...(Local.peek<ChatMessage[]>(K.chat(peer)) ?? [])];
-  edit(next);
-  const saved = Local.write(K.chat(peer), next);
+  await updateFile<ChatMessage[]>(K.chat(peer), [], old => {
+    const next = [...old];
+    edit(next);
+    return next;
+  });
   notify();
-  return saved;
 }
 
 async function loadSession(peer: string): Promise<string | null> {
@@ -211,13 +221,13 @@ async function loadSession(peer: string): Promise<string | null> {
 }
 
 async function saveSession(peer: string, session: string) {
-  sessionCache.set(peer, session);
   await Store.saveValue(K.session(peer), session);
+  sessionCache.set(peer, session);
 }
 
 async function deleteSession(peer: string) {
-  sessionCache.set(peer, null);
   await Store.deleteValue(K.session(peer));
+  sessionCache.set(peer, null);
 }
 
 const newId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -237,18 +247,10 @@ export async function sendText(peer: string, text: string): Promise<void> {
     let isNewSession = false;
     try {
       const token = await authToken();
-      let session = await loadSession(peer);
-      isNewSession = session === null;
-      const out = session
-        ? await call('encrypt', { session, text })
-        : await call('initiate', {
-          identity: await getIdentity(),
-          bundle: await api.fetchBundle(token, peer, DEVICE_ID),
-          text,
-        });
-      session = out.session;
+      isNewSession = (await loadSession(peer)) === null;
+      const out = await encryptFor(token, peer, Protocol.escapePhotoText(text));
       // Persist the advanced ratchet before anything leaves the device.
-      await saveSession(peer, session);
+      await saveSession(peer, out.session);
       await api.sendEnvelope(token, {
         recipientUserId: peer,
         recipientDeviceId: DEVICE_ID,
@@ -269,14 +271,210 @@ export async function sendText(peer: string, text: string): Promise<void> {
   });
 }
 
-type Received = { session: string; text: string; fingerprint: string };
+async function selfId(): Promise<string> {
+  const account = await getAccount();
+  if (!account) throw new Error('Not registered');
+  return account.userId;
+}
 
-async function receive(identity: string, peer: string, content: string): Promise<Received> {
+export async function getPhotoData(peer: string, id: string): Promise<string | null> {
+  const file = await readMedia(mediaKey(await selfId(), peer, id));
+  return typeof file === 'string' ? file : file?.jpeg ?? null;
+}
+
+async function photoView(peer: string, id: string, photo: PhotoView) {
+  await editMessages(peer, (messages) => {
+    const i = messages.findIndex((m) => m.id === id);
+    if (i >= 0) messages[i] = { ...messages[i], photo };
+  });
+}
+
+const nextCheck = new Map<string, number>();
+const defer = (transfer: string, ms = 30_000) => nextCheck.set(transfer, Date.now() + ms);
+const due = (transfer: string) => (nextCheck.get(transfer) ?? 0) <= Date.now();
+
+// Commit only outstanding write-ahead records, *before* any operation can use
+// a ratchet. A POST retry never writes the saved session a second time.
+async function commitOut(self: string, job: Outgoing): Promise<Outgoing> {
+  if (job.phase !== 'commit' || !job.session) return job;
+  await saveSession(job.peer, job.session);
+  const next = { ...job, phase: 'post' as const, session: undefined };
+  await putOut(self, next);
+  return next;
+}
+async function recoverCommits(self: string) {
+  await recoverInbox(self);
+  for (const job of (await jobs(self)).out) if (job.phase === 'commit') await commitOut(self, job);
+}
+
+async function finishOutgoing(self: string, job: Outgoing, state: 'delivered' | 'expired') {
+  const { peer, descriptor: { id, transfer, expiresAt } } = job;
+  await photoView(peer, id, { state, transfer, expiresAt });
+  if (state === 'delivered') {
+    await editJobs(self, old => ({ ...old, out: old.out.filter(j => j.peer !== peer || j.descriptor.id !== id) }));
+  } else if (job.phase !== 'expired') await putOut(self, { ...job, phase: 'expired' });
+  if (state === 'expired') defer(transfer, 6 * 60 * 60_000); // Rare late-ACK reconciliation, not every inbox poll.
+  else nextCheck.delete(transfer);
+}
+
+async function advanceOutgoing(self: string, token: string, job: Outgoing) {
+  const { peer, descriptor: { id, transfer } } = job;
+  // Even a rejected replacement upload can have a delivered predecessor.
+  // If this supersedes an uncertain POST, its already-allocated envelope still
+  // has to be retried; receipt reconciliation must not throw that away.
+  for (const attempt of job.previous) {
+    const receiptCheck = `receipt_${attempt.transfer}`;
+    if (!due(receiptCheck)) continue;
+    const status = await Photos.photoStatus(token, attempt.transfer).catch(() => null);
+    defer(receiptCheck, 60_000);
+    if (status?.state === 'DELIVERED' && status.receipt === attempt.proof) {
+      if (job.phase === 'post' && job.envelope) {
+        const envelope = job.envelope;
+        await editJobs(self, old => ({ ...old, pendingPosts: [...old.pendingPosts.filter(p => p.transfer !== transfer), { transfer, envelope }] }));
+      }
+      return finishOutgoing(self, job, 'delivered');
+    }
+  }
+  if (job.phase === 'idle') { defer(transfer, 6 * 60 * 60_000); return; }
+  if (job.phase === 'upload') {
+    const data = await Local.read<string | null>(uploadKey(self, transfer), null);
+    if (!data) throw new Error('Encrypted upload unavailable');
+    const status = await Photos.uploadPhoto(token, peer, transfer, unpack(data), job.receiptHash);
+    job = { ...job, descriptor: { ...job.descriptor, expiresAt: status.expiresAt }, phase: 'encrypt' };
+    if (status.state === 'EXPIRED') {
+      await finishOutgoing(self, job, 'expired');
+      await Local.write(uploadKey(self, transfer), null);
+      return;
+    }
+    await putOut(self, job);
+    await Local.write(uploadKey(self, transfer), null);
+  }
+  if (job.phase === 'encrypt') {
+    const out = await encryptFor(token, peer, Protocol.encodePhoto(job.descriptor));
+    job = { ...job, phase: 'commit', session: out.session, envelope: {
+      recipientUserId: peer, recipientDeviceId: DEVICE_ID, type: out.type, content: out.content,
+    } };
+    await putOut(self, job);
+  }
+  if (job.phase === 'commit') job = await commitOut(self, job);
+  if (job.phase === 'post') {
+    await api.sendEnvelope(token, job.envelope!);
+    await photoView(peer, id, { state: 'queued', transfer, expiresAt: job.descriptor.expiresAt });
+    await putOut(self, { ...job, phase: 'status', envelope: undefined });
+    defer(transfer);
+    return;
+  }
+  if (job.phase === 'status' || job.phase === 'expired') {
+    let status: Awaited<ReturnType<typeof Photos.photoStatus>>;
+    try { status = await Photos.photoStatus(token, transfer); }
+    catch (error) {
+      if (Date.now() >= job.descriptor.expiresAt) return finishOutgoing(self, job, 'expired');
+      throw error;
+    }
+    if (status.state === 'DELIVERED' && status.receipt === job.descriptor.proof) return finishOutgoing(self, job, 'delivered');
+    if (status.state === 'EXPIRED') return finishOutgoing(self, job, 'expired');
+    defer(transfer);
+  }
+}
+
+async function driveOutgoing(self: string, token: string, job: Outgoing) {
+  try { await advanceOutgoing(self, token, job); }
+  catch (error) {
+    defer(job.descriptor.transfer, 10_000);
+    const current = (await jobs(self)).out.find(j => j.descriptor.transfer === job.descriptor.transfer);
+    if (current && current.phase !== 'status' && current.phase !== 'expired') {
+      const { id, transfer, expiresAt } = current.descriptor;
+      await photoView(job.peer, id, { state: 'failed', transfer, expiresAt: expiresAt || undefined });
+      const code = (error as { status?: number })?.status ?? 0;
+      if (current.phase === 'upload' && [400, 403, 404, 409, 413, 415, 422].includes(code)) {
+        await putOut(self, { ...current, phase: 'idle' });
+        await Local.write(uploadKey(self, transfer), null);
+      }
+    }
+    throw new Error('Could not send photo.');
+  }
+}
+
+async function stagePhoto(self: string, peer: string, id: string, jpeg: string, previous?: Outgoing) {
+  const transfer = Protocol.newPhotoId();
+  const sealed = await Protocol.sealPhoto(jpeg, id, transfer, self, peer);
+  const timestamp = previous?.timestamp ?? Date.now();
+  const job: Outgoing = { peer, timestamp, receiptHash: sealed.receiptHash, phase: 'upload',
+    descriptor: { v: 1, kind: 'photo', id, transfer, key: sealed.key, proof: sealed.proof, expiresAt: 0 },
+    previous: previous ? [...previous.previous, { transfer: previous.descriptor.transfer, proof: previous.descriptor.proof }] : [],
+  };
+  if (!previous) await writeMedia(mediaKey(self, peer, id), jpeg);
+  await Local.write(uploadKey(self, transfer), pack(sealed.ciphertext));
+  await putOut(self, job, previous);
+  if (previous?.phase === 'upload' || previous?.phase === 'idle') await Local.write(uploadKey(self, previous.descriptor.transfer), null);
+  await showOutgoing(job);
+  await driveOutgoing(self, await authToken(), job);
+}
+
+async function showOutgoing(job: Outgoing) {
+  const { peer, timestamp, descriptor: { id, transfer } } = job;
+  const existing = (await getMessages(peer)).find(m => m.id === id);
+  if (existing) {
+    if (existing.photo?.transfer !== transfer) await photoView(peer, id, { state: 'uploading', transfer });
+  } else {
+    await editMessages(peer, msgs => { msgs.push({ id, isSent: true, timestamp, text: 'Photo', photo: { state: 'uploading', transfer } }); });
+    await (await upsertContact(peer, { lastMessage: 'Photo', updatedAt: timestamp })).saved;
+  }
+}
+
+export function sendPhoto(peer: string, jpegBase64: string): Promise<void> {
+  return exclusive(async () => stagePhoto(await selfId(), peer, Protocol.newPhotoId(), jpegBase64));
+}
+
+export function retryPhoto(peer: string, id: string): Promise<void> {
+  return exclusive(async () => {
+    const self = await selfId();
+    const old = (await jobs(self)).out.find(j => j.peer === peer && j.descriptor.id === id);
+    const jpeg = await getPhotoData(peer, id);
+    if (!old || !jpeg) throw new Error('Photo no longer available for retry.');
+    // Check again at the user action: a real receipt wins even after the deadline.
+    if (old.phase === 'status' || old.phase === 'expired') {
+      await advanceOutgoing(self, await authToken(), old).catch(() => undefined);
+      if (!(await jobs(self)).out.some(j => j.descriptor.transfer === old.descriptor.transfer)) return;
+    }
+    // stagePhoto atomically retains any unconfirmed old POST. Never rewind its session.
+    await stagePhoto(self, peer, id, jpeg, old);
+  });
+}
+
+async function encryptFor(token: string, peer: string, text: string) {
+  const session = await loadSession(peer);
+  return session ? call('encrypt', { session, text }) : call('initiate', {
+    identity: await getIdentity(), bundle: await api.fetchBundle(token, peer, DEVICE_ID), text,
+  });
+}
+
+type Received = {
+  session: string; text: string; fingerprint: string; usedOneTimePreKeyId?: number; usedOneTimeKemPreKeyId?: number;
+  secondary?: boolean; archive?: string;
+};
+
+// Only the v1 session's pinned remote identity and pending-initiation flag are
+// needed here. The engine still authenticates/decrypts every envelope itself.
+function sessionInfo(raw: string) {
+  const s = JSON.parse(raw);
+  if (s?.v !== 1 || s.type !== 'session' || typeof s.remoteIdentityKey !== 'string' || !s.remoteIdentityKey) {
+    throw new Error('Unknown session format');
+  }
+  return { remote: s.remoteIdentityKey as string, pending: !!s.pendingPreKey };
+}
+
+async function receive(self: string, identity: string, peer: string, content: string, initial: boolean): Promise<Received> {
   const session = await loadSession(peer);
   if (session) {
-    const result = await call('decrypt', { session, content });
-    await saveSession(peer, result.session);
-    return result;
+    try { return await call('decrypt', { session, content }); }
+    catch {
+      const crossed = await Store.getValue(K.crossed(peer));
+      if (crossed) return { ...await call('decrypt', { session: crossed, content }), secondary: true };
+      // Do not reset an established session on a decrypt failure. A genuine
+      // crossed INITIAL is only possible while our own initiation is pending.
+      if (!initial || !sessionInfo(session).pending) throw new Error('Unrecognized envelope');
+    }
   }
 
   const info = await call('inspect', { content });
@@ -289,57 +487,219 @@ async function receive(identity: string, peer: string, content: string): Promise
     oneTimePreKey: otk ?? undefined,
     content,
   });
-  await saveSession(peer, result.session);
-  // Only now are the consumed one-time private keys safe to delete.
-  if (result.usedOneTimePreKeyId !== undefined) await Store.deleteValue(K.otk(result.usedOneTimePreKeyId));
-  if (result.usedOneTimeKemPreKeyId !== undefined) await Store.deleteValue(K.kem(result.usedOneTimeKemPreKeyId));
-  return result;
+  if (!session) return result;
+  if (sessionInfo(result.session).remote !== sessionInfo(session).remote) throw new Error('Peer identity changed');
+  // Keep both branches for delayed traffic; choose the same sending branch on
+  // both devices (the one initiated by the lexicographically lower account).
+  return self < peer ? { ...result, secondary: true } : { ...result, archive: session };
 }
 
-// Fetches queued envelopes, decrypts them, stores plaintext and acknowledges each one.
+type InboxRecord = {
+  peer: string; envelopeId: number; username?: string | null; timestamp: number; localId: string;
+  result: Received; descriptor: Protocol.PhotoDescriptor | null; duplicate: boolean; photoEnvelope?: string;
+};
+const journal = new Map<string, InboxRecord | null>();
+const inboxKey = (self: string) => `inbox_commit_${scope(self)}`;
+async function writeJournal(self: string, record: InboxRecord | null) {
+  await Local.write(inboxKey(self), record);
+  journal.set(self, record);
+}
+
+// Redo every step idempotently. No plaintext/control is discarded until the
+// bubble, media job, contact, dedupe marker and new private state are all durable.
+async function finishReceive(self: string, record: InboxRecord) {
+  const { peer, result, descriptor, localId, envelopeId, timestamp, duplicate } = record;
+  if (result.archive) await Store.saveValue(K.crossed(peer), result.archive);
+  if (result.secondary) await Store.saveValue(K.crossed(peer), result.session);
+  else await saveSession(peer, result.session);
+  if (result.usedOneTimePreKeyId !== undefined) await Store.deleteValue(K.otk(result.usedOneTimePreKeyId));
+  if (result.usedOneTimeKemPreKeyId !== undefined) await Store.deleteValue(K.kem(result.usedOneTimeKemPreKeyId));
+  const text = descriptor ? 'Photo' : Protocol.unescapePhotoText(result.text);
+  const photo: PhotoView | undefined = descriptor ? { state: 'waiting', transfer: descriptor.transfer, expiresAt: descriptor.expiresAt } : undefined;
+  // A replacement may arrive before the old download job has run after a
+  // restart. Rescue any already validated/stored attempt before replacing it.
+  if (descriptor && duplicate) {
+    const priorJob = (await jobs(self)).incoming.find(j => j.peer === peer && j.localId === localId && !j.saved);
+    if (priorJob && matches(await readMedia(mediaKey(self, peer, localId)), priorJob.descriptor)) {
+      const d = priorJob.descriptor;
+      await photoView(peer, localId, { state: 'delivered', transfer: d.transfer, expiresAt: d.expiresAt });
+      await editJobs(self, old => ({ ...old, incoming: old.incoming.map(j => j === priorJob ? { ...j, saved: true } : j) }));
+    }
+  }
+  const prior = (await getMessages(peer)).find(m => m.id === localId)?.photo;
+  const stale = descriptor && prior?.expiresAt && prior.expiresAt > descriptor.expiresAt;
+  await editMessages(peer, msgs => {
+    const i = msgs.findIndex(m => m.id === localId);
+    if (i < 0) msgs.push({ id: localId, isSent: false, timestamp, text, ...(photo && { photo }) });
+    else if (!stale && photo && msgs[i].photo?.state !== 'delivered') msgs[i] = { ...msgs[i], photo };
+  });
+  if (descriptor) {
+    if (!stale) await editJobs(self, old => ({ ...old, incoming: [
+      ...old.incoming.filter(j => j.peer !== peer || j.localId !== localId || (j.saved && j.descriptor.transfer !== descriptor.transfer)),
+      { peer, localId, descriptor, saved: false },
+    ] }));
+    // The relay may assign a second ID to a POST whose response was lost.
+    // Only consider *exact* ciphertext already authenticated for this peer.
+    const key = `photo_replays_${scope(self)}`;
+    const known = await Local.read<{ peer: string; content: string }[]>(key, []);
+    await Local.write(key, [...known.filter(r => r.peer !== peer || r.content !== record.photoEnvelope),
+      { peer, content: record.photoEnvelope! }].slice(-500));
+  }
+  if (!duplicate) {
+    await (await editContacts(contacts => {
+      type SavedContact = Contact & { lastInboxId?: number };
+      let c = contacts.find(x => x.userId === peer) as SavedContact | undefined;
+      if (!c) {
+        c = { userId: peer, name: record.username ?? peer.slice(0, 8), updatedAt: timestamp, lastMessage: '', unread: 0 };
+        contacts.push(c);
+      }
+      if (record.username) c.username = record.username;
+      c.fingerprint = result.fingerprint;
+      if (c.lastInboxId !== envelopeId) { c.unread++; c.lastInboxId = envelopeId; }
+      if (timestamp >= c.updatedAt) { c.lastMessage = text; c.updatedAt = timestamp; }
+      return { result: undefined, changed: true };
+    })).saved;
+  }
+  const processed = await Local.read<number[]>(K.processed, []);
+  await Local.write(K.processed, [...processed.filter(i => i !== envelopeId), envelopeId].slice(-500));
+  await writeJournal(self, null);
+}
+
+async function recoverInbox(self: string) {
+  if (!journal.has(self)) journal.set(self, await Local.read<InboxRecord | null>(inboxKey(self), null));
+  const record = journal.get(self);
+  if (record) await finishReceive(self, record);
+}
+
+type Envelope = Awaited<ReturnType<typeof api.pendingEnvelopes>>[number];
+async function acceptEnvelope(self: string, identity: string, e: Envelope): Promise<boolean | null> {
+  const peer = e.senderUserId;
+  if ((await Local.read<number[]>(K.processed, [])).includes(e.id)) return false;
+  const known = await Local.read<{ peer: string; content: string }[]>(`photo_replays_${scope(self)}`, []);
+  if (known.some(r => r.peer === peer && r.content === e.content)) return false;
+  let result: Received;
+  try { result = await receive(self, identity, peer, e.content, e.type === 'INITIAL'); }
+  catch { return null; } // No authenticated result: leave it queued. Never log a crypto exception or control.
+  const descriptor = Protocol.decodePhoto(result.text);
+  const messages = await getMessages(peer);
+  let localId = descriptor?.id ?? newId();
+  // A peer controls descriptor.id, not local row or media ownership.
+  if (descriptor && messages.some(m => m.id === localId && (m.isSent || !m.photo))) localId = `in-${localId}`;
+  const record: InboxRecord = { peer, envelopeId: e.id, username: e.senderUsername, localId, result, descriptor,
+    timestamp: Date.now(), duplicate: messages.some(m => m.id === localId), photoEnvelope: descriptor ? e.content : undefined };
+  await writeJournal(self, record);
+  await finishReceive(self, record);
+  return true;
+}
+
+let capability: { self: string; next: number; pending: Promise<void> } | undefined;
+function advertise(self: string, token: string): Promise<void> {
+  if (capability?.self === self && Date.now() < capability.next) return capability.pending;
+  const entry = { self, next: Infinity, pending: Promise.resolve() };
+  entry.pending = Promise.resolve().then(() => Photos.enablePhotos(token)).catch(() => { entry.next = Date.now() + 60_000; });
+  capability = entry;
+  return entry.pending;
+}
+
+const inFlight = new Set<string>();
+async function downloadJob(self: string, token: string, job: Incoming) {
+  const { peer, localId, descriptor: d } = job;
+  const isJob = (j: Incoming) => j.peer === peer && j.localId === localId && j.descriptor.transfer === d.transfer;
+  const active = async () => (await jobs(self)).incoming.some(isJob);
+  const remove = () => editJobs(self, old => ({ ...old, incoming: old.incoming.filter(j => !isJob(j)) }));
+  const mark = async (state: PhotoView['state']) => {
+    const row = (await getMessages(peer)).find(m => m.id === localId);
+    if (row?.photo?.state !== 'delivered') await photoView(peer, localId, { state, transfer: d.transfer, expiresAt: d.expiresAt });
+  };
+  let validating = false;
+  let saved = job.saved;
+  try {
+    if (!saved) {
+      const name = mediaKey(self, peer, localId);
+      const file = await readMedia(name);
+      let jpeg: string | undefined;
+      if (!matches(file, d)) {
+        const bytes = await Photos.downloadPhoto(token, d.transfer);
+        validating = true;
+        jpeg = await Protocol.openPhoto(bytes, d, peer, self);
+        validating = false;
+      }
+      saved = await exclusive(async () => {
+        if (!(await active())) return false;
+        if (jpeg !== undefined) await writeMedia(name, { jpeg, attempt: d });
+        else if (!matches(await readMedia(name), d)) return false;
+        await mark('delivered');
+        await editJobs(self, old => ({ ...old, incoming: old.incoming.map(j => isJob(j) ? { ...j, saved: true } : j) }));
+        return true;
+      });
+      if (!saved) return;
+    }
+    // 'saved' is a write-ahead ACK job, not merely a file that happened to exist.
+    await Photos.ackPhoto(token, d.transfer, d.proof);
+    await exclusive(async () => {
+      if (!(await active())) return;
+      await mark('delivered'); await remove();
+    });
+  } catch (error) {
+    const status = (error as { status?: number })?.status;
+    if (validating || status === 410 || (status === 404 && Date.now() >= d.expiresAt)) {
+      await exclusive(async () => {
+        if (!(await active())) return;
+        await mark(saved ? 'delivered' : validating ? 'failed' : 'expired'); await remove();
+      });
+    } else defer(d.transfer, 10_000);
+  }
+}
+
+async function scheduleDownloads(self: string, token: string) {
+  for (const job of (await jobs(self)).incoming) {
+    const transfer = job.descriptor.transfer;
+    if (!due(transfer) || inFlight.has(transfer) || inFlight.size >= 2) continue;
+    inFlight.add(transfer);
+    void downloadJob(self, token, job).catch(() => defer(transfer)).finally(() => inFlight.delete(transfer));
+  }
+}
+
 export async function pollMessages(): Promise<number> {
   const account = await getAccount();
   if (!account) return 0;
+  const self = account.userId;
+  // Replay local write-ahead records even when the relay is unreachable.
+  await exclusive(async () => undefined);
   const token = await authToken();
+  await advertise(self, token);
   const envelopes = (await api.pendingEnvelopes(token)).sort((a, b) => a.id - b.id);
-  if (envelopes.length === 0) return 0;
   return exclusive(async () => {
     const identity = await getIdentity();
     let received = 0;
-
+    let ackFailed = false;
     for (const envelope of envelopes) {
-      await Local.read<number[]>(K.processed, []);
-      const processed = Local.peek<number[]>(K.processed) ?? [];
-      // Already handled but the ack was lost: just acknowledge again.
-      if (!processed.includes(envelope.id)) {
-        const peer = envelope.senderUserId;
-        let result: Received;
-        try {
-          result = await receive(identity, peer, envelope.content);
-        } catch (e) {
-          // Undecryptable envelope: keep it queued so nothing is lost silently, but don't block the rest.
-          console.warn(`Envelope ${envelope.id} could not be processed`, e);
-          continue;
-        }
-        const now = Date.now();
-        // Everything must be on disk before the server copy is deleted.
-        await Promise.all([
-          editMessages(peer, (messages) => {
-            messages.push({ id: newId(), text: result.text, isSent: false, timestamp: now });
-          }),
-          upsertContact(peer, {
-            ...(envelope.senderUsername ? { username: envelope.senderUsername } : {}),
-            lastMessage: result.text,
-            updatedAt: now,
-            fingerprint: result.fingerprint,
-          }, true).then(({ saved }) => saved),
-          Local.write(K.processed, [...processed, envelope.id].slice(-500)),
-        ]);
-        received++;
-      }
-      await api.acknowledge(token, envelope.id);
+      const accepted = await acceptEnvelope(self, identity, envelope);
+      if (accepted === null) continue;
+      if (accepted) received++;
+      try { await api.acknowledge(token, envelope.id); }
+      catch { ackFailed = true; } // Redelivery uses the durable processed marker.
     }
-
+    await scheduleDownloads(self, token);
+    for (const job of (await jobs(self)).out) {
+      if ((job.phase === 'idle' && job.previous.length === 0) || !due(job.descriptor.transfer)) continue;
+      await showOutgoing(job);
+      try { await driveOutgoing(self, token, job); }
+      catch (error) {
+        // Never prepare another envelope while this session update is in doubt.
+        // Non-ratchet failures remain independently retryable.
+        if ((await jobs(self)).out.some(j => j.phase === 'commit')) throw error;
+      }
+    }
+    for (const post of (await jobs(self)).pendingPosts) {
+      if (!due(post.transfer)) continue;
+      try {
+        await api.sendEnvelope(token, post.envelope);
+        await editJobs(self, old => ({ ...old, pendingPosts: old.pendingPosts.filter(p => p.transfer !== post.transfer) }));
+        nextCheck.delete(post.transfer);
+      } catch { defer(post.transfer); }
+    }
+    if (ackFailed) throw new Error('Could not acknowledge all messages.');
     return received;
   });
 }

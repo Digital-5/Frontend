@@ -1,0 +1,152 @@
+import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import AppShell from '../src/views/AppShell';
+import * as Messenger from '../src/service/Messenger';
+import { pickChatPhoto, PhotoAccessError } from '../src/views/photoPicker';
+import { Alert, Platform } from 'react-native';
+
+// This project runs Jest in Node: replace native host views, not chat UI or hooks.
+jest.mock('react-native', () => {
+  const React = require('react');
+  return {
+    View: 'View', Text: 'Text', Image: 'Image', TextInput: 'TextInput', ActivityIndicator: 'ActivityIndicator',
+    KeyboardAvoidingView: 'View', Modal: () => null, TouchableOpacity: 'TouchableOpacity',
+    FlatList: ({ data, renderItem }: any) => React.createElement('View', {}, data.map((item: any) =>
+      React.createElement(React.Fragment, { key: item.id }, renderItem({ item })))),
+    StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s }, Platform: { OS: 'android' },
+    Keyboard: { addListener: () => ({ remove() {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) },
+    AppState: { addEventListener: () => ({ remove() {} }) }, Alert: { alert: jest.fn() },
+  };
+});
+jest.mock('expo-blur', () => ({ BlurView: 'View' }));
+jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
+jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
+jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0 }) }));
+jest.mock('../src/components', () => ({ Icon: 'Icon', ChatHeader: ({ onBack }: any) =>
+  require('react').createElement('Text', { onPress: onBack }, 'Back') }));
+jest.mock('../assets/profile.jpeg', () => 1);
+jest.mock('../src/views/ChatOverview', () => ({ __esModule: true, default: ({ chats, onChatPress }: any) =>
+  require('react').createElement('Text', { onPress: () => onChatPress(chats[0]) }, 'Open chat') }));
+jest.mock('../src/views/SignupView', () => () => null);
+jest.mock('../src/views/SettingsView', () => () => null);
+jest.mock('../src/service/config', () => ({ loadApiUrl: async () => {}, POLL_INTERVAL_MS: 60000 }));
+jest.mock('../src/service/Notifications', () => ({ pushAvailable: false }));
+jest.mock('../src/service/Messenger', () => ({
+  getAccount: async () => ({ userId: 'me' }), getContacts: async () => [{ userId: 'peer', name: 'Friend' }],
+  pollMessages: async () => 0, replenishPreKeys: async () => {}, markRead: async () => {}, subscribe: jest.fn(),
+  getMessages: jest.fn(), sendPhoto: jest.fn(), getPhotoData: jest.fn(), retryPhoto: jest.fn(), sendText: jest.fn(),
+}));
+jest.mock('../src/views/photoPicker', () => ({ pickChatPhoto: jest.fn(), PhotoAccessError: class extends Error {} }));
+
+// Match the React Native preset while keeping the project’s Node Jest environment.
+Object.assign(globalThis, { IS_REACT_NATIVE_TEST_ENVIRONMENT: true });
+
+let notify: () => void;
+const choose = () => screen.getByLabelText('Choose a photo');
+const tap = (element: ReturnType<typeof choose>) => act(async () => { fireEvent.press(element); });
+async function openChat() {
+  render(<AppShell />);
+  await tap(await screen.findByText('Open chat'));
+}
+beforeEach(() => {
+  jest.resetAllMocks();
+  jest.mocked(Messenger.subscribe).mockImplementation(listener => { notify = listener; return () => {}; });
+  jest.mocked(Messenger.getMessages).mockResolvedValue([]);
+});
+
+test('gallery sends the compressed JPEG once to the open peer, without the text draft', async () => {
+  jest.mocked(pickChatPhoto).mockResolvedValue('/9j/');
+  await openChat();
+  fireEvent.changeText(screen.getByPlaceholderText('Type a message...'), 'not a caption');
+  await tap(choose());
+  expect(Messenger.sendPhoto).toHaveBeenCalledWith('peer', '/9j/');
+  expect(Messenger.sendText).not.toHaveBeenCalled();
+  expect(screen.getByDisplayValue('not a caption')).toBeTruthy();
+});
+
+test('cancellation is silent; denial and failure give actionable feedback without native details', async () => {
+  jest.mocked(pickChatPhoto).mockResolvedValueOnce(null).mockRejectedValueOnce(new PhotoAccessError())
+    .mockRejectedValueOnce(new Error('private/path.jpg'));
+  await openChat();
+  await tap(choose());
+  expect(Alert.alert).not.toHaveBeenCalled();
+  await tap(choose());
+  expect(JSON.stringify(jest.mocked(Alert.alert).mock.calls)).toMatch(/access.*denied/i);
+  await tap(choose());
+  expect(Alert.alert).toHaveBeenCalledTimes(2);
+  expect(JSON.stringify(jest.mocked(Alert.alert).mock.calls)).not.toContain('private/path.jpg');
+  expect(Messenger.sendPhoto).not.toHaveBeenCalled();
+});
+
+test('leaving while the picker is open discards a late selection, even after reopening the peer', async () => {
+  let finish!: (_data: string) => void;
+  jest.mocked(pickChatPhoto).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  await openChat();
+  fireEvent.press(choose());
+  expect(choose().props.disabled).toBe(true);
+  await tap(screen.getByText('Back'));
+  await tap(await screen.findByText('Open chat'));
+  await act(async () => finish('old selection'));
+  expect(Messenger.sendPhoto).not.toHaveBeenCalled();
+});
+type State = NonNullable<Messenger.ChatMessage['photo']>['state'];
+const message = (state: State, isSent = true): Messenger.ChatMessage => ({
+  id: 'logical-id', text: 'private descriptor never shown', isSent, timestamp: 1, photo: { state, transfer: 'transfer-id' },
+});
+
+test.each([
+  ['uploading', 'Uploading', false], ['queued', 'Queued', false],
+  ['expired', 'Delivery unconfirmed', true], ['delivered', 'Delivered', false],
+  ['failed', 'Not sent', true], ['waiting', 'Waiting for photo', false],
+] as const)('renders %s with sender retry only when appropriate', async (state, label, retry) => {
+  jest.mocked(Messenger.getMessages).mockResolvedValue([message(state)]);
+  jest.mocked(Messenger.getPhotoData).mockResolvedValue('/9j/');
+  await openChat();
+  expect(screen.queryByText('private descriptor never shown')).toBeNull();
+  expect(screen.getByText(label)).toBeTruthy();
+  expect(screen.getByLabelText('Sent photo').props.source.uri).toBe('data:image/jpeg;base64,/9j/');
+  expect(Messenger.getPhotoData).toHaveBeenCalledWith('peer', 'logical-id');
+  if (retry) {
+    await tap(screen.getByLabelText('Retry sending photo'));
+    expect(Messenger.retryPhoto).toHaveBeenCalledWith('peer', 'logical-id');
+  } else expect(screen.queryByLabelText('Retry sending photo')).toBeNull();
+});
+
+test('an open recipient chat updates from waiting to image without reopening or allowing sender retry', async () => {
+  jest.mocked(Messenger.getMessages).mockResolvedValueOnce([message('waiting', false)])
+    .mockResolvedValue([message('delivered', false)]);
+  jest.mocked(Messenger.getPhotoData).mockResolvedValueOnce(null).mockResolvedValue('/9j/');
+  await openChat();
+  expect(screen.getByText('Waiting for photo')).toBeTruthy();
+  await act(async () => notify());
+  expect(screen.getByLabelText('Received photo').props.source.uri).toBe('data:image/jpeg;base64,/9j/');
+  expect(screen.queryByLabelText('Retry sending photo')).toBeNull();
+});
+
+test('stale subscription snapshots cannot roll a delivered message back to queued', async () => {
+  let finish!: (_items: Messenger.ChatMessage[]) => void;
+  jest.mocked(Messenger.getMessages).mockResolvedValueOnce([message('uploading')])
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; })).mockResolvedValue([message('delivered')]);
+  jest.mocked(Messenger.getPhotoData).mockResolvedValue(null);
+  await openChat();
+  await act(async () => { notify(); notify(); });
+  await act(async () => finish([message('queued')]));
+  expect(screen.getByText('Delivered')).toBeTruthy();
+  expect(screen.queryByText('Queued')).toBeNull();
+});
+test('web also reports send errors (React Native Web Alert is a no-op)', async () => {
+  const original = Platform.OS;
+  const alert = jest.fn();
+  Platform.OS = 'web';
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { alert } });
+  try {
+    jest.mocked(pickChatPhoto).mockResolvedValue('/9j/');
+    jest.mocked(Messenger.sendPhoto).mockRejectedValue(new Error('private/path.jpg'));
+    await openChat();
+    await tap(choose());
+    expect(alert).toHaveBeenCalledWith(expect.stringMatching(/could not send/i));
+    expect(alert.mock.calls.flat().join(' ')).not.toContain('private/path.jpg');
+  } finally {
+    Platform.OS = original;
+    Reflect.deleteProperty(globalThis, 'window');
+  }
+});

@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, AppState, BackHandler, View } from 'react-native';
 import ChatOverview from './ChatOverview';
 import SignupView from './SignupView';
 import ChatView from './ChatView';
+import { pickChatPhoto } from './photoPicker';
 import SettingsView from './SettingsView';
 import LucidColors from '../theme/lucidColors';
 import { loadApiUrl, POLL_INTERVAL_MS } from '../service/config';
@@ -28,8 +29,25 @@ export default function AppShell() {
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushError, setPushError] = useState('');
   const accountUserId = account?.userId;
+  const chatSession = useRef(0);
   const selectedChatRef = useRef<Contact | null>(null);
   selectedChatRef.current = currentView === 'chat' ? selectedChat : null;
+
+  // Open and subscription reads share one ordering, including a quick reopen
+  // of the same peer. A slow snapshot must not undo a newer delivery receipt.
+  const messageRead = useRef(0);
+  const loadChatMessages = useCallback(async (peer: string) => {
+    const request = ++messageRead.current;
+    const isCurrent = () => request === messageRead.current && selectedChatRef.current?.userId === peer;
+    try {
+      const items = await Messenger.getMessages(peer);
+      if (isCurrent()) setMessages(items);
+    } catch (e) {
+      if (isCurrent()) throw e;
+    } finally {
+      if (isCurrent()) setLoadingMessages(false);
+    }
+  }, []);
 
   const refresh = async () => {
     const [savedAccount, savedContacts] = await Promise.all([
@@ -111,9 +129,7 @@ export default function AppShell() {
       if (!active) return;
       void refresh().catch((e: unknown) => setError(errorText(e)));
       const peer = selectedChatRef.current?.userId;
-      if (peer) void Messenger.getMessages(peer).then((items) => {
-        if (active && selectedChatRef.current?.userId === peer) setMessages(items);
-      }).catch((e: unknown) => setError(errorText(e)));
+      if (peer) void loadChatMessages(peer).catch((e: unknown) => { if (active) setError(errorText(e)); });
     });
     return () => {
       active = false;
@@ -121,22 +137,19 @@ export default function AppShell() {
       appState.remove();
       stopPush?.();
       unsubscribe();
+      selectedChatRef.current = null;
     };
-  }, [accountUserId]);
+  }, [accountUserId, loadChatMessages]);
 
   const openChat = async (contact: Contact) => {
+    chatSession.current++;
     selectedChatRef.current = contact;
     setMessages([]);
     setLoadingMessages(true);
     setSelectedChat(contact);
     setCurrentView('chat');
-    try {
-      const items = await Messenger.getMessages(contact.userId);
-      if (selectedChatRef.current?.userId === contact.userId) setMessages(items);
-      await Messenger.markRead(contact.userId);
-    } finally {
-      if (selectedChatRef.current?.userId === contact.userId) setLoadingMessages(false);
-    }
+    await loadChatMessages(contact.userId);
+    if (selectedChatRef.current?.userId === contact.userId) await Messenger.markRead(contact.userId);
   };
 
   if (!ready) {
@@ -208,6 +221,16 @@ export default function AppShell() {
           messages={messages}
           loadingMessages={loadingMessages}
           onBack={() => setCurrentView('chats')}
+          peer={selectedChat.userId}
+          onLoadPhoto={Messenger.getPhotoData}
+          onRetryPhoto={Messenger.retryPhoto}
+          onChoosePhoto={async () => {
+            const session = chatSession.current;
+            const jpeg = await pickChatPhoto();
+            if (jpeg && chatSession.current === session && selectedChatRef.current?.userId === selectedChat.userId) {
+              await Messenger.sendPhoto(selectedChat.userId, jpeg);
+            }
+          }}
           onSend={(text) => {
             void Messenger.sendText(selectedChat.userId, text).catch((e: unknown) => setError(errorText(e)));
           }}

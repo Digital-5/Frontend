@@ -3,6 +3,10 @@ import * as Messenger from '../src/service/Messenger';
 import * as Store from '../src/service/StoreKeys';
 import { call } from '../src/crypto/engine';
 
+// Photo transport is a native module; text-only tests need no network or media crypto.
+jest.mock('../src/service/PhotoApi', () => ({ enablePhotos: jest.fn() }));
+jest.mock('../src/service/PhotoProtocol', () => ({ decodePhoto: () => null,
+  escapePhotoText: (text: string) => text, unescapePhotoText: (text: string) => text }));
 jest.mock('../src/crypto/engine', () => ({ call: jest.fn() }));
 jest.mock('../src/service/LocalStore', () => {
   const values = new Map<string, unknown>();
