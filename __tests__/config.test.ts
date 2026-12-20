@@ -1,5 +1,5 @@
 import * as FS from 'expo-file-system/legacy';
-import { loadThemeMode, saveThemeMode } from '../src/service/config';
+import { loadThemePreference, saveThemePreference } from '../src/service/config';
 
 jest.mock('react-native', () => ({ Platform: { OS: 'android' } }));
 jest.mock('expo/virtual/env', () => ({ env: {} }));
@@ -18,15 +18,22 @@ jest.mock('expo-file-system/legacy', () => {
   };
 });
 
-test('defaults to the existing dark mode and reloads both saved choices', async () => {
-  await expect(loadThemeMode()).resolves.toBe('dark');
-  await saveThemeMode('light');
-  await expect(loadThemeMode()).resolves.toBe('light');
-  await saveThemeMode('dark');
-  await expect(loadThemeMode()).resolves.toBe('dark');
+test('defaults to the system appearance and reloads every saved choice', async () => {
+  await expect(loadThemePreference()).resolves.toBe('system');
+  await saveThemePreference('light');
+  await expect(loadThemePreference()).resolves.toBe('light');
+  await saveThemePreference('dark');
+  await expect(loadThemePreference()).resolves.toBe('dark');
+  await saveThemePreference('system');
+  await expect(loadThemePreference()).resolves.toBe('system');
+});
+
+test('keeps a choice saved before system mode existed', async () => {
+  await FS.writeAsStringAsync('/mock/settings.theme', 'light');
+  await expect(loadThemePreference()).resolves.toBe('light');
 });
 
 test('reports an invalid stored mode', async () => {
   await FS.writeAsStringAsync('/mock/settings.theme', 'invalid');
-  await expect(loadThemeMode()).rejects.toThrow('Invalid saved appearance setting.');
+  await expect(loadThemePreference()).rejects.toThrow('Invalid saved appearance setting.');
 });
