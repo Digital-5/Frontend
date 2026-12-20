@@ -164,7 +164,7 @@ export default function ChatView({
                   <Text style={[styles.messageText, { color: textColor }, !isSent && styles.receivedText]}>
                     {item.text}{isSent && item.failed ? ' (not sent)' : ''}
                   </Text>
-                  <View style={[styles.meta, isSent ? styles.sentMeta : styles.receivedMeta]}>
+                  <View style={[styles.meta, !isSent && styles.receivedMeta]}>
                     <Text style={[styles.time, { color: textColor }]}>{formatMessageTime(item.timestamp)}</Text>
                     {status === 'failed' ? (
                       <View style={styles.failedIcon}>
@@ -326,19 +326,20 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     padding: 10,
     borderRadius: 20,
     marginTop: 5,
-    minWidth: 96,
     maxWidth: '75%',
   },
   sentContent: {
     flexDirection: 'row',
     flexWrap: 'wrap',
+    justifyContent: 'flex-end',
     alignItems: 'flex-end',
     columnGap: 6,
   },
-  // Mirrored: text on the right, time pushed to the bottom-left.
+  // Mirrored: text on the right with the time directly to its left.
   receivedContent: {
     flexDirection: 'row-reverse',
     flexWrap: 'wrap',
+    justifyContent: 'flex-start',
     alignItems: 'flex-end',
     columnGap: 6,
   },
@@ -349,8 +350,8 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     alignItems: 'center',
     gap: 3,
   },
-  // Auto margins push the time into the bottom corner, also when it wraps onto its own line.
-  sentMeta: { marginLeft: 'auto' },
+  // Bubbles size to their content, so this only moves the time to the bottom-left
+  // when it wraps below a long received message; short ones stay packed.
   receivedMeta: { marginRight: 'auto' },
   time: { fontSize: 11, opacity: 0.7 },
   statusIcon: { opacity: 0.7 },
