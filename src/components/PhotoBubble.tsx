@@ -11,9 +11,10 @@ type PhotoBubbleProps = {
   onLoad: (_peer: string, _id: string) => Promise<string | null>;
   onRetry: (_peer: string, _id: string) => Promise<unknown>;
   onOpen?: (_photo: { base64: string; label: string; timestamp: number }) => void;
+  onLongPress?: () => void;
 };
 
-export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen }: PhotoBubbleProps) {
+export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPress }: PhotoBubbleProps) {
   const { id, isSent } = message;
   const state = message.photo?.state;
   const styles = useStyles();
@@ -67,7 +68,7 @@ export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen }: PhotoBub
     ? (state === 'delivered' ? 'Photo unavailable' : 'Photo')
     : (state === 'waiting' ? 'Waiting for photo' : 'Photo unavailable');
   return (
-    <Pressable disabled={!retryable && !canOpen} onPress={handlePress} accessible
+    <Pressable disabled={!retryable && !canOpen && !onLongPress} onPress={retryable || canOpen ? handlePress : undefined} onLongPress={onLongPress} accessible
       accessibilityRole={retryable || canOpen ? 'button' : undefined}
       accessibilityLabel={messageAccessibilityLabel(message)}
       accessibilityHint={retryable ? 'Double tap to retry sending' : (canOpen ? 'Double tap to view photo' : undefined)}

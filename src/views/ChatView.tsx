@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import {
+  Alert,
   FlatList,
   ActivityIndicator,
   Image,
@@ -29,13 +30,19 @@ import { PhotoAction } from '../components/PhotoAction';
 import { PhotoBubble } from '../components/PhotoBubble';
 import { PhotoViewerModal } from '../components/PhotoViewerModal';
 import { PhotoAccessError } from './photoPicker';
-import type { ChatMessage } from '../service/Messenger';
+import type { ChatMessage, ReplyRef } from '../service/Messenger';
 import { failureHint, formatMessageTime, messageAccessibilityLabel, sendStatus } from './messageMeta';
 import { MessageMeta } from '../components/MessageMeta';
 
 const HEADER_CONTENT_HEIGHT = 60;
 const INPUT_BAR_CONTENT_HEIGHT = 68;
+const REPLY_PREVIEW_HEIGHT = 52;
 const BUBBLE_TAIL_PATH = 'M0 0 H2 C2 9 5 14 10 16 C12 16.8 12 18 10 18 H0 Z';
+
+const showAlert = (title: string, text: string) => {
+  if (Platform.OS === 'web') window.alert(text);
+  else Alert.alert(title, text);
+};
 
 // Android treats `color: 'transparent'` on a nested span as unset and draws it in the parent's color,
 // so the spacer must not contain glyphs: figure spaces are as wide as the tabular digits of the time.
@@ -49,12 +56,13 @@ type ChatViewProps = {
   username?: string;
   messages: ChatMessage[];
   loadingMessages: boolean;
-  onSend: (_text: string) => void;
+  onSend: (_text: string, _replyTo?: ReplyRef) => void;
   peer: string;
   onChoosePhoto: () => Promise<void>;
   onLoadPhoto: (_peer: string, _id: string) => Promise<string | null>;
   /** Retries a failed sent message (text or photo). */
   onRetry: (_peer: string, _id: string) => Promise<unknown>;
+  onDeleteMessage?: (_peer: string, _id: string) => Promise<void>;
   onRename: (_name: string) => Promise<void>;
   /** The contact's safety number as last seen in this chat. */
   safetyNumber?: string;
@@ -72,6 +80,7 @@ export default function ChatView({
   onChoosePhoto,
   onLoadPhoto,
   onRetry,
+  onDeleteMessage,
   onRename,
   safetyNumber,
 }: ChatViewProps) {
@@ -95,6 +104,8 @@ export default function ChatView({
   const topClearance = HEADER_HEIGHT + 12;
   const bottomClearance = (measuredBarHeight > 0 ? measuredBarHeight : minBarHeight) + 12;
   const [activeModal, setActiveModal] = useState<'profile' | 'rename' | null>(null);
+  const [actionMessage, setActionMessage] = useState<ChatMessage | null>(null);
+  const [replyingTo, setReplyingTo] = useState<ReplyRef | null>(null);
   const [alias, setAlias] = useState('');
   const [renameError, setRenameError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -141,8 +152,48 @@ export default function ChatView({
   const handleSend = () => {
     const text = message.trim();
     if (!text) return;
+    const reply = replyingTo;
     setMessage('');
-    onSend(text);
+    setReplyingTo(null);
+    if (reply) onSend(text, reply);
+    else onSend(text);
+  };
+
+  const handleCopy = async (item: ChatMessage) => {
+    setActionMessage(null);
+    const text = item.text;
+    try {
+      if (Platform.OS === 'web') {
+        const writeText = globalThis.navigator?.clipboard?.writeText;
+        if (typeof writeText === 'function') {
+          await writeText.call(globalThis.navigator.clipboard, text);
+          return;
+        }
+      }
+      const Clipboard = require('expo-clipboard') as typeof import('expo-clipboard');
+      await Clipboard.setStringAsync(text);
+    } catch {
+      showAlert('Message', 'Could not copy message.');
+    }
+  };
+
+  const handleReply = (item: ChatMessage) => {
+    setActionMessage(null);
+    setReplyingTo({
+      id: item.id,
+      author: item.isSent ? 'You' : chatPartnerName,
+      snippet: item.photo ? 'Photo' : item.text.replace(/\s+/g, ' ').trim().slice(0, 140),
+    });
+  };
+
+  const handleDelete = async (item: ChatMessage) => {
+    setActionMessage(null);
+    if (replyingTo?.id === item.id) setReplyingTo(null);
+    try {
+      await onDeleteMessage?.(peer, item.id);
+    } catch {
+      showAlert('Message', 'Could not delete this message.');
+    }
   };
 
   return (
@@ -188,7 +239,16 @@ export default function ChatView({
               return <IdentityChangedNotice name={chatPartnerName} fingerprint={item.fingerprint} timestamp={item.timestamp} />;
             }
             if (item.photo) {
-              return <PhotoBubble message={item} peer={peer} onLoad={onLoadPhoto} onRetry={onRetry} onOpen={setViewerPhoto} />;
+              return (
+                <PhotoBubble
+                  message={item}
+                  peer={peer}
+                  onLoad={onLoadPhoto}
+                  onRetry={onRetry}
+                  onOpen={setViewerPhoto}
+                  onLongPress={() => setActionMessage(item)}
+                />
+              );
             }
             const { isSent } = item;
             const isPending = isSent && item.pending;
@@ -209,8 +269,8 @@ export default function ChatView({
             };
             return (
               <Pressable
-                disabled={!isFailed}
-                onPress={retry}
+                onPress={isFailed ? retry : undefined}
+                onLongPress={() => setActionMessage(item)}
                 accessible
                 accessibilityRole={isFailed ? 'button' : undefined}
                 accessibilityLabel={messageAccessibilityLabel(item)}
@@ -237,6 +297,22 @@ export default function ChatView({
                     transform={isSent ? undefined : 'translate(12 0) scale(-1 1)'}
                   />
                 </Svg>
+                {item.replyTo && (
+                  <View style={[styles.replyQuote, isSent ? styles.sentReplyQuote : styles.receivedReplyQuote]}>
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.replyQuoteAuthor, isSent ? styles.sentReplyAuthor : styles.receivedReplyAuthor]}
+                    >
+                      {item.replyTo.author}
+                    </Text>
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.replyQuoteSnippet, { color: textColor }]}
+                    >
+                      {item.replyTo.snippet}
+                    </Text>
+                  </View>
+                )}
                 {isSent ? (
                   <>
                     {/* Glyph-free spacer that reserves room on the last line for the time pinned to the corner. */}
@@ -372,6 +448,64 @@ export default function ChatView({
         </KeyboardAvoidingView>
       </Modal>
 
+      {/* ── Message Actions Modal ─────────────────────────────────────────── */}
+      <Modal
+        visible={actionMessage !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setActionMessage(null)}
+      >
+        <View style={[styles.actionOverlay, { paddingBottom: Math.max(16, insets.bottom + 8) }]}>
+          <Pressable
+            style={styles.actionBackdrop}
+            accessibilityLabel="Close actions"
+            onPress={() => setActionMessage(null)}
+          />
+          {actionMessage && (
+            <View style={styles.actionSheet} accessibilityViewIsModal>
+              {!actionMessage.photo && (
+                <>
+                  <TouchableOpacity
+                    accessibilityRole="button"
+                    style={styles.actionItem}
+                    onPress={() => void handleCopy(actionMessage)}
+                  >
+                    <Ionicons name="copy-outline" size={20} color={LucidColors.onSurface} />
+                    <Text style={styles.actionText}>Copy text</Text>
+                  </TouchableOpacity>
+                  <View style={styles.actionDivider} />
+                </>
+              )}
+              <TouchableOpacity
+                accessibilityRole="button"
+                style={styles.actionItem}
+                onPress={() => handleReply(actionMessage)}
+              >
+                <Ionicons name="arrow-undo-outline" size={20} color={LucidColors.onSurface} />
+                <Text style={styles.actionText}>Reply</Text>
+              </TouchableOpacity>
+              <View style={styles.actionDivider} />
+              <TouchableOpacity
+                accessibilityRole="button"
+                style={styles.actionItem}
+                onPress={() => void handleDelete(actionMessage)}
+              >
+                <Ionicons name="trash-outline" size={20} color={LucidColors.errorText} />
+                <Text style={[styles.actionText, styles.actionDestructive]}>Delete locally</Text>
+              </TouchableOpacity>
+              <View style={styles.actionDivider} />
+              <TouchableOpacity
+                accessibilityRole="button"
+                style={styles.actionCancelItem}
+                onPress={() => setActionMessage(null)}
+              >
+                <Text style={styles.actionCancelText}>Cancel</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+        </View>
+      </Modal>
+
       {/* ── Glass Input Bar ───────────────────────────────────────────────── */}
       <BlurView
         intensity={50}
@@ -389,6 +523,26 @@ export default function ChatView({
           },
         ]}
       >
+        {replyingTo && (
+          <View style={styles.replyPreviewBar}>
+            <View style={styles.replyPreviewContent}>
+              <Text numberOfLines={1} style={styles.replyPreviewAuthor}>
+                Replying to {replyingTo.author}
+              </Text>
+              <Text numberOfLines={1} style={styles.replyPreviewSnippet}>
+                {replyingTo.snippet}
+              </Text>
+            </View>
+            <TouchableOpacity
+              accessibilityLabel="Cancel reply"
+              accessibilityRole="button"
+              onPress={() => setReplyingTo(null)}
+              style={styles.replyPreviewClose}
+            >
+              <Ionicons name="close" size={20} color={LucidColors.onSurfaceVariant} />
+            </TouchableOpacity>
+          </View>
+        )}
         <View style={styles.inputBarInner}>
           <View style={styles.attachButton}>
             <PhotoAction label="Choose a photo" busyColor={LucidColors.primary} onPress={onChoosePhoto} onError={(error) => error instanceof PhotoAccessError
@@ -451,6 +605,119 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   renameInput: { width: '100%', padding: 12, borderRadius: 8, backgroundColor: LucidColors.surfaceContainerHigh, color: LucidColors.onSurface },
   renameActions: { flexDirection: 'row', gap: 8 },
   renameError: { color: LucidColors.errorText },
+
+  actionOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
+    justifyContent: 'flex-end',
+    padding: 16,
+  },
+  actionBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+  },
+  actionSheet: {
+    width: '100%',
+    maxWidth: 440,
+    alignSelf: 'center',
+    borderRadius: 20,
+    backgroundColor: LucidColors.surfaceContainerLow,
+    overflow: 'hidden',
+  },
+  actionItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    minHeight: 52,
+    paddingHorizontal: 20,
+  },
+  actionText: {
+    fontSize: 16,
+    fontFamily: LucidFonts.interMedium,
+    color: LucidColors.onSurface,
+  },
+  actionDestructive: {
+    color: LucidColors.errorText,
+  },
+  actionDivider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: LucidColors.outlineVariant,
+  },
+  actionCancelItem: {
+    minHeight: 52,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 20,
+  },
+  actionCancelText: {
+    fontSize: 16,
+    fontFamily: LucidFonts.interSemiBold,
+    color: LucidColors.onSurfaceVariant,
+  },
+
+  replyQuote: {
+    borderLeftWidth: 3,
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    marginBottom: 6,
+  },
+  sentReplyQuote: {
+    borderLeftColor: LucidColors.onAction,
+    backgroundColor: 'rgba(255, 255, 255, 0.16)',
+  },
+  receivedReplyQuote: {
+    borderLeftColor: LucidColors.primaryDim,
+    backgroundColor: 'rgba(0, 0, 0, 0.06)',
+  },
+  replyQuoteAuthor: {
+    fontSize: 12,
+    fontFamily: LucidFonts.interSemiBold,
+  },
+  sentReplyAuthor: {
+    color: LucidColors.onAction,
+  },
+  receivedReplyAuthor: {
+    color: LucidColors.primaryDim,
+  },
+  replyQuoteSnippet: {
+    fontSize: 13,
+    fontFamily: LucidFonts.interRegular,
+    opacity: 0.85,
+  },
+
+  replyPreviewBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginHorizontal: 16,
+    marginTop: 8,
+    paddingLeft: 10,
+    paddingVertical: 6,
+    borderLeftWidth: 3,
+    borderLeftColor: LucidColors.primary,
+    borderRadius: 8,
+    backgroundColor: LucidColors.surfaceContainerHigh,
+    height: REPLY_PREVIEW_HEIGHT - 8,
+  },
+  replyPreviewContent: {
+    flex: 1,
+    justifyContent: 'center',
+  },
+  replyPreviewAuthor: {
+    fontSize: 12,
+    fontFamily: LucidFonts.interSemiBold,
+    color: LucidColors.primary,
+  },
+  replyPreviewSnippet: {
+    fontSize: 13,
+    fontFamily: LucidFonts.interRegular,
+    color: LucidColors.onSurfaceVariant,
+  },
+  replyPreviewClose: {
+    width: 36,
+    height: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
 
   bubble: {
     padding: 10,
