@@ -6,9 +6,12 @@ import { DEVICE_ID } from './config';
 import * as Local from './LocalStore';
 import * as Store from './StoreKeys';
 import * as Protocol from './PhotoProtocol';
+import * as Reply from './ReplyProtocol';
 import * as Photos from './PhotoApi';
 import { committed, updateFile, readMedia, writeMedia, matches } from './ChatFiles';
 import { jobs, editJobs, putOut, mediaKey, uploadKey, pack, unpack, scope, type Incoming, type Outgoing, type PhotoView } from './PhotoJobs';
+
+export type { ReplyRef } from './ReplyProtocol';
 
 const ONE_TIME_TARGET = 10;
 // Refill to ONE_TIME_TARGET once the server-side pool drops below this.
@@ -41,6 +44,7 @@ export type ChatMessage = {
   isSent: boolean;
   timestamp: number;
   photo?: PhotoView;
+  replyTo?: Reply.ReplyRef;
   pending?: boolean;
   failed?: boolean;
   /** System notice instead of a chat message. */
@@ -50,7 +54,7 @@ export type ChatMessage = {
 };
 
 // Messages held back while the recipient moves to a new phone; retried on every poll.
-type HeldText = { peer: string; id: string; text: string };
+type HeldText = { peer: string; id: string; text: string; replyTo?: Reply.ReplyRef };
 
 type Counters = { ec: number; kem: number };
 
@@ -370,14 +374,21 @@ const newId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
 // Shows the message immediately, then encrypts and sends it in the background.
 // The first message to a peer runs the PQXDH handshake against its prekey bundle.
-export async function sendText(peer: string, text: string): Promise<void> {
-  const entry: ChatMessage = { id: newId(), text, isSent: true, timestamp: Date.now(), pending: true };
+export async function sendText(peer: string, text: string, replyTo?: Reply.ReplyRef): Promise<void> {
+  const entry: ChatMessage = {
+    id: newId(),
+    text,
+    isSent: true,
+    timestamp: Date.now(),
+    pending: true,
+    ...(replyTo && { replyTo }),
+  };
   void editMessages(peer, (messages) => { messages.push(entry); });
   void upsertContact(peer, { lastMessage: text, updatedAt: entry.timestamp });
 
   sending.add(entry.id);
   try {
-    await exclusive(() => deliver(peer, entry.id, text));
+    await exclusive(() => deliver(peer, entry.id, text, replyTo));
   } finally {
     sending.delete(entry.id);
   }
@@ -394,10 +405,94 @@ export async function retryMessage(peer: string, id: string): Promise<void> {
       const i = messages.findIndex(m => m.id === id);
       if (i >= 0) messages[i] = { ...messages[i], failed: undefined, pending: true };
     });
-    await exclusive(() => deliver(peer, id, message.text));
+    await exclusive(() => deliver(peer, id, message.text, message.replyTo));
   } finally {
     sending.delete(id);
   }
+}
+
+async function wipeChatData(peer: string): Promise<void> {
+  const self = await selfId();
+  const existing = await committed<ChatMessage[]>(K.chat(peer), []);
+  for (const m of existing) {
+    if (m.photo) await writeMedia(mediaKey(self, peer, m.id), null);
+  }
+  await cancelPhotos(self, peer);
+  const outbox = await Local.read<HeldText[]>(K.outbox, []);
+  const nextOutbox = outbox.filter((o) => o.peer !== peer);
+  if (nextOutbox.length !== outbox.length) await Local.write(K.outbox, nextOutbox);
+  await editMessages(peer, (messages) => {
+    messages.length = 0;
+  });
+}
+
+/** Removes a single message (and its local media / pending jobs) and updates the contact preview. */
+export function deleteMessage(peer: string, id: string): Promise<void> {
+  return exclusive(async () => {
+    const existing = await committed<ChatMessage[]>(K.chat(peer), []);
+    const target = existing.find((m) => m.id === id);
+    if (!target) return;
+    if (target.photo) {
+      const self = await selfId();
+      await writeMedia(mediaKey(self, peer, id), null);
+      const index = await jobs(self);
+      const droppedOut = index.out.filter((j) => j.peer === peer && j.descriptor.id === id);
+      for (const job of droppedOut) await Local.write(uploadKey(self, job.descriptor.transfer), null);
+      const droppedTransfers = new Set(
+        droppedOut.flatMap((j) => [j.descriptor.transfer, ...j.previous.map((p) => p.transfer)]),
+      );
+      await editJobs(self, (old) => ({
+        out: old.out.filter((j) => j.peer !== peer || j.descriptor.id !== id),
+        incoming: old.incoming.filter((j) => j.peer !== peer || j.localId !== id),
+        pendingPosts: old.pendingPosts.filter((p) => !droppedTransfers.has(p.transfer)),
+      }));
+    }
+    const outbox = await Local.read<HeldText[]>(K.outbox, []);
+    const nextOutbox = outbox.filter((o) => o.peer !== peer || o.id !== id);
+    if (nextOutbox.length !== outbox.length) await Local.write(K.outbox, nextOutbox);
+    await editMessages(peer, (messages) => {
+      const index = messages.findIndex((m) => m.id === id);
+      if (index >= 0) messages.splice(index, 1);
+    });
+    const remaining = await committed<ChatMessage[]>(K.chat(peer), []);
+    const latest = [...remaining].reverse().find((m) => m.kind !== 'identity-changed');
+    await (await editContacts((contacts) => {
+      const c = contacts.find((x) => x.userId === peer);
+      if (!c) return { result: undefined, changed: false };
+      c.lastMessage = latest ? (latest.photo ? 'Photo' : latest.text) : '';
+      if (latest) c.updatedAt = latest.timestamp;
+      return { result: undefined, changed: true };
+    })).saved;
+  });
+}
+
+/** Clears all messages and local media for a chat while keeping the contact and Signal session. */
+export function clearChat(peer: string): Promise<void> {
+  return exclusive(async () => {
+    await wipeChatData(peer);
+    await (await editContacts((contacts) => {
+      const c = contacts.find((x) => x.userId === peer);
+      if (!c) return { result: undefined, changed: false };
+      c.lastMessage = '';
+      c.unread = 0;
+      return { result: undefined, changed: true };
+    })).saved;
+  });
+}
+
+/** Deletes a chat, its messages, local media, and contact entry while preserving Signal sessions. */
+export function deleteChat(peer: string): Promise<void> {
+  return exclusive(async () => {
+    await wipeChatData(peer);
+    // Intentionally preserve Signal sessions (session_, crossed_, archived_): peers still hold an
+    // active ratchet session, so future incoming messages from them continue to decrypt cleanly.
+    await (await editContacts((contacts) => {
+      const index = contacts.findIndex((x) => x.userId === peer);
+      if (index < 0) return { result: undefined, changed: false };
+      contacts.splice(index, 1);
+      return { result: undefined, changed: true };
+    })).saved;
+  });
 }
 
 function markDelivered(peer: string, id: string, patch: Partial<ChatMessage>) {
@@ -408,12 +503,13 @@ function markDelivered(peer: string, id: string, patch: Partial<ChatMessage>) {
 }
 
 // Encrypts and sends one message. Must run inside exclusive().
-async function deliver(peer: string, id: string, text: string, rebuilt = false): Promise<boolean> {
+async function deliver(peer: string, id: string, text: string, replyTo?: Reply.ReplyRef, rebuilt = false): Promise<boolean> {
   let isNewSession = false;
   try {
     const token = await authToken();
     isNewSession = (await loadSession(peer)) === null;
-    const out = await encryptFor(token, peer, Protocol.escapePhotoText(text));
+    const wire = Protocol.escapePhotoText(replyTo ? Reply.encodeReply(text, replyTo) : Reply.escapeReplyText(text));
+    const out = await encryptFor(token, peer, wire);
     if (!isNewSession) {
       const known = (await loadContacts()).find(c => c.userId === peer)?.fingerprint;
       if (known && known !== out.fingerprint) throw new api.ApiError(409, 'Obsolete session', { code: api.IDENTITY_CHANGED });
@@ -434,12 +530,14 @@ async function deliver(peer: string, id: string, text: string, rebuilt = false):
       // The peer moved to a new phone. Start over with PQXDH against their new keys.
       await cancelPhotos(await selfId(), peer);
       await forgetPeerSessions(peer);
-      if (!rebuilt) return deliver(peer, id, text, true);
+      if (!rebuilt) return deliver(peer, id, text, replyTo, true);
     }
     if (api.hasCode(e, api.TRANSFER_IN_PROGRESS)) {
       // The peer is moving to a new phone right now. Keep the message pending and retry later.
       const outbox = await Local.read<HeldText[]>(K.outbox, []);
-      if (!outbox.some(o => o.id === id)) await Local.write(K.outbox, [...outbox, { peer, id, text }]);
+      if (!outbox.some(o => o.id === id)) {
+        await Local.write(K.outbox, [...outbox, { peer, id, text, ...(replyTo && { replyTo }) }]);
+      }
       return false;
     }
     // A definite rejection of the initial handshake leaves the peer without
@@ -458,7 +556,7 @@ async function flushOutbox(): Promise<void> {
   for (const message of outbox) {
     // Keep all held texts on disk until their individual retry finishes. A crash
     // or a second transfer lock must not drop the rest of the queue.
-    if (await deliver(message.peer, message.id, message.text).catch(() => true)) {
+    if (await deliver(message.peer, message.id, message.text, message.replyTo).catch(() => true)) {
       const current = await Local.read<HeldText[]>(K.outbox, []);
       await Local.write(K.outbox, current.filter(o => o.id !== message.id));
     }
@@ -786,7 +884,9 @@ async function finishReceive(self: string, record: InboxRecord) {
   else await saveSession(peer, result.session);
   if (result.usedOneTimePreKeyId !== undefined) await Store.deleteValue(K.otk(result.usedOneTimePreKeyId));
   if (result.usedOneTimeKemPreKeyId !== undefined) await Store.deleteValue(K.kem(result.usedOneTimeKemPreKeyId));
-  const text = descriptor ? 'Photo' : Protocol.unescapePhotoText(result.text);
+  const decoded = descriptor ? null : Reply.decodeReply(Protocol.unescapePhotoText(result.text));
+  const text = descriptor ? 'Photo' : decoded!.text;
+  const replyTo = decoded?.replyTo;
   const photo: PhotoView | undefined = descriptor ? { state: 'waiting', transfer: descriptor.transfer, expiresAt: descriptor.expiresAt } : undefined;
   // A replacement may arrive before the old download job has run after a
   // restart. Rescue any already validated/stored attempt before replacing it.
@@ -802,7 +902,7 @@ async function finishReceive(self: string, record: InboxRecord) {
   const stale = descriptor && prior?.expiresAt && prior.expiresAt > descriptor.expiresAt;
   await editMessages(peer, msgs => {
     const i = msgs.findIndex(m => m.id === localId);
-    if (i < 0) msgs.push({ id: localId, isSent: false, timestamp, text, ...(photo && { photo }) });
+    if (i < 0) msgs.push({ id: localId, isSent: false, timestamp, text, ...(replyTo && { replyTo }), ...(photo && { photo }) });
     else if (!stale && photo && msgs[i].photo?.state !== 'delivered') msgs[i] = { ...msgs[i], photo };
   });
   if (descriptor) {
@@ -827,7 +927,10 @@ async function finishReceive(self: string, record: InboxRecord) {
       }
       if (record.username) c.username = record.username;
       if (c.lastInboxId !== envelopeId) { c.unread++; c.lastInboxId = envelopeId; }
-      if (timestamp >= c.updatedAt) { c.lastMessage = text; c.updatedAt = timestamp; }
+      if (timestamp >= c.updatedAt || !c.lastMessage) {
+        c.lastMessage = text;
+        c.updatedAt = Math.max(c.updatedAt, timestamp);
+      }
       return { result: undefined, changed: true };
     })).saved;
   }
