@@ -58,6 +58,7 @@ type ChatOverviewProps = {
   onAddChat: (_username: string) => Promise<void>;
   onOpenSettings: () => void;
   onOpenProfile: () => void;
+  ownUsername?: string;
   onClearChat?: (_chat: Chat) => Promise<void>;
   onDeleteChat?: (_chat: Chat) => Promise<void>;
 };
@@ -68,6 +69,7 @@ export default function ChatOverview({
   onAddChat,
   onOpenSettings,
   onOpenProfile,
+  ownUsername,
   onClearChat,
   onDeleteChat,
 }: ChatOverviewProps) {
@@ -254,10 +256,18 @@ export default function ChatOverview({
         keyExtractor={(item) => item.uuid}
         ListHeaderComponent={renderListHeader()}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+        alwaysBounceVertical
+        bounces
+        overScrollMode="always"
+        decelerationRate="normal"
+        contentInsetAdjustmentBehavior="never"
+        scrollEventThrottle={16}
         ListEmptyComponent={renderEmptyList}
         contentContainerStyle={{
           paddingTop: HEADER_HEIGHT + 12,
           paddingBottom: insets.bottom + 92,
+          flexGrow: 1,
         }}
         showsVerticalScrollIndicator={false}
       />
@@ -323,7 +333,7 @@ export default function ChatOverview({
         presentationStyle="pageSheet"
         onRequestClose={() => setShowAddChat(false)}
       >
-        <AddChatView onClose={() => setShowAddChat(false)} onAdd={onAddChat} />
+        <AddChatView onClose={() => setShowAddChat(false)} onAdd={onAddChat} ownUsername={ownUsername} />
       </Modal>
 
       {/* ── Chat Management Modal ─────────────────────────────────────────── */}

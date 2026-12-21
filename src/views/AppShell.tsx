@@ -408,6 +408,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
           }}
           onOpenSettings={() => setCurrentView('settings')}
           onOpenProfile={() => setCurrentView('profile')}
+          ownUsername={account?.username}
           onClearChat={async (chat) => {
             try {
               await Messenger.clearChat(chat.uuid);

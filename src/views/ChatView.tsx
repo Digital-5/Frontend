@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Alert,
   FlatList,
@@ -28,6 +28,7 @@ import LucidFonts from '../theme/lucidFonts';
 import { ChatHeader, Icon, IdentityChangedNotice, SafetyNumber } from '../components';
 import { PhotoAction } from '../components/PhotoAction';
 import { PhotoBubble } from '../components/PhotoBubble';
+import { PhotoViewerModal } from '../components/PhotoViewerModal';
 import { PhotoAccessError } from './photoPicker';
 import type { ChatMessage, ReplyRef } from '../service/Messenger';
 import { failureHint, formatMessageTime, messageAccessibilityLabel, sendStatus } from './messageMeta';
@@ -93,25 +94,42 @@ export default function ChatView({
 
   const [message, setMessage] = useState('');
   const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const [measuredBarHeight, setMeasuredBarHeight] = useState(0);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const flatListRef = useRef<FlatList<ChatMessage>>(null);
+  const scrolledUpRef = useRef(false);
+  const prevCount = useRef(messages.length);
+  const reversedMessages = useMemo(() => [...messages].reverse(), [messages]);
+  const minBarHeight = keyboardVisible ? INPUT_BAR_CONTENT_HEIGHT : INPUT_BAR_HEIGHT;
+  const topClearance = HEADER_HEIGHT + 12;
+  const bottomClearance = (measuredBarHeight > 0 ? measuredBarHeight : minBarHeight) + 12;
   const [activeModal, setActiveModal] = useState<'profile' | 'rename' | null>(null);
   const [actionMessage, setActionMessage] = useState<ChatMessage | null>(null);
   const [replyingTo, setReplyingTo] = useState<ReplyRef | null>(null);
   const [alias, setAlias] = useState('');
   const [renameError, setRenameError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [viewerPhoto, setViewerPhoto] = useState<{ base64: string; label: string; timestamp: number } | null>(null);
   // Locks a retry before the bubble re-renders as pending, so double taps send once.
   const retrying = useRef(new Set<string>());
-  const extraInputHeight = replyingTo ? REPLY_PREVIEW_HEIGHT : 0;
 
   useEffect(() => {
-    const show = Keyboard.addListener('keyboardDidShow', () => setKeyboardVisible(true));
-    const hide = Keyboard.addListener('keyboardDidHide', () => setKeyboardVisible(false));
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const show = Keyboard.addListener(showEvent, () => setKeyboardVisible(true));
+    const hide = Keyboard.addListener(hideEvent, () => setKeyboardVisible(false));
     return () => {
       show.remove();
       hide.remove();
     };
   }, []);
+
+  useEffect(() => {
+    if (messages.length > prevCount.current) {
+      flatListRef.current?.scrollToOffset?.({ offset: 0, animated: true });
+    }
+    prevCount.current = messages.length;
+  }, [messages.length]);
 
   const saveName = async () => {
     if (!alias.trim() || saving) return;
@@ -186,21 +204,36 @@ export default function ChatView({
       enabled={Platform.OS === 'ios' || keyboardVisible}
       keyboardVerticalOffset={0}
     >
-      {/* Messages area — padded so content isn't hidden under overlays */}
-      <View
-        style={[
-          styles.messagesArea,
-          {
-            paddingTop: HEADER_HEIGHT,
-            paddingBottom: (keyboardVisible ? INPUT_BAR_CONTENT_HEIGHT + 8 : INPUT_BAR_HEIGHT) + extraInputHeight,
-          },
-        ]} 
-      >
+      <View style={styles.chatBody}>
+      {/* Messages area — full height so bubbles glide smoothly under the glass overlays */}
+      <View testID="chat-messages-area" style={styles.messagesArea}>
         <FlatList
           style={{ flex: 1 }}
-          data={messages}
-          onContentSizeChange={() => flatListRef.current?.scrollToEnd({ animated: true })}
+          data={reversedMessages}
+          inverted
           ref={flatListRef}
+          alwaysBounceVertical
+          bounces
+          overScrollMode="always"
+          decelerationRate="normal"
+          contentInsetAdjustmentBehavior="never"
+          keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+          maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+          scrollEventThrottle={16}
+          onScroll={(e) => {
+            const isScrolledUp = e.nativeEvent.contentOffset.y > 180;
+            if (isScrolledUp !== scrolledUpRef.current) {
+              scrolledUpRef.current = isScrolledUp;
+              setShowScrollToBottom(isScrolledUp);
+            }
+          }}
+          contentContainerStyle={{
+            paddingTop: bottomClearance,
+            paddingBottom: topClearance,
+            flexGrow: 1,
+          }}
           renderItem={({ item }) => {
             if (item.kind === 'identity-changed') {
               return <IdentityChangedNotice name={chatPartnerName} fingerprint={item.fingerprint} timestamp={item.timestamp} />;
@@ -212,6 +245,7 @@ export default function ChatView({
                   peer={peer}
                   onLoad={onLoadPhoto}
                   onRetry={onRetry}
+                  onOpen={setViewerPhoto}
                   onLongPress={() => setActionMessage(item)}
                 />
               );
@@ -304,13 +338,37 @@ export default function ChatView({
         />
       
 
-        {/* Placeholder empty-state */}
-        {loadingMessages && <ActivityIndicator color={LucidColors.primary} />}
-        {!loadingMessages && messages.length === 0 && (
-          <View style={styles.emptyMessages}>
-            <Text style={styles.emptyText}>No messages yet</Text>
-            <Text style={styles.emptySubtext}>Send a message to start the conversation</Text>
+        {/* Loading / empty-state overlay */}
+        {(loadingMessages || messages.length === 0) && (
+          <View
+            pointerEvents="none"
+            style={[
+              styles.overlayState,
+              { top: topClearance, bottom: bottomClearance },
+            ]}
+          >
+            {loadingMessages ? (
+              <ActivityIndicator color={LucidColors.primary} />
+            ) : (
+              <View style={styles.emptyMessages}>
+                <Text style={styles.emptyText}>No messages yet</Text>
+                <Text style={styles.emptySubtext}>Send a message to start the conversation</Text>
+              </View>
+            )}
           </View>
+        )}
+
+        {showScrollToBottom && (
+          <TouchableOpacity
+            testID="chat-scroll-to-bottom"
+            accessibilityLabel="Scroll to latest messages"
+            accessibilityRole="button"
+            activeOpacity={0.85}
+            onPress={() => flatListRef.current?.scrollToOffset?.({ offset: 0, animated: true })}
+            style={[styles.scrollToBottomButton, { bottom: bottomClearance }]}
+          >
+            <Ionicons name="chevron-down" size={22} color={LucidColors.onSurface} />
+          </TouchableOpacity>
         )}
       </View>
 
@@ -452,10 +510,14 @@ export default function ChatView({
       <BlurView
         intensity={50}
         tint={mode}
+        onLayout={(e) => {
+          const h = Math.ceil(e.nativeEvent.layout.height);
+          if (h > 0) setMeasuredBarHeight(h);
+        }}
         style={[
           styles.inputBar,
           {
-            height: (keyboardVisible ? INPUT_BAR_CONTENT_HEIGHT + 8 : INPUT_BAR_HEIGHT) + extraInputHeight,
+            minHeight: minBarHeight,
             paddingBottom: keyboardVisible ? 8 : insets.bottom + 8,
             backgroundColor: LucidColors.glassSurface,
           },
@@ -482,11 +544,13 @@ export default function ChatView({
           </View>
         )}
         <View style={styles.inputBarInner}>
-          <PhotoAction label="Choose a photo" busyColor={LucidColors.primary} onPress={onChoosePhoto} onError={(error) => error instanceof PhotoAccessError
-            ? 'Access to the selected photo was denied. Choose a photo you can open.'
-            : 'Could not send this photo. Try again or choose another still image.'}>
-            <Icon name="image" size={24} color={LucidColors.primary} />
-          </PhotoAction>
+          <View style={styles.attachButton}>
+            <PhotoAction label="Choose a photo" busyColor={LucidColors.primary} onPress={onChoosePhoto} onError={(error) => error instanceof PhotoAccessError
+              ? 'Access to the selected photo was denied. Choose a photo you can open.'
+              : 'Could not send this photo. Try again or choose another still image.'}>
+              <Icon name="image" size={24} color={LucidColors.primary} />
+            </PhotoAction>
+          </View>
           <TextInput
             keyboardAppearance={mode}
             style={styles.input}
@@ -513,6 +577,14 @@ export default function ChatView({
           </TouchableOpacity>
         </View>
       </BlurView>
+      </View>
+      <PhotoViewerModal
+        visible={viewerPhoto !== null}
+        base64={viewerPhoto?.base64 ?? null}
+        label={viewerPhoto?.label ?? 'Photo'}
+        timestamp={viewerPhoto?.timestamp}
+        onClose={() => setViewerPhoto(null)}
+      />
     </KeyboardAvoidingView>
   );
 }
@@ -690,9 +762,36 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     flex: 1,
     backgroundColor: LucidColors.surface,
   },
+  chatBody: {
+    flex: 1,
+  },
   messagesArea: {
     flex: 1,
     paddingHorizontal: 16,
+  },
+  overlayState: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  scrollToBottomButton: {
+    position: 'absolute',
+    right: 16,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: LucidColors.surfaceContainerHigh,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: 'rgba(72, 69, 92, 0.2)',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.2,
+    shadowRadius: 6,
+    elevation: 4,
   },
   emptyMessages: {
     flex: 1,
@@ -731,10 +830,14 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     paddingTop: 10,
     gap: 10,
   },
+  attachButton: {
+    minHeight: 44,
+    justifyContent: 'center',
+  },
   input: {
     flex: 1,
     backgroundColor: LucidColors.surfaceContainerHighest,
-    borderRadius: 9999,
+    borderRadius: 22,
     paddingHorizontal: 18,
     paddingVertical: 10,
     fontSize: 14,
