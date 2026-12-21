@@ -100,7 +100,10 @@ describe('ChatView input bar sizing and scroll behavior', () => {
     lastFlatListProps = null;
     render(<ChatView {...baseProps} />);
     const inputBar = screen.UNSAFE_getByType('BlurView' as any);
-    const messagesArea = avoidingView().props.children[0];
+    const messagesArea = screen.getByTestId('chat-messages-area');
+    const chatBody = avoidingView().props.children[0];
+    const chatBodyStyle = Object.assign({}, ...[chatBody.props.style].flat().filter(Boolean));
+    expect(chatBodyStyle.flex).toBe(1);
     const messagesAreaStyle = Object.assign({}, ...[messagesArea.props.style].flat().filter(Boolean));
     expect(messagesAreaStyle).not.toHaveProperty('paddingTop');
     expect(messagesAreaStyle).not.toHaveProperty('paddingBottom');

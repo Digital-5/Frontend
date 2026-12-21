@@ -91,7 +91,7 @@ export default function ChatView({
   const scrolledUpRef = useRef(false);
   const prevCount = useRef(messages.length);
   const reversedMessages = useMemo(() => [...messages].reverse(), [messages]);
-  const minBarHeight = keyboardVisible ? INPUT_BAR_CONTENT_HEIGHT + 8 : INPUT_BAR_HEIGHT;
+  const minBarHeight = keyboardVisible ? INPUT_BAR_CONTENT_HEIGHT : INPUT_BAR_HEIGHT;
   const topClearance = HEADER_HEIGHT + 12;
   const bottomClearance = (measuredBarHeight > 0 ? measuredBarHeight : minBarHeight) + 12;
   const [activeModal, setActiveModal] = useState<'profile' | 'rename' | null>(null);
@@ -103,8 +103,10 @@ export default function ChatView({
   const retrying = useRef(new Set<string>());
 
   useEffect(() => {
-    const show = Keyboard.addListener('keyboardDidShow', () => setKeyboardVisible(true));
-    const hide = Keyboard.addListener('keyboardDidHide', () => setKeyboardVisible(false));
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const show = Keyboard.addListener(showEvent, () => setKeyboardVisible(true));
+    const hide = Keyboard.addListener(hideEvent, () => setKeyboardVisible(false));
     return () => {
       show.remove();
       hide.remove();
@@ -151,8 +153,9 @@ export default function ChatView({
       enabled={Platform.OS === 'ios' || keyboardVisible}
       keyboardVerticalOffset={0}
     >
+      <View style={styles.chatBody}>
       {/* Messages area — full height so bubbles glide smoothly under the glass overlays */}
-      <View style={styles.messagesArea}>
+      <View testID="chat-messages-area" style={styles.messagesArea}>
         <FlatList
           style={{ flex: 1 }}
           data={reversedMessages}
@@ -420,6 +423,7 @@ export default function ChatView({
           </TouchableOpacity>
         </View>
       </BlurView>
+      </View>
       <PhotoViewerModal
         visible={viewerPhoto !== null}
         base64={viewerPhoto?.base64 ?? null}
@@ -490,6 +494,9 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: LucidColors.surface,
+  },
+  chatBody: {
+    flex: 1,
   },
   messagesArea: {
     flex: 1,
