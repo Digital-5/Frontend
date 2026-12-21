@@ -400,6 +400,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
           }}
           onOpenSettings={() => setCurrentView('settings')}
           onOpenProfile={() => setCurrentView('profile')}
+          ownUsername={account?.username}
         />
       )}
     </View>

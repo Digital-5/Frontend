@@ -13,9 +13,11 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
+import QRCode from 'react-native-qrcode-svg';
 import { palettes } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
+import { encodeContactQr } from '../service/contactQr';
 import { errorText } from '../service/errorDetails';
 import { PROFILE_LIMITS, type Account, type Profile } from '../service/Messenger';
 import { SafetyNumber } from '../components';
@@ -64,6 +66,12 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
   };
 
   const shownName = profile.displayName || account.username;
+  let qrValue: string | null = null;
+  try {
+    qrValue = encodeContactQr(account.username, safetyNumber);
+  } catch {
+    qrValue = null;
+  }
 
   return (
     <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
@@ -154,6 +162,19 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
           )}
         </View>
 
+        <Text style={styles.sectionLabel}>Share your account</Text>
+        <View style={[styles.card, styles.qrCard]}>
+          {qrValue && (
+            <View style={styles.qrWrapper}>
+              <QRCode value={qrValue} size={180} ecl="M" backgroundColor="#fff" color="#000" />
+            </View>
+          )}
+          <Text selectable style={styles.qrUsername}>@{account.username}</Text>
+          <Text style={[styles.hint, styles.qrHint]}>
+            Friends can scan this code in New Chat to add you without typing your username.
+          </Text>
+        </View>
+
         <Text style={styles.sectionLabel}>Your safety number</Text>
         <View style={styles.card}>
           <SafetyNumber value={safetyNumber} />
@@ -205,6 +226,10 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     paddingHorizontal: 4,
   },
   card: { backgroundColor: LucidColors.surfaceContainerLow, borderRadius: 16, padding: 16 },
+  qrCard: { alignItems: 'center', gap: 8 },
+  qrWrapper: { alignSelf: 'center', padding: 16, borderRadius: 20, backgroundColor: '#fff' },
+  qrUsername: { fontSize: 16, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurface, marginTop: 4 },
+  qrHint: { textAlign: 'center', marginTop: 0 },
   lockedRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   lockedText: { flex: 1 },
   rowLabel: { fontSize: 12, fontFamily: LucidFonts.interMedium, color: LucidColors.onSurfaceVariant },

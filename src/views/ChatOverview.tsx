@@ -55,9 +55,10 @@ type ChatOverviewProps = {
   onAddChat: (_username: string) => Promise<void>;
   onOpenSettings: () => void;
   onOpenProfile: () => void;
+  ownUsername?: string;
 };
 
-export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSettings, onOpenProfile }: ChatOverviewProps) {
+export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSettings, onOpenProfile, ownUsername }: ChatOverviewProps) {
   const mode = useTheme();
   const LucidColors = palettes[mode];
   const styles = useStyles();
@@ -272,7 +273,7 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
         presentationStyle="pageSheet"
         onRequestClose={() => setShowAddChat(false)}
       >
-        <AddChatView onClose={() => setShowAddChat(false)} onAdd={onAddChat} />
+        <AddChatView onClose={() => setShowAddChat(false)} onAdd={onAddChat} ownUsername={ownUsername} />
       </Modal>
     </View>
   );
