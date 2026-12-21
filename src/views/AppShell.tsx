@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, AppState, BackHandler, View } from 'react-native';
+import { ActivityIndicator, Alert, AppState, BackHandler, Platform, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as SystemUI from 'expo-system-ui';
 import ChatOverview from './ChatOverview';
@@ -353,8 +353,16 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
               await Messenger.sendPhoto(selectedChat.userId, jpeg);
             }
           }}
-          onSend={(text) => {
-            void Messenger.sendText(selectedChat.userId, text).catch((e: unknown) => recordError('Send message', e));
+          onSend={(text, replyTo) => {
+            void Messenger.sendText(selectedChat.userId, text, replyTo).catch((e: unknown) => recordError('Send message', e));
+          }}
+          onDeleteMessage={async (peer, id) => {
+            try {
+              await Messenger.deleteMessage(peer, id);
+            } catch (e) {
+              recordError('Delete message', e);
+              throw e;
+            }
           }}
           onRename={async (name) => {
             try {
@@ -400,6 +408,31 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
           }}
           onOpenSettings={() => setCurrentView('settings')}
           onOpenProfile={() => setCurrentView('profile')}
+          onClearChat={async (chat) => {
+            try {
+              await Messenger.clearChat(chat.uuid);
+            } catch (e) {
+              recordError('Clear chat', e);
+              const msg = 'Could not clear chat history on this device. Please try again.';
+              if (Platform.OS === 'web') window.alert(msg);
+              else Alert.alert('Could not clear chat', msg);
+            }
+          }}
+          onDeleteChat={async (chat) => {
+            try {
+              await Messenger.deleteChat(chat.uuid);
+              if (selectedChatRef.current?.userId === chat.uuid || selectedChat?.userId === chat.uuid) {
+                setSelectedChat(null);
+                setMessages([]);
+                setCurrentView('chats');
+              }
+            } catch (e) {
+              recordError('Delete chat', e);
+              const msg = 'Could not delete this chat on this device. Please try again.';
+              if (Platform.OS === 'web') window.alert(msg);
+              else Alert.alert('Could not delete chat', msg);
+            }
+          }}
         />
       )}
     </View>
