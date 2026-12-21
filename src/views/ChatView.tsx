@@ -86,10 +86,14 @@ export default function ChatView({
   const [message, setMessage] = useState('');
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [measuredBarHeight, setMeasuredBarHeight] = useState(0);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const flatListRef = useRef<FlatList<ChatMessage>>(null);
+  const scrolledUpRef = useRef(false);
   const prevCount = useRef(messages.length);
   const reversedMessages = useMemo(() => [...messages].reverse(), [messages]);
   const minBarHeight = keyboardVisible ? INPUT_BAR_CONTENT_HEIGHT + 8 : INPUT_BAR_HEIGHT;
+  const topClearance = HEADER_HEIGHT + 12;
+  const bottomClearance = (measuredBarHeight > 0 ? measuredBarHeight : minBarHeight) + 12;
   const [activeModal, setActiveModal] = useState<'profile' | 'rename' | null>(null);
   const [alias, setAlias] = useState('');
   const [renameError, setRenameError] = useState('');
@@ -147,21 +151,35 @@ export default function ChatView({
       enabled={Platform.OS === 'ios' || keyboardVisible}
       keyboardVerticalOffset={0}
     >
-      {/* Messages area — padded so content isn't hidden under overlays */}
-      <View
-        style={[
-          styles.messagesArea,
-          {
-            paddingTop: HEADER_HEIGHT,
-            paddingBottom: measuredBarHeight > 0 ? measuredBarHeight : minBarHeight,
-          },
-        ]} 
-      >
+      {/* Messages area — full height so bubbles glide smoothly under the glass overlays */}
+      <View style={styles.messagesArea}>
         <FlatList
           style={{ flex: 1 }}
           data={reversedMessages}
           inverted
           ref={flatListRef}
+          alwaysBounceVertical
+          bounces
+          overScrollMode="always"
+          decelerationRate="normal"
+          contentInsetAdjustmentBehavior="never"
+          keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+          maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+          scrollEventThrottle={16}
+          onScroll={(e) => {
+            const isScrolledUp = e.nativeEvent.contentOffset.y > 180;
+            if (isScrolledUp !== scrolledUpRef.current) {
+              scrolledUpRef.current = isScrolledUp;
+              setShowScrollToBottom(isScrolledUp);
+            }
+          }}
+          contentContainerStyle={{
+            paddingTop: bottomClearance,
+            paddingBottom: topClearance,
+            flexGrow: 1,
+          }}
           renderItem={({ item }) => {
             if (item.kind === 'identity-changed') {
               return <IdentityChangedNotice name={chatPartnerName} fingerprint={item.fingerprint} timestamp={item.timestamp} />;
@@ -241,13 +259,37 @@ export default function ChatView({
         />
       
 
-        {/* Placeholder empty-state */}
-        {loadingMessages && <ActivityIndicator color={LucidColors.primary} />}
-        {!loadingMessages && messages.length === 0 && (
-          <View style={styles.emptyMessages}>
-            <Text style={styles.emptyText}>No messages yet</Text>
-            <Text style={styles.emptySubtext}>Send a message to start the conversation</Text>
+        {/* Loading / empty-state overlay */}
+        {(loadingMessages || messages.length === 0) && (
+          <View
+            pointerEvents="none"
+            style={[
+              styles.overlayState,
+              { top: topClearance, bottom: bottomClearance },
+            ]}
+          >
+            {loadingMessages ? (
+              <ActivityIndicator color={LucidColors.primary} />
+            ) : (
+              <View style={styles.emptyMessages}>
+                <Text style={styles.emptyText}>No messages yet</Text>
+                <Text style={styles.emptySubtext}>Send a message to start the conversation</Text>
+              </View>
+            )}
           </View>
+        )}
+
+        {showScrollToBottom && (
+          <TouchableOpacity
+            testID="chat-scroll-to-bottom"
+            accessibilityLabel="Scroll to latest messages"
+            accessibilityRole="button"
+            activeOpacity={0.85}
+            onPress={() => flatListRef.current?.scrollToOffset?.({ offset: 0, animated: true })}
+            style={[styles.scrollToBottomButton, { bottom: bottomClearance }]}
+          >
+            <Ionicons name="chevron-down" size={22} color={LucidColors.onSurface} />
+          </TouchableOpacity>
         )}
       </View>
 
@@ -452,6 +494,30 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   messagesArea: {
     flex: 1,
     paddingHorizontal: 16,
+  },
+  overlayState: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  scrollToBottomButton: {
+    position: 'absolute',
+    right: 16,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: LucidColors.surfaceContainerHigh,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: 'rgba(72, 69, 92, 0.2)',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.2,
+    shadowRadius: 6,
+    elevation: 4,
   },
   emptyMessages: {
     flex: 1,

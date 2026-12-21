@@ -96,26 +96,29 @@ describe('ChatView input bar sizing and scroll behavior', () => {
     expect(flatStyle).not.toHaveProperty('height');
   });
 
-  it('updates messagesArea paddingBottom when the input bar resizes via onLayout', () => {
+  it('updates FlatList contentContainerStyle paddingTop when the input bar resizes via onLayout without clipping messagesArea', () => {
+    lastFlatListProps = null;
     render(<ChatView {...baseProps} />);
     const inputBar = screen.UNSAFE_getByType('BlurView' as any);
-    const messagesArea = () => avoidingView().props.children[0];
-    const getPaddingBottom = () => Object.assign({}, ...[messagesArea().props.style].flat().filter(Boolean)).paddingBottom;
+    const messagesArea = avoidingView().props.children[0];
+    const messagesAreaStyle = Object.assign({}, ...[messagesArea.props.style].flat().filter(Boolean));
+    expect(messagesAreaStyle).not.toHaveProperty('paddingTop');
+    expect(messagesAreaStyle).not.toHaveProperty('paddingBottom');
 
-    expect(getPaddingBottom()).toBe(48 + 68);
+    expect(lastFlatListProps.contentContainerStyle.paddingTop).toBe((48 + 68) + 12);
 
     act(() => {
       inputBar.props.onLayout({ nativeEvent: { layout: { height: 140 } } });
     });
-    expect(getPaddingBottom()).toBe(140);
+    expect(lastFlatListProps.contentContainerStyle.paddingTop).toBe(140 + 12);
 
     act(() => {
       inputBar.props.onLayout({ nativeEvent: { layout: { height: 76 } } });
     });
-    expect(getPaddingBottom()).toBe(76);
+    expect(lastFlatListProps.contentContainerStyle.paddingTop).toBe(76 + 12);
   });
 
-  it('renders an inverted FlatList with newest-first reversed messages', () => {
+  it('renders an inverted FlatList with smooth scroll physics and newest-first reversed messages', () => {
     lastFlatListProps = null;
     const messages = [
       { id: 'first', text: 'First message', timestamp: 1000, isSent: false },
@@ -125,6 +128,28 @@ describe('ChatView input bar sizing and scroll behavior', () => {
 
     expect(lastFlatListProps).not.toBeNull();
     expect(lastFlatListProps.inverted).toBe(true);
+    expect(lastFlatListProps.alwaysBounceVertical).toBe(true);
+    expect(lastFlatListProps.bounces).toBe(true);
+    expect(lastFlatListProps.overScrollMode).toBe('always');
+    expect(lastFlatListProps.keyboardShouldPersistTaps).toBe('handled');
+    expect(lastFlatListProps.maintainVisibleContentPosition).toEqual({ minIndexForVisible: 0 });
     expect(lastFlatListProps.data.map((item: { id: string }) => item.id)).toEqual(['second', 'first']);
+  });
+
+  it('shows the scroll-to-bottom button only when scrolled up past the threshold', () => {
+    lastFlatListProps = null;
+    render(<ChatView {...baseProps} />);
+
+    expect(screen.queryByTestId('chat-scroll-to-bottom')).toBeNull();
+
+    act(() => {
+      lastFlatListProps.onScroll({ nativeEvent: { contentOffset: { y: 260 } } });
+    });
+    expect(screen.getByTestId('chat-scroll-to-bottom')).toBeTruthy();
+
+    act(() => {
+      lastFlatListProps.onScroll({ nativeEvent: { contentOffset: { y: 0 } } });
+    });
+    expect(screen.queryByTestId('chat-scroll-to-bottom')).toBeNull();
   });
 });

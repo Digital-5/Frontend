@@ -827,7 +827,7 @@ async function finishReceive(self: string, record: InboxRecord) {
       }
       if (record.username) c.username = record.username;
       if (c.lastInboxId !== envelopeId) { c.unread++; c.lastInboxId = envelopeId; }
-      if (timestamp >= c.updatedAt) { c.lastMessage = text; c.updatedAt = timestamp; }
+      if (timestamp >= c.updatedAt || !c.lastMessage) { c.lastMessage = text; c.updatedAt = Math.max(c.updatedAt, timestamp); }
       return { result: undefined, changed: true };
     })).saved;
   }

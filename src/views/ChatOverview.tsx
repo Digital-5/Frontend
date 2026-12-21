@@ -7,6 +7,7 @@ import {
   Image,
   TextInput,
   Modal,
+  Platform,
   StyleSheet,
   // ScrollView,  // TODO: Wird wieder benötigt wenn Status-Funktion aktiviert wird
   ImageSourcePropType,
@@ -204,10 +205,18 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
         keyExtractor={(item) => item.uuid}
         ListHeaderComponent={renderListHeader()}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+        alwaysBounceVertical
+        bounces
+        overScrollMode="always"
+        decelerationRate="normal"
+        contentInsetAdjustmentBehavior="never"
+        scrollEventThrottle={16}
         ListEmptyComponent={renderEmptyList}
         contentContainerStyle={{
           paddingTop: HEADER_HEIGHT + 12,
           paddingBottom: insets.bottom + 92,
+          flexGrow: 1,
         }}
         showsVerticalScrollIndicator={false}
       />
