@@ -30,6 +30,12 @@ jest.mock('react-native', () => {
       },
     },
     useColorScheme: () => 'dark',
+    Animated: {
+      View: 'View',
+      Value: class { setValue() {} interpolate() { return 0; } stopAnimation() {} },
+      spring: () => ({ start: () => {}, stop: () => {} }),
+    },
+    PanResponder: { create: () => ({ panHandlers: {} }) },
   };
 });
 jest.mock('expo-blur', () => ({ BlurView: 'BlurView' }));
