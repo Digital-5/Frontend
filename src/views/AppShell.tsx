@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, AppState, BackHandler, Platform, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, AppState, BackHandler, Platform, ScrollView, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as SystemUI from 'expo-system-ui';
 import ChatOverview from './ChatOverview';
 import SignupView from './SignupView';
+import ActivationView from './ActivationView';
+import { invitationError, useAccountAccess } from './useAccountAccess';
 import ChatView from './ChatView';
 import { pickChatPhoto } from './photoPicker';
 import SettingsView from './SettingsView';
@@ -12,6 +14,7 @@ import ActionButton from '../components/ActionButton';
 import TransferSendView from './TransferSendView';
 import TransferReceiveView from './TransferReceiveView';
 import { palettes, type ThemePreference } from '../theme/lucidColors';
+import { LucidTypeScale } from '../theme/lucidFonts';
 import { ThemeContext, useTheme, useThemeMode } from '../theme/useTheme';
 import { loadApiUrl, loadThemePreference, POLL_INTERVAL_MS, saveThemePreference } from '../service/config';
 import { errorDetails, errorText } from '../service/errorDetails';
@@ -21,6 +24,12 @@ import type { Account, ChatMessage, Contact, Profile } from '../service/Messenge
 import type { Chat } from './ChatOverview';
 
 type ViewName = 'chats' | 'chat' | 'settings' | 'profile' | 'transfer';
+
+const invitationActions = {
+  onLoad: Messenger.loadInvitation,
+  onCreate: Messenger.createInvitation,
+  onCancel: Messenger.cancelInvitation,
+};
 
 const inboxActions = {
   onReadProtection: Messenger.getInboxProtection,
@@ -97,9 +106,12 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [error, setError] = useState(initialError);
   const [signupError, setSignupError] = useState('');
+  const [pendingUsername, setPendingUsername] = useState<string>();
+  const [showActivation, setShowActivation] = useState(true);
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushError, setPushError] = useState('');
-  const accountUserId = account?.userId;
+  const { access, checking, pollNow, refresh: checkAccess, claim, claimError } = useAccountAccess(account?.userId);
+  const accountUserId = access?.canUseApp ? account?.userId : undefined;
   const chatSession = useRef(0);
   const selectedChatRef = useRef<Contact | null>(null);
   selectedChatRef.current = currentView === 'chat' ? selectedChat : null;
@@ -142,11 +154,15 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
       if (!active) return;
       try {
         await loadApiUrl();
+        const pending = await Messenger.getPendingUsername();
+        if (!active) return;
+        setPendingUsername(pending);
         await refresh(() => active);
         if (active) setStartup('ready');
-      } catch (e) {
+      } catch {
         if (!active) return;
-        recordError('Load app data', e);
+        // A vault decoding error may contain part of a saved invitation.
+        setError('Could not load local account data.');
         setStartup('loadFailed');
       }
     };
@@ -196,7 +212,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
       }
     };
     const run = async (force = false) => {
-      if (!active || running || (!force && Date.now() < nextPollAt)) return;
+      if (!active || checking.current || running || (!force && Date.now() < nextPollAt)) return;
       running = true;
       try {
         const received = await Messenger.pollMessages();
@@ -218,9 +234,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
     const timer = setInterval(() => {
       if (AppState.currentState === 'active') void run();
     }, POLL_INTERVAL_MS);
-    const appState = AppState.addEventListener('change', (state) => {
-      if (state === 'active') void run(true);
-    });
+    pollNow.current = () => void run(true);
     if (pushAvailable) {
       void watchPush(() => void run(true), showPushError).then((stop) => {
         if (active) stopPush = stop;
@@ -239,12 +253,12 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
     return () => {
       active = false;
       clearInterval(timer);
-      appState.remove();
+      pollNow.current = null;
       stopPush?.();
       unsubscribe();
       selectedChatRef.current = null;
     };
-  }, [accountUserId, loadChatMessages, recordError, refresh]);
+  }, [accountUserId, checking, loadChatMessages, pollNow, recordError, refresh]);
 
   const openChat = async (contact: Contact) => {
     chatSession.current++;
@@ -259,6 +273,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
 
   const onMoved = useCallback(() => {
     setAccount(null);
+    setShowActivation(true);
     setContacts([]);
     setMessages([]);
     setSelectedChat(null);
@@ -286,13 +301,20 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
       <SettingsView
         inboxActions={inboxActions}
         account={account}
+        isRestricted={!access?.canUseApp}
+        invitationActions={access?.canInvite ? invitationActions : undefined}
+        onActivateAccount={access?.canClaimInvite ? () => {
+          setShowActivation(true);
+          setCurrentView('chats');
+        } : undefined}
+        onServerChange={account ? () => void checkAccess() : undefined}
         lastError={error}
         onClearError={() => setError('')}
         onError={recordError}
         themePreference={themePreference}
         onChangeTheme={onChangeTheme}
         onBack={() => setCurrentView('chats')}
-        notifications={account && pushAvailable ? {
+        notifications={accountUserId && pushAvailable ? {
           enabled: pushEnabled,
           error: pushError,
           onEnable: async () => {
@@ -325,22 +347,68 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   }
 
   if (!account) {
+    const signup = async (input?: { username: string; inviteCode: string }) => {
+      setSignupError('');
+      try {
+        const saved = input
+          ? await Messenger.register(input.username, input.inviteCode)
+          : await Messenger.retryRegistration();
+        setPendingUsername(undefined);
+        setAccount(saved);
+        setCurrentView('chats');
+      } catch (e) {
+        setSignupError(invitationError(e));
+        try {
+          setPendingUsername(await Messenger.getPendingUsername());
+          setAccount(await Messenger.getAccount());
+        } catch {
+          setError('Could not load local account data.');
+          setStartup('loadFailed');
+        }
+      }
+    };
     return (
       <SignupView
-        onMoveFromOldPhone={() => setCurrentView('transfer')}
+        pendingUsername={pendingUsername}
+        onRetry={() => signup()}
+        onMoveFromOldPhone={pendingUsername ? undefined : () => setCurrentView('transfer')}
         error={signupError}
         onOpenSettings={() => setCurrentView('settings')}
-        onSubmit={async ({ username }) => {
-          setSignupError('');
-          try {
-            setAccount(await Messenger.register(username));
-            setCurrentView('chats');
-          } catch (e) {
-            setSignupError(errorText(e));
-            recordError('Register account', e);
-          }
-        }}
+        onSubmit={signup}
       />
+    );
+  }
+
+  if (access === undefined) return <LoadingView />;
+  if (access?.canClaimInvite && (showActivation || !access.canUseApp)) {
+    return (
+      <ActivationView
+        username={account.username}
+        onSubmit={claim}
+        error={claimError}
+        onRefresh={checkAccess}
+        onContinue={access.canUseApp ? () => setShowActivation(false) : undefined}
+        onOpenSettings={() => setCurrentView('settings')}
+      />
+    );
+  }
+
+  // A replacement may invalidate this phone while it is waiting to finish cleanup.
+  if (!access?.canUseApp && !(currentView === 'transfer' && access === null)) {
+    return (
+      <ScrollView style={{ backgroundColor: LucidColors.surface }}
+        contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', padding: 24, gap: 16 }}>
+        <Text accessibilityRole="header" style={[LucidTypeScale.headlineSm, { color: LucidColors.onSurface }]}>
+          {access === null ? 'Could not check access' : access.status === 3 ? 'Account suspended'
+            : access.status === 2 ? 'Account deleted' : 'Account inactive'}
+        </Text>
+        <Text accessibilityLiveRegion="polite" style={[LucidTypeScale.bodyMd, { color: LucidColors.onSurfaceVariant }]}>
+          {access === null ? 'Check your connection and server settings. Your account is still on this phone.'
+            : 'Messaging is unavailable. Your local chats and identity have not been erased.'}
+        </Text>
+        <ActionButton icon="refresh" label="Check again" onPress={() => void checkAccess()} />
+        <ActionButton variant="secondary" icon="settings" label="Settings" onPress={() => setCurrentView('settings')} />
+      </ScrollView>
     );
   }
 

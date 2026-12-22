@@ -19,26 +19,64 @@ export const TRANSFER_IN_PROGRESS = 'ACCOUNT_TRANSFER_IN_PROGRESS';
 
 export const hasCode = (e: unknown, code: string): e is ApiError => e instanceof ApiError && e.code === code;
 
-async function request<T>(method: string, path: string, token: string | null, body?: unknown, expectedStatus?: number, extraHeaders?: Record<string, string>): Promise<T> {
-  const { response, text } = await transport(method, path, token, body, getApiUrl(), extraHeaders);
-  if (!response.ok) {
-    let message = text;
-    let code: string | undefined;
-    try {
-      const body = JSON.parse(text);
-      message = body.message ?? text;
-      code = typeof body.code === 'string' ? body.code : undefined;
-    } catch {
-      // not JSON
-    }
-    throw new ApiError(response.status, message || `HTTP ${response.status}`, { code });
+const inactiveListeners = new Set<() => void>();
+let relayPaused = false;
+
+export function onAccountInactive(listener: () => void) {
+  inactiveListeners.add(listener);
+  return () => { inactiveListeners.delete(listener); };
+}
+
+// Stop already queued work too. Access checks, claims and the old phone's status poll stay available.
+export function setRelayAccess(allowed: boolean) {
+  relayPaused = !allowed;
+}
+
+const inactive = () => new ApiError(403, 'Account access is restricted.', { code: 'ACCOUNT_INACTIVE' });
+
+export function requireRelayAccess() {
+  if (relayPaused) throw inactive();
+}
+
+export function accountInactive() {
+  if (!relayPaused) {
+    relayPaused = true;
+    inactiveListeners.forEach(listener => listener());
   }
+  return inactive();
+}
+
+function httpError(status: number, text: string, sensitive = false) {
+  let message = text;
+  let code: string | undefined;
+  try {
+    const body = JSON.parse(text);
+    message = typeof body?.message === 'string' ? body.message : text;
+    code = typeof body?.code === 'string' ? body.code : undefined;
+  } catch (e) {
+    if (!(e instanceof SyntaxError)) throw e;
+  }
+  if (status === 403 && code === 'ACCOUNT_INACTIVE') return accountInactive();
+  if (sensitive) {
+    // An error page or a validation response can echo the submitted code.
+    if (code && !['INVITE_INVALID', 'REGISTRATION_CONFLICT', 'REGISTRATION_ID_INVALID', 'INVITE_RATE_LIMITED'].includes(code)) {
+      code = undefined;
+    }
+    message = 'Account request failed.';
+  }
+  return new ApiError(status, message || `HTTP ${status}`, { code });
+}
+
+async function request<T>(method: string, path: string, token: string | null, body?: unknown, expectedStatus?: number, extraHeaders?: Record<string, string>): Promise<T> {
+  if (token && path !== '/account/status') requireRelayAccess();
+  const { response, text } = await transport(method, path, token, body, getApiUrl(), extraHeaders);
+  if (!response.ok) throw httpError(response.status, text);
   if (expectedStatus !== undefined && response.status !== expectedStatus) throw new Error('Unexpected relay response.');
   return (text ? (JSON.parse(text) as T) : (undefined as T));
 }
 
 async function transport(method: string, path: string, token: string | null, body?: unknown, baseUrl = getApiUrl(), extraHeaders?: Record<string, string>) {
-  const headers: Record<string, string> = { ...extraHeaders, Accept: 'application/json' };
+  const headers: Record<string, string> = { Accept: 'application/json', ...extraHeaders };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (token) headers.Authorization = `Bearer ${token}`;
 
@@ -107,19 +145,76 @@ export async function checkServer(baseUrl: string): Promise<ServerCheck> {
   }
 }
 
-// The register endpoint returns the UUID as a bare string.
-export async function register(username: string, upload: PublicKeyUpload): Promise<string> {
-  const { response, text } = await transport('POST', '/account/register', null, { username, ...upload });
-  if (!response.ok) {
-    let message = text;
-    try {
-      message = JSON.parse(text).message ?? text;
-    } catch {
-      // not JSON
-    }
-    throw new ApiError(response.status, message);
+export type AccountAccess = {
+  status: 0 | 1 | 2 | 3;
+  canUseApp: boolean;
+  canClaimInvite: boolean;
+  canInvite: boolean;
+  mode: 'GRACE' | 'ENFORCED';
+};
+
+export type Invitation = { inviteCode: string; expiresAt: number; revocationSecret: string };
+
+async function admission(path: string, token: string | null, expected: 200 | 204, body?: unknown) {
+  const method = path === 'access' ? 'GET' : 'POST';
+  const { response, text } = await transport(method, `/account/${path}`, token, body, getApiUrl(), {
+    Accept: path === 'register' ? 'text/plain' : 'application/json',
+    'Cache-Control': 'no-store',
+  });
+  if (!response.ok) throw httpError(response.status, text, true);
+  if (response.status !== expected) throw new Error('Unexpected account response.');
+  return text;
+}
+
+function accountJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    if (!(e instanceof SyntaxError)) throw e;
+    throw new Error('Invalid account response.');
   }
-  return text.replace(/^"|"$/g, '');
+}
+
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export async function register(username: string, upload: PublicKeyUpload, inviteCode: string, registrationId: string) {
+  const id = await admission('register', null, 200, { username, ...upload, inviteCode, registrationId });
+  if (!uuid.test(id)) throw new Error('Registration was not confirmed.');
+  return id;
+}
+
+export async function accountAccess(token: string): Promise<AccountAccess> {
+  const result = accountJson(await admission('access', token, 200)) as Partial<AccountAccess> | null;
+  const { status, canUseApp, canClaimInvite, canInvite, mode } = result ?? {};
+  if ((status !== 0 && status !== 1 && status !== 2 && status !== 3) ||
+      (mode !== 'GRACE' && mode !== 'ENFORCED') || typeof canUseApp !== 'boolean' ||
+      typeof canInvite !== 'boolean' || typeof canClaimInvite !== 'boolean' ||
+      (canInvite && (!canUseApp || status !== 1)) || (canClaimInvite && status !== 0) ||
+      (canUseApp && status !== 1 && !(canClaimInvite && mode === 'GRACE'))) {
+    throw new Error('Invalid account access response.');
+  }
+  return { status, canUseApp, canClaimInvite, canInvite, mode };
+}
+
+export async function claimInvite(token: string, inviteCode: string) {
+  await admission('claim-invite', token, 204, { inviteCode });
+}
+
+export async function createInvitation(token: string): Promise<Invitation> {
+  requireRelayAccess();
+  const result = accountJson(await admission('invites', token, 200)) as Partial<Invitation> | null;
+  const { inviteCode, expiresAt, revocationSecret } = result ?? {};
+  const valid = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
+  if (!valid(inviteCode) || !valid(revocationSecret) || inviteCode === revocationSecret ||
+      typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt <= 0) {
+    throw new Error('Invalid invitation response.');
+  }
+  return { inviteCode, expiresAt, revocationSecret };
+}
+
+export async function revokeInvitation(token: string, revocationSecret: string) {
+  requireRelayAccess();
+  await admission('invites/revoke', token, 204, { revocationSecret });
 }
 
 export const keyCount = (token: string) =>
@@ -162,7 +257,6 @@ export const requestDelivery = (token: string, recipientId: string) =>
 
 export async function getDeliveryRequests(token: string): Promise<DeliveryRequest[]> {
   const rows = await request<unknown>('GET', '/delivery-requests', token);
-  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   if (!Array.isArray(rows) || !rows.every(row => typeof row?.senderId === 'string' && uuid.test(row.senderId)
     && typeof row.requestId === 'string' && uuid.test(row.requestId)
     && typeof row.username === 'string' && row.username.trim().length > 0)) throw new Error('Invalid delivery requests.');

@@ -93,6 +93,8 @@ const K = {
   archived: (peer: string, i: number) => `sessionold_${peer}_${i}`,
   outbox: 'outbox',
   profile: 'profile',
+  pendingRegistration: 'pendingRegistration',
+  invitation: 'invitation',
   pendingTransfer: 'pendingTransfer',
   chat: (peer: string) => `chat_${peer}`,
 };
@@ -208,18 +210,124 @@ async function createKeys() {
   return keys;
 }
 
-// Saves the keys locally first and only then registers the public half.
-export async function register(username: string): Promise<Account> {
-  if (await erasurePending()) throw new Error('Erasing local account');
-  // These keys replace any half-finished move from an old phone.
-  await Local.write(K.pendingTransfer, null);
-  const keys = await createKeys();
-  const userId = await api.register(username, keys.upload);
-  const account = { userId, username };
-  await Store.saveValue(K.account, JSON.stringify(account));
-  identityCache = keys.identity;
-  accountCache = account;
-  return account;
+type Signup = { username: string; inviteCode: string };
+type PendingRegistration = Signup & { registrationId: string; relay: string; upload: PublicKeyUpload };
+const readRegistration = () => Local.read<PendingRegistration | null>(K.pendingRegistration, null);
+
+export async function getPendingUsername(): Promise<string | undefined> {
+  const pending = await readRegistration();
+  if (!pending) return undefined;
+  if (!await getAccount()) return pending.username;
+  // A crash after saving the UUID must not send a second registration.
+  await Local.write(K.pendingRegistration, null);
+}
+
+export class SignupServerChanged extends Error {}
+
+function submitRegistration(input?: Signup): Promise<Account> {
+  return enqueue(async () => {
+    if (await erasurePending()) throw new Error('Erasing local account');
+    if (await getAccount()) throw new Error('This phone already has an account.');
+    let pending = await readRegistration();
+    if (!pending) {
+      if (!input) throw new Error('No pending registration.');
+      const relay = getApiUrl();
+      await Local.write(K.pendingTransfer, null);
+      const { upload } = await createKeys();
+      pending = { ...input, upload, registrationId: Protocol.newPhotoId(), relay };
+      // LocalStore commits the entire encrypted upload and code before the first POST.
+      await Local.write(K.pendingRegistration, pending);
+    } else if (input && (input.username !== pending.username || input.inviteCode !== pending.inviteCode)) {
+      throw new Error('Finish the pending registration first.');
+    }
+    const identity = await Store.getValue(K.identity);
+    if (!identity) throw new Error('Missing registration identity.');
+    if (pending.relay !== getApiUrl()) throw new SignupServerChanged('Restore the original server in Settings.');
+    const { username, upload, inviteCode, registrationId } = pending;
+    let userId: string;
+    try {
+      userId = await api.register(username, upload, inviteCode, registrationId);
+    } catch (error) {
+      // Only a definite rejection allows different account data on the next attempt.
+      if (error instanceof api.ApiError && (error.status === 400 || error.status === 409)) {
+        await Local.write(K.pendingRegistration, null);
+      }
+      throw error;
+    }
+    const account = { userId, username };
+    await Store.saveValue(K.account, JSON.stringify(account));
+    identityCache = identity;
+    accountCache = account;
+    tokenCache = null;
+    await Local.write(K.pendingRegistration, null);
+    return account;
+  });
+}
+
+export const register = (username: string, inviteCode: string) => submitRegistration({ username, inviteCode });
+export const retryRegistration = () => submitRegistration();
+export const refreshAccess = async () => api.accountAccess(await authToken());
+
+export async function claimInvite(inviteCode: string): Promise<api.AccountAccess> {
+  // A previous claim may have succeeded even if this phone missed the response.
+  const before = await refreshAccess();
+  if (!before.canClaimInvite) return before;
+  try {
+    await api.claimInvite(await authToken(), inviteCode);
+  } catch (error) {
+    if (error instanceof api.ApiError && (error.status === 400 || error.status === 429)) throw error;
+    const current = await refreshAccess();
+    if (!current.canClaimInvite) return current;
+    throw error;
+  }
+  return refreshAccess();
+}
+
+type DeviceInvitation = api.Invitation & { relay: string; owner: string };
+const visibleInvitation = ({ inviteCode, expiresAt }: api.Invitation) => ({ inviteCode, expiresAt });
+
+async function deviceInvitation() {
+  const raw = await Store.getValue(K.invitation);
+  if (!raw) return null;
+  const invite: DeviceInvitation = JSON.parse(raw);
+  if (invite.owner !== await selfId() || invite.relay !== getApiUrl()) return null;
+  if (invite.expiresAt > Date.now()) return invite;
+  await Store.deleteValue(K.invitation);
+  return null;
+}
+
+export function loadInvitation() {
+  return enqueue(async () => {
+    const invite = await deviceInvitation();
+    return invite && visibleInvitation(invite);
+  });
+}
+
+export function createInvitation() {
+  return enqueue(async () => {
+    const owner = await selfId();
+    const token = await authToken();
+    const relay = getApiUrl();
+    const invite = await api.createInvitation(token);
+    try {
+      await Store.saveValue(K.invitation, JSON.stringify({ ...invite, relay, owner } satisfies DeviceInvitation));
+    } catch (error) {
+      if (relay === getApiUrl()) await api.revokeInvitation(token, invite.revocationSecret);
+      throw error;
+    }
+    if (relay !== getApiUrl() || erasingAccount) throw new Error('The active account changed.');
+    return visibleInvitation(invite);
+  });
+}
+
+export function cancelInvitation() {
+  return enqueue(async () => {
+    const token = await authToken();
+    const invite = await deviceInvitation();
+    if (!invite) throw new Error('No current invitation on this device.');
+    await api.revokeInvitation(token, invite.revocationSecret);
+    await Store.deleteValue(K.invitation);
+  });
 }
 
 const loadContacts = () => Local.read<StoredContact[]>(K.contacts, []);
@@ -756,7 +864,7 @@ async function stageText(peer: string, entry: ChatMessage, matchedFingerprint?: 
     }
     if (await recordIdentity(peer, out.fingerprint)) return hold();
   } catch (error) {
-    if (!existing && error instanceof api.ApiError && error.status === 403) {
+    if (!existing && error instanceof api.ApiError && error.status === 403 && error.code !== 'ACCOUNT_INACTIVE') {
       await showText(peer, entry.id, { prekeyDenied: true, failed: true, failureReason: 'deliveryDenied' });
       throw new DeliveryDeniedError();
     }
@@ -964,6 +1072,7 @@ async function advanceOutgoing(self: string, token: string, job: Outgoing, recip
 async function driveOutgoing(self: string, token: string, job: Outgoing, recipient?: PhotoRecipient, resume = false) {
   try { await advanceOutgoing(self, token, job, recipient, resume); }
   catch (error) {
+    if (api.hasCode(error, 'ACCOUNT_INACTIVE')) throw error;
     if (api.hasCode(error, api.IDENTITY_CHANGED)) {
       await rejectIdentity(job.peer);
       throw new Error('Photo recipient changed');
@@ -994,7 +1103,7 @@ async function driveOutgoing(self: string, token: string, job: Outgoing, recipie
 async function stagePhoto(self: string, peer: string, id: string, jpeg: string, previous?: Outgoing) {
   const token = await authToken();
   const identity = await photoRecipient(token, peer).catch(error => {
-    if (error instanceof api.ApiError && error.status === 403) throw new DeliveryDeniedError();
+    if (error instanceof api.ApiError && error.status === 403 && error.code !== 'ACCOUNT_INACTIVE') throw new DeliveryDeniedError();
     throw error;
   });
   const changed = await recordIdentity(peer, identity.fingerprint);
@@ -1330,7 +1439,7 @@ export async function pollMessages(): Promise<number> {
         // Never prepare another envelope while this session update is in doubt.
         // Non-ratchet failures remain independently retryable.
         const remaining = await jobs(self);
-        if (remaining.out.some(j => j.phase === 'commit')) throw error;
+        if (api.hasCode(error, 'ACCOUNT_INACTIVE') || remaining.out.some(j => j.phase === 'commit')) throw error;
         // Cancellation itself may have failed partway. Don't run sibling
         // jobs or superseded POSTs before re-entering the recovery barrier.
         const unfinished = remaining.out.some(j => j.peer === job.peer) ||
@@ -1345,6 +1454,7 @@ export async function pollMessages(): Promise<number> {
         await editJobs(self, old => ({ ...old, pendingPosts: old.pendingPosts.filter(p => p.transfer !== post.transfer) }));
         nextCheck.delete(post.transfer);
       } catch (error) {
+        if (api.hasCode(error, 'ACCOUNT_INACTIVE')) throw error;
         if (api.hasCode(error, api.IDENTITY_CHANGED)) await rejectIdentity(post.envelope.recipientUserId);
         else if (error instanceof api.ApiError && error.status === 403) {
           // The logical photo has already been superseded. Don't replay this old
@@ -1438,8 +1548,14 @@ export async function describeTransferKey(identityKey: string): Promise<{ safety
 }
 
 /** New phone: creates (or resumes) the keys it will take the account over with. */
-export async function startReceivingTransfer(): Promise<TransferOffer> {
+export function startReceivingTransfer(): Promise<TransferOffer> {
+  // Transfer and signup must not write two different identities to the same phone.
+  return enqueue(prepareReceivingTransfer);
+}
+
+async function prepareReceivingTransfer(): Promise<TransferOffer> {
   if (await erasurePending() || await getAccount()) throw new Error('This phone already has an account.');
+  if (await readRegistration()) throw new Error('Finish the pending registration first.');
   let pending = await Local.read<PendingTransfer | null>(K.pendingTransfer, null);
   if (!pending) {
     const keys = await createKeys();
@@ -1451,7 +1567,11 @@ export async function startReceivingTransfer(): Promise<TransferOffer> {
 }
 
 /** New phone: takes over the account once the old phone approved it; null while still waiting. */
-export async function completeReceivingTransfer(): Promise<Account | null> {
+export function completeReceivingTransfer(): Promise<Account | null> {
+  return enqueue(finishReceivingTransfer);
+}
+
+async function finishReceivingTransfer(): Promise<Account | null> {
   if (await erasurePending()) throw new Error('Erasing local account');
   const pending = await Local.read<PendingTransfer | null>(K.pendingTransfer, null);
   if (!pending) throw new Error('No transfer in progress.');
@@ -1473,8 +1593,8 @@ export async function completeReceivingTransfer(): Promise<Account | null> {
 }
 
 /** New phone: gives up waiting. The generated keys are simply replaced by the next attempt. */
-export async function cancelReceivingTransfer(): Promise<void> {
-  await Local.write(K.pendingTransfer, null);
+export function cancelReceivingTransfer(): Promise<void> {
+  return enqueue(() => Local.write(K.pendingTransfer, null));
 }
 
 export type TransferStep = 'locking' | 'fetching' | 'approving';
@@ -1592,6 +1712,7 @@ export function forgetMovedAccount(): Promise<void> {
       if (phase === null) await Store.saveValue(K.erasure, 'keys');
       const contacts = await loadContacts();
       const counters = await Local.read<Counters>(K.counters, { ec: 2 + ONE_TIME_TARGET, kem: 2 + ONE_TIME_TARGET });
+      await Store.deleteValue(K.invitation);
       await Store.deleteValue(K.identity);
       await Store.deleteValue(K.signed(1));
       await Store.deleteValue(K.kem(1));

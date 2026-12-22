@@ -97,10 +97,11 @@ export function textOutbox(ports: Ports) {
       if (keyed) await api.sendEnvelope(token, envelope, { id: item.operationId ?? id, createdAt });
       else await api.sendEnvelope(token, envelope);
     } catch (error) {
-      if (api.hasCode(error, api.TRANSFER_IN_PROGRESS)) {
+      if (api.hasCode(error, api.TRANSFER_IN_PROGRESS) || api.hasCode(error, 'ACCOUNT_INACTIVE')) {
         // Only a definite first-attempt rejection proves no enqueue; a later
         // lock must not erase uncertainty about an earlier accepted request.
         if (!uncertain) await put(self, item);
+        if (api.hasCode(error, 'ACCOUNT_INACTIVE')) throw error;
         return;
       }
       if (api.hasCode(error, api.IDENTITY_CHANGED)) {
@@ -151,7 +152,9 @@ export function textOutbox(ports: Ports) {
         // Rejecting one POST must not starve unrelated peers or inbox fetch.
         // All commit records were drained by the exclusive() barrier.
         if (item.manualOnly || item.state.phase === 'denied') continue; // only a user action resumes it
-        await retry(self, item.envelope.recipientUserId, item.id).catch(() => undefined);
+        await retry(self, item.envelope.recipientUserId, item.id).catch(error => {
+          if (api.hasCode(error, 'ACCOUNT_INACTIVE')) throw error;
+        });
       }
     },
     async invalidate(self: string, peer: string, definitelyRejectedId?: string) {

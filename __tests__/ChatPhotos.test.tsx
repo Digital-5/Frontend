@@ -3,7 +3,8 @@ import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import AppShell from '../src/views/AppShell';
 import * as Messenger from '../src/service/Messenger';
 import { pickChatPhoto, PhotoAccessError } from '../src/views/photoPicker';
-import { Alert, Platform } from 'react-native';
+import { Alert, AppState, Platform, type AppStateStatus } from 'react-native';
+import { accountInactive, ApiError, setRelayAccess, type AccountAccess } from '../src/service/api';
 import { loadThemePreference } from '../src/service/config';
 import { palettes } from '../src/theme/lucidColors';
 import { formatMessageTime } from '../src/views/messageMeta';
@@ -19,11 +20,15 @@ jest.mock('../src/views/SettingsView', () => () => null);
 jest.mock('../src/service/config', () => ({ loadApiUrl: async () => {}, loadThemePreference: jest.fn(), POLL_INTERVAL_MS: 60000 }));
 jest.mock('../src/service/Messenger', () => ({
   resumeAccountErasure: jest.fn(), getAccount: jest.fn(), getContacts: jest.fn(),
+  getPendingUsername: jest.fn(), retryRegistration: jest.fn(), refreshAccess: jest.fn(), claimInvite: jest.fn(),
+  SignupServerChanged: class extends Error {},
   getProfile: async () => ({ displayName: '', status: '' }), getOwnSafetyNumber: async () => '11111 22222',
-  pollMessages: jest.fn(), replenishPreKeys: async () => {}, markRead: async () => {}, subscribe: jest.fn(),
+  pollMessages: jest.fn(), replenishPreKeys: jest.fn(), markRead: async () => {}, subscribe: jest.fn(),
   getMessages: jest.fn(), sendPhoto: jest.fn(), getPhotoData: jest.fn(), retryMessage: jest.fn(), sendText: jest.fn(),
 }));
 
+const verified: AccountAccess = { status: 1, mode: 'ENFORCED', canUseApp: true, canInvite: true, canClaimInvite: false };
+const suspended: AccountAccess = { ...verified, status: 3, canUseApp: false, canInvite: false };
 let notify: () => void;
 const choose = () => screen.getByLabelText('Choose a photo');
 const tap = (element: ReturnType<typeof choose>) => act(async () => { fireEvent.press(element); });
@@ -36,10 +41,87 @@ beforeEach(() => {
   jest.mocked(loadThemePreference).mockResolvedValue('dark');
   jest.mocked(Messenger.resumeAccountErasure).mockResolvedValue(undefined);
   jest.mocked(Messenger.getAccount).mockResolvedValue({ userId: 'me', username: 'self' });
+  jest.mocked(Messenger.refreshAccess).mockResolvedValue(verified);
+  jest.mocked(Messenger.replenishPreKeys).mockResolvedValue(undefined);
   jest.mocked(Messenger.getContacts).mockResolvedValue([{ userId: 'peer', name: 'Friend', updatedAt: 0, lastMessage: '', unread: 0 }]);
   jest.mocked(Messenger.pollMessages).mockResolvedValue(0);
   jest.mocked(Messenger.subscribe).mockImplementation(listener => { notify = listener; return () => {}; });
   jest.mocked(Messenger.getMessages).mockResolvedValue([]);
+});
+afterEach(() => {
+  setRelayAccess(true);
+  jest.restoreAllMocks();
+});
+
+function foregroundEvent() {
+  let change!: (status: AppStateStatus) => void;
+  jest.spyOn(AppState, 'addEventListener').mockImplementation((event, listener) => {
+    if (event === 'change') change = listener;
+    return { remove: jest.fn() };
+  });
+  return () => act(async () => change('active'));
+}
+
+test('a pending signup can retry after a restart and must pass access before polling', async () => {
+  jest.mocked(Messenger.getAccount).mockResolvedValueOnce(null);
+  jest.mocked(Messenger.getPendingUsername).mockResolvedValueOnce('reader');
+  jest.mocked(Messenger.retryRegistration).mockResolvedValueOnce({ userId: 'self', username: 'reader' });
+  jest.mocked(Messenger.refreshAccess).mockRejectedValueOnce(new Error('offline'));
+  render(<AppShell />);
+  await tap(await screen.findByText('Retry signup'));
+  expect(Messenger.retryRegistration).toHaveBeenCalledTimes(1);
+  expect(screen.getByText('Could not check access')).toBeTruthy();
+  expect(Messenger.pollMessages).not.toHaveBeenCalled();
+  expect(Messenger.replenishPreKeys).not.toHaveBeenCalled();
+  await tap(screen.getByText('Check again'));
+  expect(screen.getByText('Open chat')).toBeTruthy();
+  expect(Messenger.pollMessages).toHaveBeenCalledTimes(1);
+});
+
+test('grace can be dismissed, but expiry requires activating the same account before polling resumes', async () => {
+  const foreground = foregroundEvent();
+  const grace: AccountAccess = { status: 0, mode: 'GRACE', canUseApp: true, canClaimInvite: true, canInvite: false };
+  jest.mocked(Messenger.refreshAccess).mockResolvedValueOnce(grace)
+    .mockResolvedValueOnce({ ...grace, mode: 'ENFORCED', canUseApp: false });
+  const code = 'Z'.repeat(43);
+  jest.mocked(Messenger.claimInvite).mockRejectedValueOnce(new ApiError(400, code, { code: 'INVITE_INVALID' }))
+    .mockResolvedValueOnce(verified);
+  render(<AppShell />);
+  await tap(await screen.findByText('Continue'));
+  expect(screen.getByText('Open chat')).toBeTruthy();
+  await foreground();
+  expect(screen.getByText('Signed in as @self')).toBeTruthy();
+  expect(screen.queryByText('Continue')).toBeNull();
+  jest.mocked(Messenger.pollMessages).mockClear();
+  fireEvent.changeText(screen.getByLabelText('Invite code'), code);
+  await tap(screen.getByText('Activate account'));
+  expect(screen.getByText('This code is invalid or has expired. Ask for a new one.')).toBeTruthy();
+  expect(screen.queryByText(code)).toBeNull();
+  expect(Messenger.pollMessages).not.toHaveBeenCalled();
+  await tap(screen.getByText('Activate account'));
+  expect(Messenger.claimInvite).toHaveBeenLastCalledWith(code);
+  expect(screen.getByText('Open chat')).toBeTruthy();
+  expect(Messenger.pollMessages).toHaveBeenCalledTimes(1);
+});
+
+test('a denial supersedes an older foreground check and suspension does not erase the phone', async () => {
+  const foreground = foregroundEvent();
+  render(<AppShell />);
+  await screen.findByText('Open chat');
+  let finish!: (access: AccountAccess) => void;
+  jest.mocked(Messenger.refreshAccess).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(suspended);
+  await foreground();
+  await act(async () => { accountInactive(); });
+  await act(async () => finish(verified));
+  expect(screen.getByText('Account suspended')).toBeTruthy();
+  expect(screen.queryByText('Open chat')).toBeNull();
+  expect(Messenger.pollMessages).toHaveBeenCalledTimes(1);
+  expect(Messenger.replenishPreKeys).toHaveBeenCalledTimes(1);
+  expect(Alert.alert).not.toHaveBeenCalled();
+  await tap(screen.getByText('Check again'));
+  expect(screen.getByText('Open chat')).toBeTruthy();
+  expect(Messenger.replenishPreKeys).toHaveBeenCalledTimes(2);
 });
 
 test('startup does not read chats or poll while account cleanup is incomplete', async () => {

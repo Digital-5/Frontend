@@ -1,5 +1,5 @@
 import type { FetchRequestInit } from 'expo/fetch';
-import { ApiError, IDENTITY_CHANGED } from './api';
+import { accountInactive, ApiError, IDENTITY_CHANGED, requireRelayAccess } from './api';
 import { getApiUrl } from './config';
 
 export type PhotoStatus = {
@@ -13,6 +13,7 @@ type PhotoRequest = Pick<FetchRequestInit, 'method' | 'body'> & { headers?: Reco
 async function request<T>(
   token: string, path: string, options: PhotoRequest, read: (response: Response) => T | Promise<T>,
 ): Promise<T> {
+  requireRelayAccess();
   const controller = new AbortController();
   const init = {
     ...options,
@@ -27,12 +28,15 @@ async function request<T>(
     if (controller.signal.aborted) throw new ApiError(0, 'Photo request timed out');
     if (!response.ok) {
       let code: string | undefined;
-      if (response.status === 409) {
+      if (response.status === 409 || response.status === 403) {
         try {
           const body = await readBounded(response, 4096);
-          if (JSON.parse(new TextDecoder().decode(body)).code === IDENTITY_CHANGED) code = IDENTITY_CHANGED;
+          const reason = JSON.parse(new TextDecoder().decode(body)).code;
+          if (response.status === 409 && reason === IDENTITY_CHANGED) code = IDENTITY_CHANGED;
+          if (response.status === 403 && reason === 'ACCOUNT_INACTIVE') code = reason;
         } catch { /* Unrecognized error body: never display it. */ }
       }
+      if (code === 'ACCOUNT_INACTIVE') throw accountInactive();
       throw new ApiError(response.status, `HTTP ${response.status}`, { code });
     }
     return read(response);

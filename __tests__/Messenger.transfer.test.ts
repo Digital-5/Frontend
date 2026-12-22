@@ -40,7 +40,7 @@ jest.mock('../src/service/api', () => {
   };
 });
 jest.mock('../src/service/StoreKeys', () => ({ getValue: jest.fn(), saveValue: jest.fn(), deleteValue: jest.fn() }));
-jest.mock('../src/service/config', () => ({ DEVICE_ID: 1 }));
+jest.mock('../src/service/config', () => ({ DEVICE_ID: 1, getApiUrl: () => 'https://example.test/api/v1' }));
 
 const localValues = (Local as unknown as { values: Map<string, unknown> }).values;
 // A real EncodeEC identity key from the protocol library (33 bytes: base64 without padding).
@@ -208,6 +208,10 @@ describe('old phone', () => {
   });
 
   test('notices when the new phone took over, or when the approval expired', async () => {
+    jest.mocked(api.accountStatus).mockResolvedValueOnce(3);
+    await expect(Messenger.transferState(Date.now() + 60_000)).resolves.toBe('waiting');
+    jest.mocked(api.accountStatus).mockRejectedValueOnce(new api.ApiError(403, 'inactive', { code: 'ACCOUNT_INACTIVE' }));
+    await expect(Messenger.transferState(Date.now() + 60_000)).rejects.toMatchObject({ code: 'ACCOUNT_INACTIVE' });
     jest.mocked(api.accountStatus).mockResolvedValueOnce(0);
     await expect(Messenger.transferState(Date.now() + 60_000)).resolves.toBe('waiting');
     jest.mocked(api.accountStatus).mockResolvedValueOnce(0);
@@ -227,6 +231,7 @@ describe('old phone', () => {
     store.set('opk_3', 'k');
     store.set('kem_3', 'k');
     store.set('spk_1', 'k');
+    store.set('invitation', 'local invitation');
 
     await Messenger.forgetMovedAccount();
 
@@ -250,11 +255,12 @@ test("shows this phone's own safety number, computed from its identity key", asy
 describe('two accounts on the same phone without restarting', () => {
   const peer = 'shared-peer';
   const key = `chat_${peer}`;
+  const secondCode = 'b'.repeat(43);
   let account: Messenger.Account;
   beforeEach(async () => {
     useStore([]);
     jest.mocked(api.register).mockReset().mockResolvedValueOnce('account-a').mockResolvedValueOnce('account-b');
-    account = await Messenger.register('first');
+    account = await Messenger.register('first', 'a'.repeat(43));
   });
 
   afterEach(() => Messenger.forgetMovedAccount());
@@ -265,10 +271,10 @@ describe('two accounts on the same phone without restarting', () => {
     expect(Store.deleteValue).not.toHaveBeenCalled();
     expect(Local.wipe).not.toHaveBeenCalled();
     await expect(Messenger.getAccount()).resolves.toBeNull();
-    await expect(Messenger.register('second')).rejects.toThrow(/erasing/i);
+    await expect(Messenger.register('second', secondCode)).rejects.toThrow(/erasing/i);
     await Promise.all([Messenger.forgetMovedAccount(), Messenger.forgetMovedAccount()]);
     expect(Local.wipe).toHaveBeenCalledTimes(1);
-    await expect(Messenger.register('second')).resolves.toMatchObject({ userId: 'account-b' });
+    await expect(Messenger.register('second', secondCode)).resolves.toMatchObject({ userId: 'account-b' });
   });
 
   test('a late prekey refill cannot write the previous account’s keys after a move', async () => {
@@ -279,7 +285,7 @@ describe('two accounts on the same phone without restarting', () => {
     const refill = Messenger.replenishPreKeys();
     await started;
     await Messenger.forgetMovedAccount();
-    await Messenger.register('second');
+    await Messenger.register('second', secondCode);
     finish({ oneTimePreKeys: 0, oneTimeKemPreKeys: 0 });
     await expect(refill).rejects.toThrow('Account no longer active');
     expect(api.uploadOneTimes).not.toHaveBeenCalled();
@@ -290,7 +296,7 @@ describe('two accounts on the same phone without restarting', () => {
     await Local.write(key, [row]);
     expect(await Messenger.getMessages(peer)).toEqual([row]); // warm the confirmed cache
     await Messenger.forgetMovedAccount();
-    await Messenger.register('second');
+    await Messenger.register('second', secondCode);
 
     const own = { ...row, id: 'b', text: 'second account' };
     await Local.write(key, [{ ...own, pending: true }]);
@@ -319,7 +325,7 @@ describe('two accounts on the same phone without restarting', () => {
     const poll = Messenger.pollMessages();
     await started;
     await Messenger.forgetMovedAccount();
-    await Messenger.register('second');
+    await Messenger.register('second', secondCode);
     jest.mocked(call).mockImplementation((async (op: string) => {
       if (op === 'inspect') return { initial: true };
       if (op === 'respond') return { session: 'fixture', fingerprint: 'fp', text: 'first account' };
@@ -346,7 +352,7 @@ describe('two accounts on the same phone without restarting', () => {
     const erase = Messenger.forgetMovedAccount();
     await new Promise(r => setTimeout(r, 0)); // let erasure proceed up to any pending-write barrier
     release(); await erase;
-    await Messenger.register('second');
+    await Messenger.register('second', secondCode);
     await sends;
     expect(localValues.has(key)).toBe(false);
     expect(await Messenger.getMessages(peer)).toEqual([]);

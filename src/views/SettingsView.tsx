@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Alert, AppState, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { Alert, AppState, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
 import { palettes, type ThemePreference } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
@@ -10,8 +9,12 @@ import { getAppStats } from '../service/AppStats';
 import { DEFAULT_API_URL, getApiUrl, setApiUrl } from '../service/config';
 import { errorText } from '../service/errorDetails';
 import { clearCrashReport, loadCrashReport } from '../service/crashLog';
+import ActionButton, { ActionRow } from '../components/ActionButton';
 import ErrorDetails from '../components/ErrorDetails';
+import Icon from '../components/Icon';
 import InboxProtection, { type InboxActions } from '../components/InboxProtection';
+import Invitations, { type InvitationActions } from '../components/Invitations';
+import ScreenHeader from '../components/ScreenHeader';
 import type { Account } from '../service/Messenger';
 
 type Props = {
@@ -23,6 +26,10 @@ type Props = {
   themePreference: ThemePreference;
   onChangeTheme: (preference: ThemePreference) => Promise<void>;
   onBack: () => void;
+  invitationActions?: InvitationActions;
+  onActivateAccount?: () => void;
+  isRestricted?: boolean;
+  onServerChange?: () => void;
   notifications?: { enabled: boolean; error: string; onEnable: () => Promise<void> };
 };
 
@@ -79,23 +86,24 @@ function ServerStatus({ baseUrl }: { baseUrl: string }) {
           {!!result.details && <ErrorDetails source="server" details={result.details} />}
         </>
       )}
-      <TouchableOpacity
-        accessibilityRole="button"
-        disabled={checking}
-        onPress={() => setRefresh((value) => value + 1)}
-        style={[styles.secondaryBtn, styles.rowGap]}
-      >
-        <Text style={styles.secondaryText}>{checking ? 'Checking now…' : 'Check now'}</Text>
-      </TouchableOpacity>
+      <View style={styles.rowGap}>
+        <ActionButton variant="secondary" busy={checking} label={checking ? 'Checking now…' : 'Check now'}
+          onPress={() => setRefresh(value => value + 1)} />
+      </View>
     </View>
   );
 }
 
-export default function SettingsView({ account, inboxActions, lastError, onClearError, onError, themePreference, onChangeTheme, onBack, notifications }: Props) {
+export default function SettingsView({
+  account, inboxActions, lastError, onClearError, onError, themePreference, onChangeTheme, onBack,
+  notifications, invitationActions, onActivateAccount, isRestricted, onServerChange,
+}: Props) {
   const mode = useTheme();
   const colors = palettes[mode];
   const styles = useStyles();
   const insets = useSafeAreaInsets();
+  const { width, fontScale = 1 } = useWindowDimensions();
+  const stackOptions = width - 72 < 3 * 76 * Math.max(fontScale, 1) + 16;
   const [baseUrl, setBaseUrl] = useState(getApiUrl);
   const [url, setUrl] = useState(baseUrl);
   const [saved, setSaved] = useState(false);
@@ -104,6 +112,8 @@ export default function SettingsView({ account, inboxActions, lastError, onClear
   const [enabling, setEnabling] = useState(false);
   const [crashReport, setCrashReport] = useState('');
   const { appVersion, appBuildNumber, appId } = getAppStats();
+  const hasServerAccess = !!account && !isRestricted && !savingUrl;
+  const invitations = hasServerAccess && !onActivateAccount ? invitationActions : undefined;
 
   useEffect(() => {
     loadCrashReport().then(setCrashReport).catch((e: unknown) => onError('Load crash report', e));
@@ -118,6 +128,7 @@ export default function SettingsView({ account, inboxActions, lastError, onClear
       setBaseUrl(applied);
       setUrl(applied);
       setSaved(true);
+      if (applied !== baseUrl) onServerChange?.();
     } catch (e) {
       onError('Save server URL', e);
       Alert.alert('Could not save server URL', errorText(e));
@@ -141,12 +152,7 @@ export default function SettingsView({ account, inboxActions, lastError, onClear
 
   return (
     <View style={styles.container}>
-      <View style={[styles.header, { paddingTop: insets.top + 8 }]}>
-        <TouchableOpacity accessibilityLabel="Back" accessibilityRole="button" onPress={onBack} style={styles.backBtn} activeOpacity={0.7}>
-          <Ionicons name="arrow-back" size={24} color={colors.onSurface} />
-        </TouchableOpacity>
-        <Text style={styles.title}>Settings</Text>
-      </View>
+      <ScreenHeader title="Settings" onBack={onBack} />
 
       <ScrollView
         keyboardShouldPersistTaps="handled"
@@ -155,11 +161,12 @@ export default function SettingsView({ account, inboxActions, lastError, onClear
         <Text style={styles.sectionLabel}>Appearance</Text>
         <View style={styles.card}>
           <Text style={styles.rowLabel}>Color mode</Text>
-          <View style={styles.buttonRow}>
+          <View style={[styles.options, stackOptions && styles.stackedOptions]}>
             {(['system', 'light', 'dark'] as const).map((option) => (
               <TouchableOpacity
                 key={option}
                 accessibilityRole="radio"
+                aria-checked={themePreference === option}
                 accessibilityState={{ checked: themePreference === option, disabled: savingTheme }}
                 disabled={savingTheme}
                 style={[styles.themeOption, themePreference === option ? styles.themeOptionActive : styles.themeOptionInactive]}
@@ -169,7 +176,7 @@ export default function SettingsView({ account, inboxActions, lastError, onClear
                   numberOfLines={1}
                   adjustsFontSizeToFit
                   minimumFontScale={0.85}
-                  style={themePreference === option ? styles.primaryText : styles.secondaryText}
+                  style={themePreference === option ? styles.selectedOptionText : styles.optionText}
                 >
                   {THEME_LABELS[option]}
                 </Text>
@@ -187,11 +194,31 @@ export default function SettingsView({ account, inboxActions, lastError, onClear
             <View style={styles.card}>
               <Text style={styles.rowLabel}>Username</Text>
               <Text selectable style={styles.rowValue}>{account.username}</Text>
+              {invitations && (
+                <View accessible accessibilityLabel="Verified account" style={styles.verified}>
+                  <Icon name="checkmark-single" size={17} color={colors.tertiaryText} />
+                  <Text style={styles.verifiedText}>Verified account</Text>
+                </View>
+              )}
+              {onActivateAccount && (
+                <View style={styles.activation}>
+                  <Text style={styles.rowValueSmall}>Activate your account with an invite code to keep using D5.</Text>
+                  <ActionButton label="Activate account" disabled={savingUrl} onPress={onActivateAccount} />
+                </View>
+              )}
             </View>
+            {invitations && (
+              <>
+                <Text style={styles.sectionLabel}>Invitations</Text>
+                <View style={styles.card}>
+                  <Invitations key={`${baseUrl}:${account.userId}`} actions={invitations} />
+                </View>
+              </>
+            )}
           </>
         )}
 
-        {account && !savingUrl && (
+        {hasServerAccess && (
           <>
             <Text style={styles.sectionLabel}>Inbox protection</Text>
             <View style={styles.card}>
@@ -200,7 +227,7 @@ export default function SettingsView({ account, inboxActions, lastError, onClear
           </>
         )}
 
-        {notifications && (
+        {notifications && hasServerAccess && (
           <>
             <Text style={styles.sectionLabel}>Notifications</Text>
             <View style={styles.card}>
@@ -208,20 +235,21 @@ export default function SettingsView({ account, inboxActions, lastError, onClear
               {notifications.enabled && !notifications.error ? (
                 <Text style={[styles.rowLabel, styles.rowGap]}>Enabled on this device</Text>
               ) : (
-                <TouchableOpacity
-                  style={[styles.secondaryBtn, styles.rowGap]}
-                  disabled={enabling}
-                  onPress={async () => {
-                    setEnabling(true);
-                    try {
-                      await notifications.onEnable();
-                    } finally {
-                      setEnabling(false);
-                    }
-                  }}
-                >
-                  <Text style={styles.secondaryText}>{enabling ? 'Enabling...' : 'Enable notifications'}</Text>
-                </TouchableOpacity>
+                <View style={styles.rowGap}>
+                  <ActionButton
+                    label={enabling ? 'Enabling…' : 'Enable notifications'}
+                    variant="secondary"
+                    busy={enabling}
+                    onPress={async () => {
+                      setEnabling(true);
+                      try {
+                        await notifications.onEnable();
+                      } finally {
+                        setEnabling(false);
+                      }
+                    }}
+                  />
+                </View>
               )}
               {!!notifications.error && <Text style={[styles.rowValueSmall, styles.error]}>{notifications.error}</Text>}
             </View>
@@ -233,6 +261,7 @@ export default function SettingsView({ account, inboxActions, lastError, onClear
           <Text style={styles.rowLabel}>Backend base URL</Text>
           <TextInput
             keyboardAppearance={mode}
+            accessibilityLabel="Backend base URL"
             style={styles.input}
             value={url}
             onChangeText={(value) => { setUrl(value); setSaved(false); }}
@@ -243,13 +272,11 @@ export default function SettingsView({ account, inboxActions, lastError, onClear
             placeholder={DEFAULT_API_URL}
             placeholderTextColor={colors.onSurfaceVariant}
           />
-          <View style={styles.buttonRow}>
-            <TouchableOpacity style={styles.primaryBtn} disabled={savingUrl} onPress={() => void save(url)} activeOpacity={0.85}>
-              <Text style={styles.primaryText}>{savingUrl ? 'Saving…' : saved ? 'Saved ✓' : 'Save'}</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.secondaryBtn} disabled={savingUrl} onPress={() => void save('')} activeOpacity={0.85}>
-              <Text style={styles.secondaryText}>Reset</Text>
-            </TouchableOpacity>
+          <View style={styles.rowGap}>
+            <ActionRow>
+              <ActionButton label={savingUrl ? 'Saving…' : saved ? 'Saved ✓' : 'Save'} busy={savingUrl} onPress={() => void save(url)} />
+              <ActionButton label="Reset" variant="secondary" disabled={savingUrl} onPress={() => void save('')} />
+            </ActionRow>
           </View>
           <Text style={styles.hint}>Default: {DEFAULT_API_URL}</Text>
         </View>
@@ -267,21 +294,19 @@ export default function SettingsView({ account, inboxActions, lastError, onClear
           <Text style={styles.rowLabel}>Last app error (this session)</Text>
           {lastError ? <ErrorDetails details={lastError} onError={onError} /> : <Text style={styles.rowValueSmall}>None</Text>}
           {!!lastError && (
-            <TouchableOpacity onPress={onClearError} style={styles.rowGap}>
-              <Text style={styles.link}>Clear</Text>
-            </TouchableOpacity>
+            <ActionButton label="Clear" accessibilityLabel="Clear app error" variant="link" onPress={onClearError} />
           )}
         </View>
         <View style={styles.card}>
           <Text style={styles.rowLabel}>Last crash (previous runs)</Text>
           {crashReport ? <ErrorDetails source="crash" details={crashReport} onError={onError} /> : <Text style={styles.rowValueSmall}>None</Text>}
           {!!crashReport && (
-            <TouchableOpacity
+            <ActionButton
+              label="Clear"
+              accessibilityLabel="Clear crash report"
+              variant="link"
               onPress={() => clearCrashReport().then(() => setCrashReport('')).catch((e: unknown) => onError('Clear crash report', e))}
-              style={styles.rowGap}
-            >
-              <Text style={styles.link}>Clear</Text>
-            </TouchableOpacity>
+            />
           )}
         </View>
       </ScrollView>
@@ -293,9 +318,6 @@ const THEME_LABELS: Record<ThemePreference, string> = { system: 'System', light:
 
 const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   container: { flex: 1, backgroundColor: LucidColors.surface },
-  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingBottom: 12, gap: 8 },
-  backBtn: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
-  title: { fontSize: 24, fontFamily: LucidFonts.manropeSemiBold, color: LucidColors.onSurface },
   content: { paddingHorizontal: 20, gap: 8 },
   sectionLabel: {
     fontSize: 12,
@@ -312,10 +334,14 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   rowGap: { marginTop: 12 },
   rowValue: { fontSize: 16, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurface, marginTop: 2 },
   rowValueSmall: { fontSize: 13, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurface, marginTop: 2 },
+  verified: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8 },
+  verifiedText: { flexShrink: 1, fontSize: 13, fontFamily: LucidFonts.interMedium, color: LucidColors.tertiaryText },
+  activation: { gap: 12, marginTop: 12 },
   error: { color: LucidColors.errorText },
   input: {
     backgroundColor: LucidColors.surfaceContainerHigh,
-    borderRadius: 12,
+    borderRadius: 14,
+    minHeight: 48,
     paddingHorizontal: 14,
     paddingVertical: 12,
     marginTop: 8,
@@ -323,20 +349,14 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     fontFamily: LucidFonts.interRegular,
     color: LucidColors.onSurface,
   },
-  buttonRow: { flexDirection: 'row', gap: 10, marginTop: 12 },
-  primaryBtn: {
-    flex: 1,
-    backgroundColor: LucidColors.primaryDim,
-    borderRadius: 12,
-    paddingVertical: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  primaryText: { color: LucidColors.onAction, fontFamily: LucidFonts.interSemiBold, fontSize: 14 },
+  options: { flexDirection: 'row', gap: 8, marginTop: 12 },
+  stackedOptions: { flexDirection: 'column' },
+  selectedOptionText: { color: LucidColors.onAction, fontFamily: LucidFonts.interSemiBold, fontSize: 14 },
   themeOption: {
     flex: 1,
     minWidth: 0,
-    borderRadius: 12,
+    minHeight: 48,
+    borderRadius: 14,
     paddingVertical: 12,
     paddingHorizontal: 8,
     alignItems: 'center',
@@ -344,15 +364,6 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   },
   themeOptionActive: { backgroundColor: LucidColors.primaryDim },
   themeOptionInactive: { backgroundColor: LucidColors.surfaceContainerHigh },
-  secondaryBtn: {
-    borderRadius: 12,
-    paddingVertical: 12,
-    paddingHorizontal: 20,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: LucidColors.surfaceContainerHigh,
-  },
-  secondaryText: { color: LucidColors.onSurface, fontFamily: LucidFonts.interSemiBold, fontSize: 14 },
+  optionText: { color: LucidColors.onSurface, fontFamily: LucidFonts.interSemiBold, fontSize: 14 },
   hint: { fontSize: 11, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant, marginTop: 10 },
-  link: { color: LucidColors.primary, fontFamily: LucidFonts.interMedium, fontSize: 13 },
 }));

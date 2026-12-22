@@ -1,6 +1,37 @@
 # D5 Frontend
 
-Ein modernes **React Native** Projekt mit **Expo** für iOS, Android und Web.
+D5 ist ein Ende-zu-Ende-verschlüsselter Messenger für Android und iOS mit React Native und Expo. Im Browser kannst du die Startseite und die Einstellungen ohne Anmeldung ausprobieren.
+
+## Konto und Einladungen
+
+Verwende ein Backend mit Migration **V14**. Einladungen sind einmal verwendbare
+Codes, keine Links. Es gibt keine Weiterleitung über eine Website.
+
+1. **Erstes Konto:** Bei einer neuen Installation gibt der Betreiber den
+   15 Minuten gültigen Startcode aus der privaten Setup-Konsole weiter.
+   Das erste Konto hat dieselben Rechte wie alle anderen Mitglieder.
+2. **Sign Up:** Benutzernamen wählen, den vollständigen Code unter **Invite code**
+   einfügen und **Create account** antippen. **Paste** liest die Zwischenablage
+   nur auf Anforderung und löst keine Registrierung aus. Groß- und Kleinschreibung,
+   `-` und `_` müssen erhalten bleiben.
+3. **Weitere Mitglieder:** Unter **Settings → Invitations → Create invite code**
+   erzeugst du einen sieben Tage gültigen Code. **Copy code** und **Share code**
+   geben nur den Code weiter. **Cancel invitation** widerruft die letzte auf
+   diesem Gerät gespeicherte Einladung. Ein neuer Code macht den alten nicht
+   ungültig. Es gibt weder eine Liste eingeladener Personen noch eine Meldung
+   über die Einlösung. Auch Kontakte und Zustellrechte bleiben unverändert.
+
+**Unterbrochene Registrierung:** Mit **Retry signup** auf demselben Gerät und
+Server fortsetzen. Die App speichert den Versuch vor dem ersten Senden geschützt
+und verwendet dieselbe Registrierungs-ID, denselben Code und dasselbe Schlüsselpaar
+mit dem ursprünglichen öffentlichen Schlüsselpaket. Erst nach dem Speichern der
+Konto-ID entfernt sie den Versuch. Bei einem ungültigen Code einen neuen anfordern.
+
+**Bestehendes Konto:** Berechtigte Bestandskonten können nach der Umstellung
+sieben Tage weiterarbeiten. **Activate account** funktioniert auch danach mit
+einem Mitgliedscode, ohne Chats, Konto-ID oder Schlüssel zu ersetzen. Bei einer
+Sperre pausiert die App die Zustellung, ohne lokale Daten zu löschen.
+**Move from my old phone** überträgt ein aktives Konto ohne Einladung.
 
 ## Einstellungen und Entwicklerdiagnose
 
@@ -34,7 +65,7 @@ Ein modernes **React Native** Projekt mit **Expo** für iOS, Android und Web.
 ## Messaging and Firebase notifications (Android)
 
 Build the sibling `SignalProtocolReactLib` (`npm ci`, then `npm run build`) and run the
-updated Backend. In the app, create a username, tap **New chat**, and enter the
+updated Backend. Sign up with a username and an invite code, tap **New chat**, and enter the
 other person's exact username. The pencil in a chat changes the contact's name
 only on your device.
 
@@ -83,7 +114,7 @@ Backend as usual. Push delivery is best effort; messaging also works without it.
 
 ### Inbox protection and retries
 
-Deploy the matching backend through migration V13 on every relay instance first. In **Settings**, **Enable inbox protection** allows only approved senders to deliver new texts and photos. This is one-way and cannot be switched off. Opening a chat grants nothing. Use **Request permission to send** in a contact’s profile. The recipient can accept, decline or block in Settings. **Accept** applies only to the request shown. If it changed, refresh the list and decide again. **Allow delivery** in a profile is a separate grant.
+Deploy the matching backend through migration V14 on every relay instance first. In **Settings**, **Enable inbox protection** allows only approved senders to deliver new texts and photos. This is one-way and cannot be switched off. Opening a chat grants nothing. Use **Request permission to send** in a contact’s profile. The recipient can accept, decline or block in Settings. **Accept** applies only to the request shown. If it changed, refresh the list and decide again. **Allow delivery** in a profile is a separate grant.
 
 After approval or a temporary first-contact failure, tap the failed text to retry. The 24-hour retry window begins when D5 prepares an encrypted envelope, not when you wrote the draft. For **Inbox full**, wait for the recipient to free space, then tap to retry. D5 keeps the original encrypted bytes, ID and timestamp. Only a matching 201 envelope confirms sending. **Delivery uncertain** is not proof of failure: use the retry action if offered rather than sending a new copy.
 

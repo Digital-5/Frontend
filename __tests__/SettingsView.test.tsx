@@ -1,6 +1,9 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import { StyleSheet } from 'react-native';
+import { Share, StyleSheet } from 'react-native';
+import * as Clipboard from 'expo-clipboard';
 import InboxProtection from '../src/components/InboxProtection';
+import { ApiError } from '../src/service/api';
+import { setApiUrl } from '../src/service/config';
 import SettingsView from '../src/views/SettingsView';
 import type { ThemePreference } from '../src/theme/lucidColors';
 import { ThemeContext } from '../src/theme/useTheme';
@@ -11,6 +14,8 @@ jest.mock('react-native', () => ({
   TextInput: 'TextInput',
   ScrollView: 'ScrollView',
   TouchableOpacity: 'TouchableOpacity',
+  ActivityIndicator: 'ActivityIndicator',
+  Share: { share: jest.fn(async () => ({ action: 'sharedAction' })) },
   Alert: { alert: jest.fn() },
   AppState: {
     currentState: 'active',
@@ -32,7 +37,10 @@ jest.mock('react-native-safe-area-context', () => ({
   useSafeAreaInsets: () => ({ top: 24, bottom: 24, left: 0, right: 0 }),
 }));
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
+jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
+jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(async () => true) }));
 jest.mock('../src/service/api', () => ({
+  ...jest.requireActual('../src/service/api'),
   checkServer: jest.fn(async () => ({
     state: 'Reachable',
     durationMs: 12,
@@ -79,6 +87,182 @@ test('large inbox actions use the first available width and reflow without reloa
   expect(onReadRequests).toHaveBeenCalledTimes(1);
 });
 
+describe('SettingsView account access', () => {
+  beforeEach(() => { jest.clearAllMocks(); });
+  afterEach(() => { jest.useRealTimers(); });
+
+  function invitationSettings() {
+    const invite = { inviteCode: 'example-invite-code-1234567890_ABCDEFGHIJKLM', expiresAt: Date.now() + 60_000, privateField: 'not-for-display' };
+    const actions = {
+      onLoad: jest.fn(async (): Promise<typeof invite | null> => null),
+      onCreate: jest.fn(async () => invite),
+      onCancel: jest.fn(async () => {}),
+    };
+    const props = {
+      account: { userId: 'test-account', username: 'reader' },
+      inboxActions: {
+        onReadProtection: jest.fn(async () => true), onReadRequests: jest.fn(async () => []),
+        onEnableProtection: jest.fn(), onAccept: jest.fn(), onDecline: jest.fn(), onBlock: jest.fn(),
+      },
+      lastError: '', onClearError: jest.fn(), onError: jest.fn(), onBack: jest.fn(),
+      themePreference: 'dark' as const, onChangeTheme: jest.fn(),
+      notifications: { enabled: true, error: '', onEnable: jest.fn() },
+      invitationActions: actions, onServerChange: jest.fn(),
+    };
+    return { invite, actions, props };
+  }
+
+  const press = (label: string) => act(async () => { fireEvent.press(screen.getByLabelText(label)); });
+
+  describe('Invitations', () => {
+    it('exposes only the full code, on explicit copy or share, and removes it after cancellation', async () => {
+      const { invite, actions, props } = invitationSettings();
+      render(<SettingsView {...props} />);
+      await screen.findByLabelText('Create invite code');
+      expect(screen.getByText('Verified account')).toBeTruthy();
+      expect(actions.onCreate).not.toHaveBeenCalled();
+      await press('Create invite code');
+      const code = screen.getByText(invite.inviteCode);
+      expect(code.props.selectable).toBe(true);
+      expect(code.props.numberOfLines).toBeUndefined();
+      expect(screen.getByText(`Expires ${new Date(invite.expiresAt).toLocaleString()}`)).toBeTruthy();
+      expect(screen.queryByText(invite.privateField)).toBeNull();
+      expect(Clipboard.setStringAsync).not.toHaveBeenCalled();
+      expect(Share.share).not.toHaveBeenCalled();
+
+      await press('Copy code');
+      expect(jest.mocked(Clipboard.setStringAsync).mock.calls).toEqual([[invite.inviteCode]]);
+      expect(screen.getByText('Code copied.').props.accessibilityLiveRegion).toBe('polite');
+      expect(Share.share).not.toHaveBeenCalled();
+      await press('Share code');
+      expect(jest.mocked(Share.share).mock.calls).toEqual([[{ message: invite.inviteCode }]]);
+
+      await press('Cancel invitation');
+      expect(actions.onCancel).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(invite.inviteCode)).toBeNull();
+      expect(screen.queryByLabelText('Copy code')).toBeNull();
+      expect(screen.getByLabelText('Create invite code')).toBeTruthy();
+    });
+
+    it('requires confirmation before replacing a loaded code and keeps it on a rate limit', async () => {
+      const { invite, actions, props } = invitationSettings();
+      actions.onLoad.mockResolvedValue(invite);
+      actions.onCreate.mockRejectedValueOnce(new ApiError(429, 'not-for-display', { code: 'INVITE_RATE_LIMITED' }))
+        .mockResolvedValueOnce({ ...invite, inviteCode: 'new-example-code' });
+      render(<SettingsView {...props} />);
+      await screen.findByText(invite.inviteCode);
+      await press('Create another');
+      expect(screen.getByText(/current code will stay valid.*only cancel the most recent invitation/)).toBeTruthy();
+      await press('Keep current code');
+      expect(actions.onCreate).not.toHaveBeenCalled();
+      await press('Create another');
+      await press('Create new code');
+      expect(screen.getByText(/limit reached/i)).toBeTruthy();
+      expect(screen.queryByText(/not-for-display/)).toBeNull();
+      expect(screen.getByText(invite.inviteCode)).toBeTruthy();
+      await press('Create another');
+      await press('Create new code');
+      expect(actions.onCancel).not.toHaveBeenCalled();
+      expect(screen.getByText('new-example-code')).toBeTruthy();
+      expect(screen.queryByText(invite.inviteCode)).toBeNull();
+      expect(props.onError).not.toHaveBeenCalled();
+    });
+
+    it('retries a failed load before allowing changes and keeps failure details out of the UI and diagnostics', async () => {
+      const { invite, actions, props } = invitationSettings();
+      const failure = new Error('not-for-display');
+      actions.onLoad.mockRejectedValueOnce(failure).mockResolvedValueOnce(invite);
+      actions.onCancel.mockRejectedValueOnce(failure);
+      jest.mocked(Clipboard.setStringAsync).mockResolvedValueOnce(false).mockRejectedValueOnce(failure);
+      jest.mocked(Share.share).mockRejectedValueOnce(failure);
+      render(<SettingsView {...props} />);
+      await screen.findByLabelText('Retry');
+      expect(screen.queryByLabelText('Create invite code')).toBeNull();
+      await press('Retry');
+      for (const action of ['Copy code', 'Copy code', 'Share code', 'Cancel invitation']) {
+        await press(action);
+        expect(screen.getByText(new RegExp(`Could not ${action.split(' ')[0]}`, 'i')).props.accessibilityLiveRegion).toBe('polite');
+        expect(screen.queryByText(/not-for-display/)).toBeNull();
+      }
+      expect(screen.getByText(invite.inviteCode)).toBeTruthy();
+      expect(props.onError).not.toHaveBeenCalled();
+    });
+
+    it.each(['timer', 'late press'])('removes expired codes and blocks stale actions on %s', async mode => {
+      jest.useFakeTimers();
+      const { invite, actions, props } = invitationSettings();
+      actions.onLoad.mockResolvedValue({ ...invite, expiresAt: Date.now() + 500 });
+      render(<SettingsView {...props} />);
+      await act(async () => {});
+      expect(screen.getByText(invite.inviteCode)).toBeTruthy();
+      if (mode === 'timer') {
+        act(() => { jest.advanceTimersByTime(500); });
+      } else {
+        jest.setSystemTime(Date.now() + 500);
+        await press('Share code');
+      }
+      expect(screen.queryByText(invite.inviteCode)).toBeNull();
+      expect(screen.queryByLabelText('Copy code')).toBeNull();
+      expect(screen.queryByLabelText('Cancel invitation')).toBeNull();
+      expect(Share.share).not.toHaveBeenCalled();
+      expect(screen.getByLabelText('Create invite code')).toBeTruthy();
+    });
+
+    it('blocks duplicate creates and ignores a late code after an account switch', async () => {
+      const { invite, actions, props } = invitationSettings();
+      let finish!: () => void;
+      actions.onCreate.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(invite); }));
+      const { rerender } = render(<SettingsView {...props} />);
+      await screen.findByLabelText('Create invite code');
+      await press('Create invite code');
+      await press('Create invite code');
+      expect(actions.onCreate).toHaveBeenCalledTimes(1);
+      rerender(<SettingsView {...props} account={{ userId: 'another-test-account', username: 'writer' }} />);
+      await act(async () => finish());
+      expect(screen.queryByText(invite.inviteCode)).toBeNull();
+      expect(screen.getByLabelText('Create invite code')).toBeEnabled();
+    });
+  });
+
+  it('hides authenticated controls for restricted accounts and offers activation during grace', async () => {
+    const { actions, props } = invitationSettings();
+    const onActivateAccount = jest.fn();
+    const { rerender } = render(<SettingsView {...props} isRestricted />);
+    await act(async () => {});
+    expect(screen.getByText('reader')).toBeTruthy();
+    expect(screen.queryByText('Inbox protection')).toBeNull();
+    expect(screen.queryByText('Notifications')).toBeNull();
+    expect(screen.queryByText('Invite someone')).toBeNull();
+    expect(props.inboxActions.onReadProtection).not.toHaveBeenCalled();
+
+    rerender(<SettingsView {...props} invitationActions={undefined} onActivateAccount={onActivateAccount} />);
+    await press('Activate account');
+    expect(onActivateAccount).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Inbox protection')).toBeTruthy();
+    expect(screen.getByText('Notifications')).toBeTruthy();
+    expect(screen.queryByText('Verified account')).toBeNull();
+    rerender(<SettingsView {...props} account={null} />);
+    expect(screen.queryByText('Notifications')).toBeNull();
+    expect(actions.onLoad).not.toHaveBeenCalled();
+  });
+
+  it('refreshes access only when save or reset successfully changes the server', async () => {
+    const { props } = invitationSettings();
+    render(<SettingsView {...props} isRestricted />);
+    await act(async () => {});
+    const pressServer = (label: string) => act(async () => { fireEvent.press(screen.getByText(label)); });
+    fireEvent.changeText(screen.getByDisplayValue('https://example.com'), 'https://example.test');
+    jest.mocked(setApiUrl).mockRejectedValueOnce(new Error('Unavailable'));
+    await pressServer('Save');
+    expect(props.onServerChange).not.toHaveBeenCalled();
+    await pressServer('Save');
+    expect(props.onServerChange).toHaveBeenCalledTimes(1);
+    await pressServer('Reset');
+    await pressServer('Reset');
+    expect(props.onServerChange).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('SettingsView Appearance Color mode buttons', () => {
   afterEach(() => {
     jest.useRealTimers();
@@ -122,6 +306,7 @@ describe('SettingsView Appearance Color mode buttons', () => {
 
         const button = radios[THEME_OPTIONS.indexOf(option)];
         expect(button.props.accessibilityState.checked).toBe(option === activeOption);
+        expect(button.props['aria-checked']).toBe(option === activeOption);
         expect(Array.isArray(button.props.style)).toBe(true);
 
         const flatStyle = StyleSheet.flatten(button.props.style);

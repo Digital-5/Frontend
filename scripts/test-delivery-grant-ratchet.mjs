@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
-import { device, jpeg } from './ratchet-fixture.mjs';
+import { device, jpeg, testInvite } from './ratchet-fixture.mjs';
 
 test('revoked after upload: only an explicit retry delivers the original INITIAL photo', async () => {
   const sender = '00000000-0000-4000-8000-00000000000a', recipient = '00000000-0000-4000-8000-00000000000b';
@@ -30,7 +30,7 @@ test('revoked after upload: only an explicit retry delivers the original INITIAL
   const phone = device(sender, keys, relay, photos), other = device(recipient, keys, relay, photos);
   let alice = phone.messenger;
   const bob = other.messenger;
-  await Promise.all([alice.register('alice'), bob.register('bobby')]);
+  await Promise.all([alice.register('alice', testInvite(relay)), bob.register('bobby', testInvite(relay))]);
   await assert.rejects(alice.sendPhoto(recipient, jpeg), /allow delivery/i);
   const [original] = await alice.getMessages(recipient);
   assert.equal(original.photo.state, 'permissionRequired');

@@ -91,12 +91,12 @@ test.each(['spk_1', 'wipe', 'account'])('a cold launch resumes a move interrupte
     await expect(m.forgetMovedAccount()).rejects.toThrow('storage unavailable');
     expect(mockKeys.has('identity')).toBe(false);
     expect(mockKeys.has('account')).toBe(true);
-    await expect(m.register('other')).rejects.toThrow(/erasing/i);
+    await expect(m.register('other', 'x'.repeat(43))).rejects.toThrow(/erasing/i);
   } finally { mockDelete.mockImplementation(async key => { mockKeys.delete(key); }); }
   m = launch();
   await expect(m.getAccount()).resolves.toBeNull();
   await expect(m.pollMessages()).resolves.toBe(0);
-  await expect(m.register('other')).rejects.toThrow(/erasing/i);
+  await expect(m.register('other', 'x'.repeat(43))).rejects.toThrow(/erasing/i);
   expect(mockInbox).not.toHaveBeenCalled();
   await m.resumeAccountErasure();
   expect([...mockKeys.keys()]).toEqual([]);
@@ -402,6 +402,17 @@ test('a lost acceptance is never released to a replacement, even after an explic
   m = launch(); await m.pollMessages();
   expect((await m.getMessages('peer'))[0].textOutcome).toBe('delivery uncertain');
   expect(sentTo('second')).toEqual(['fixture:review this instead']);
+});
+
+test('account suspension preserves the original text for delivery after reactivation, not peer approval', async () => {
+  const { ApiError } = require('../src/service/api');
+  mockPost.mockRejectedValueOnce(new ApiError(403, 'paused', { code: 'ACCOUNT_INACTIVE' }));
+  await expect(m.sendText('peer', 'resume')).rejects.toMatchObject({ code: 'ACCOUNT_INACTIVE' });
+  expect((await m.getMessages('peer'))[0].failureReason).not.toBe('deliveryDenied');
+  m = launch();
+  await m.pollMessages();
+  expect(mockPost).toHaveBeenCalledTimes(2);
+  expect(mockPost.mock.calls[1]).toEqual(mockPost.mock.calls[0]);
 });
 
 async function denyReviewedSend() {

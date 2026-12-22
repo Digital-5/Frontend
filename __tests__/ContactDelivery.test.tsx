@@ -14,6 +14,8 @@ jest.mock('../src/service/api', () => ({ ...jest.requireActual('../src/service/a
 jest.mock('../src/service/config', () => ({ getApiUrl: () => 'https://example.test', loadApiUrl: async () => {}, loadThemePreference: async () => 'light', POLL_INTERVAL_MS: 60000 }));
 jest.mock('../src/service/Messenger', () => ({
   resumeAccountErasure: async () => {},
+  getPendingUsername: async () => undefined,
+  refreshAccess: async () => ({ status: 1, mode: 'ENFORCED', canUseApp: true, canInvite: true, canClaimInvite: false }),
   confirmIdentity: jest.fn(), getOwnSafetyNumber: async () => 'own-code', getAccount: async () => ({ userId: 'me' }), getContacts: async () => [], getProfile: async () => ({ displayName: '', status: '' }),
   getMessages: jest.fn(), getPhotoData: async () => null, sendPhoto: jest.fn(), retryMessage: jest.fn(), sendText: jest.fn(), subscribe: () => () => {}, markRead: async () => {},
   pollMessages: async () => 0, replenishPreKeys: async () => {},

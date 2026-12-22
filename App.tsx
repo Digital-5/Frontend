@@ -1,4 +1,5 @@
 import { useCallback, useEffect } from 'react';
+import { Platform } from 'react-native';
 import * as SplashScreen from 'expo-splash-screen';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import {
@@ -72,7 +73,7 @@ export default function App() {
   // The crypto engine starts immediately so it is warm before the first screen needs it.
   return (
     <>
-      <CryptoHost />
+      {Platform.OS !== 'web' && <CryptoHost />}
       {fontsLoaded && (
         <SafeAreaProvider>
           <AppShell />

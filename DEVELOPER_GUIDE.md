@@ -113,7 +113,7 @@ visuelle Idee. Für konkrete Werte gelten die Tokens und Komponenten der App.
 
 - Beschrifte jedes Feld sichtbar, mit passendem zugänglichem Namen und ggf.
   dauerhaftem Formathinweis. Die Tastatur darf weder Feld noch Aktion verdecken.
-  Siehe [SignupView](src/views/SignupView.tsx) für das Anmeldeformular.
+  Siehe [InviteEntry](src/views/InviteEntry.tsx) für Fokus, Scrollen und Tastatur.
 - Erst nach Interaktion validieren. Bei ungültigen Angaben das erste betroffene
   Feld fokussieren und in Textform erklären, wie es weitergeht. Meldungen in
   einer `accessibilityLiveRegion="polite"` aktualisieren. Nie allein auf Farbe setzen.
