@@ -1,0 +1,134 @@
+import '../test/chatHost';
+import { act, fireEvent, render, renderAsync, screen } from '@testing-library/react-native';
+import QRCode, { type QRCodeProps } from 'react-native-qrcode-svg';
+import * as Messenger from '../src/service/Messenger';
+import { palettes, type ThemeMode } from '../src/theme/lucidColors';
+import { ThemeContext } from '../src/theme/useTheme';
+import TransferSendView from '../src/views/TransferSendView';
+
+jest.mock('react-native-qrcode-svg', () => 'QRCode');
+jest.mock('../src/service/Messenger', () => ({
+  startReceivingTransfer: jest.fn(), completeReceivingTransfer: jest.fn(), cancelReceivingTransfer: jest.fn(),
+  parseTransferQr: jest.fn(), describeTransferKey: jest.fn(), approveTransfer: jest.fn(),
+}));
+// chatHost stubs the receiving screen for unrelated app-shell tests.
+const { default: TransferReceiveView } = jest.requireActual<typeof import('../src/views/TransferReceiveView')>(
+  '../src/views/TransferReceiveView',
+);
+const offer = { qr: 'placeholder', identityKey: 'fixture', safetyCode: ['a', 'b', 'c', 'd'].map(c => c.repeat(5)).join(' ') };
+const account = { userId: 'fixture', username: 'fixture' };
+const onBack = jest.fn();
+const onDone = jest.fn();
+const tap = (label: string) => act(async () => { fireEvent.press(screen.getByLabelText(label)); });
+const poll = () => act(async () => { await jest.advanceTimersByTimeAsync(3000); });
+
+const receive = (mode: ThemeMode = 'dark') => renderAsync(
+  <ThemeContext.Provider value={mode}>
+    <TransferReceiveView onBack={onBack} onDone={onDone} />
+  </ThemeContext.Provider>,
+);
+
+beforeEach(() => {
+  jest.useFakeTimers();
+  jest.resetAllMocks();
+  jest.mocked(Messenger.startReceivingTransfer).mockResolvedValue(offer);
+  jest.mocked(Messenger.completeReceivingTransfer).mockResolvedValue(null);
+  jest.mocked(Messenger.cancelReceivingTransfer).mockResolvedValue(undefined);
+});
+
+afterEach(() => {
+  jest.restoreAllMocks();
+  jest.useRealTimers();
+});
+
+test.each(['dark', 'light'] as const)('pairs via the old phone and shows the same code before approval (%s)', async mode => {
+  const host = jest.requireMock<typeof import('react-native')>('react-native');
+  jest.spyOn(host, 'useWindowDimensions').mockReturnValue(mode === 'light'
+    ? { width: 320, height: 568, scale: 2, fontScale: 2 }
+    : { width: 384, height: 820, scale: 2, fontScale: 1 });
+  await receive(mode);
+  expect(screen.getByText(/Profile → Move to a new phone/)).toBeTruthy();
+  expect(screen.getByText(/Chat history does not move.*your old phone/)).toBeTruthy();
+  const qr: QRCodeProps = screen.UNSAFE_getByType(QRCode).props;
+  expect(qr.value === offer.qr).toBe(true);
+  expect(qr.color).toBe(palettes[mode].qrForeground);
+  expect(qr.backgroundColor).toBe(palettes[mode].qrBackground);
+  const code = screen.getByLabelText(/^Safety code /).props.accessibilityLabel;
+  await screen.unmountAsync();
+
+  jest.mocked(Messenger.parseTransferQr).mockReturnValue(offer.identityKey);
+  jest.mocked(Messenger.describeTransferKey).mockResolvedValue({ safetyCode: offer.safetyCode });
+  render(<TransferSendView account={account} onBack={onBack} onMoved={jest.fn()} />);
+  expect(screen.getByText(/Move from my old phone/)).toBeTruthy();
+  await tap('Scan code on new phone');
+  await act(async () => { fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data: qr.value }); });
+  expect(screen.getByLabelText(/^Safety code /).props.accessibilityLabel === code).toBe(true);
+  expect(screen.getByText(/signs you out and deletes .* from this phone/)).toBeTruthy();
+  await tap('Cancel');
+  expect(Messenger.approveTransfer).not.toHaveBeenCalled();
+});
+
+test.each([[384, 832], [320, 693], [240, 320]])('keeps a full white quiet square at %d × %d dp', async (width, height) => {
+  const host = jest.requireMock<typeof import('react-native')>('react-native');
+  jest.spyOn(host, 'useWindowDimensions').mockReturnValue({ width, height, scale: 2, fontScale: 1 });
+  await receive();
+  const frame = screen.getByRole('image', { name: 'QR code for your old phone' });
+  const { backgroundColor, borderRadius, padding } = Object.assign({}, ...[frame.props.style].flat());
+  const { size } = screen.UNSAFE_getByType(QRCode).props;
+  const cornerInset = borderRadius * (1 - Math.SQRT1_2);
+  expect(backgroundColor).toBe(palettes.dark.qrBackground);
+  expect(size).toBeGreaterThan(0);
+  expect(padding - cornerInset).toBeGreaterThanOrEqual(4 * size / 21);
+  expect(size + 2 * padding).toBeLessThanOrEqual(width - 40);
+});
+
+test('polling recovers in place after an error and completes only once', async () => {
+  jest.mocked(Messenger.completeReceivingTransfer)
+    .mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(null).mockResolvedValue(account);
+  await receive();
+  await poll();
+  expect(screen.getByText(/will keep trying/)).toHaveProp('accessibilityLiveRegion', 'polite');
+  expect(screen.queryByText(/Waiting for your old phone/)).toBeNull();
+  await poll();
+  expect(screen.queryByLabelText('Try again')).toBeNull();
+  expect(screen.getByText(/Waiting for your old phone/)).toBeTruthy();
+  await poll();
+  await poll();
+  expect(Messenger.startReceivingTransfer).toHaveBeenCalledTimes(1);
+  expect(Messenger.completeReceivingTransfer).toHaveBeenCalledTimes(3);
+  expect(onDone).toHaveBeenCalledTimes(1);
+  expect(onDone).toHaveBeenCalledWith(account);
+});
+
+test('failed setup can be retried, and Cancel and Back share one pending cancellation', async () => {
+  jest.mocked(Messenger.startReceivingTransfer).mockRejectedValueOnce(new Error('unavailable'));
+  let finishCancel!: () => void;
+  jest.mocked(Messenger.cancelReceivingTransfer).mockReturnValue(new Promise(resolve => { finishCancel = resolve; }));
+  await receive();
+  expect(screen.queryByRole('image')).toBeNull();
+  await tap('Try again');
+  expect(screen.getByRole('image', { name: 'QR code for your old phone' })).toBeTruthy();
+  await tap('Cancel');
+  expect(screen.getByLabelText('Back')).toBeDisabled();
+  await tap('Back');
+  await poll();
+  expect(Messenger.completeReceivingTransfer).not.toHaveBeenCalled();
+  expect(Messenger.cancelReceivingTransfer).toHaveBeenCalledTimes(1);
+  expect(onBack).not.toHaveBeenCalled();
+  await act(async () => finishCancel());
+  expect(onBack).toHaveBeenCalledTimes(1);
+});
+
+test('a failed cancellation retries cleanup without offering to move the account again', async () => {
+  jest.mocked(Messenger.cancelReceivingTransfer).mockRejectedValueOnce(new Error('storage unavailable'));
+  await receive();
+  await tap('Back');
+  await poll();
+  expect(screen.getByText(/Could not cancel/)).toBeTruthy();
+  expect(screen.queryByRole('image')).toBeNull();
+  expect(screen.queryByLabelText('Try again')).toBeNull();
+  expect(Messenger.completeReceivingTransfer).not.toHaveBeenCalled();
+  expect(onBack).not.toHaveBeenCalled();
+  await tap('Cancel');
+  expect(onBack).toHaveBeenCalledTimes(1);
+});

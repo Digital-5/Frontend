@@ -8,11 +8,9 @@ import {
   StyleSheet,
   Text,
   TextInput,
-  TouchableOpacity,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
 import QRCode from 'react-native-qrcode-svg';
 import { palettes } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
@@ -21,6 +19,9 @@ import { encodeContactQr } from '../service/contactQr';
 import { errorText } from '../service/errorDetails';
 import { PROFILE_LIMITS, type Account, type Profile } from '../service/Messenger';
 import { SafetyNumber } from '../components';
+import ActionButton, { ActionRow, NavigationCard } from '../components/ActionButton';
+import Icon from '../components/Icon';
+import ScreenHeader from '../components/ScreenHeader';
 
 type Props = {
   account: Account;
@@ -75,12 +76,7 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
 
   return (
     <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-      <View style={[styles.header, { paddingTop: insets.top + 8 }]}>
-        <TouchableOpacity accessibilityLabel="Back" accessibilityRole="button" onPress={onBack} style={styles.backBtn} activeOpacity={0.7}>
-          <Ionicons name="arrow-back" size={24} color={colors.onSurface} />
-        </TouchableOpacity>
-        <Text accessibilityRole="header" style={styles.title}>My profile</Text>
-      </View>
+      <ScreenHeader title="My profile" onBack={onBack} />
 
       <ScrollView
         keyboardShouldPersistTaps="handled"
@@ -99,7 +95,9 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
             <Text selectable style={styles.rowValue}>@{account.username}</Text>
             <Text style={styles.hint}>Your username is permanent and cannot be changed.</Text>
           </View>
-          <Ionicons name="lock-closed-outline" size={18} color={colors.onSurfaceVariant} accessibilityLabel="Locked" />
+          <View accessible accessibilityLabel="Locked">
+            <Icon name="lock" size={18} color={colors.onSurfaceVariant} />
+          </View>
         </View>
 
         <Text style={styles.sectionLabel}>Profile</Text>
@@ -134,18 +132,11 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
               />
               <Text style={styles.hint}>Saved only on this device.</Text>
               {!!error && <Text accessibilityRole="alert" style={[styles.hint, styles.error]}>{error}</Text>}
-              <View style={styles.buttonRow}>
-                <TouchableOpacity
-                  accessibilityRole="button"
-                  disabled={saving}
-                  onPress={() => setEditing(false)}
-                  style={[styles.secondaryBtn, styles.flex]}
-                >
-                  <Text style={styles.secondaryText}>Cancel</Text>
-                </TouchableOpacity>
-                <TouchableOpacity accessibilityRole="button" disabled={saving} onPress={() => void save()} style={styles.primaryBtn}>
-                  <Text style={styles.primaryText}>{saving ? 'Saving…' : 'Save'}</Text>
-                </TouchableOpacity>
+              <View style={styles.rowGap}>
+                <ActionRow>
+                  <ActionButton label="Cancel" variant="secondary" disabled={saving} onPress={() => setEditing(false)} />
+                  <ActionButton label={saving ? 'Saving…' : 'Save'} busy={saving} onPress={() => void save()} />
+                </ActionRow>
               </View>
             </>
           ) : (
@@ -154,10 +145,9 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
               <Text style={styles.rowValue}>{profile.displayName || 'Not set'}</Text>
               <Text style={[styles.rowLabel, styles.rowGap]}>Status</Text>
               <Text style={styles.rowValue}>{profile.status || 'Not set'}</Text>
-              <TouchableOpacity accessibilityRole="button" onPress={startEditing} style={[styles.secondaryBtn, styles.rowGap, styles.editBtn]}>
-                <Ionicons name="pencil-outline" size={16} color={colors.onSurface} />
-                <Text style={styles.secondaryText}>Edit profile</Text>
-              </TouchableOpacity>
+              <View style={styles.rowGap}>
+                <ActionButton label="Edit profile" icon="edit" variant="secondary" onPress={startEditing} />
+              </View>
             </>
           )}
         </View>
@@ -166,7 +156,7 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
         <View style={[styles.card, styles.qrCard]}>
           {qrValue && (
             <View style={styles.qrWrapper}>
-              <QRCode value={qrValue} size={180} ecl="M" backgroundColor="#fff" color="#000" />
+              <QRCode value={qrValue} size={180} ecl="M" backgroundColor={colors.qrBackground} color={colors.qrForeground} />
             </View>
           )}
           <Text selectable style={styles.qrUsername}>@{account.username}</Text>
@@ -185,20 +175,12 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
         </View>
 
         <Text style={styles.sectionLabel}>Device</Text>
-        <TouchableOpacity
-          accessibilityRole="button"
-          accessibilityHint="Moves your account to another phone"
+        <NavigationCard
+          label="Move to a new phone"
+          description="Scan the code on your new phone."
+          icon="scan-code"
           onPress={onMoveToNewPhone}
-          style={[styles.card, styles.lockedRow]}
-          activeOpacity={0.8}
-        >
-          <Ionicons name="phone-portrait-outline" size={22} color={colors.primary} />
-          <View style={styles.lockedText}>
-            <Text style={styles.rowValue}>Move to a new phone</Text>
-            <Text style={styles.hint}>Scan a code on your new phone to take your account with you.</Text>
-          </View>
-          <Ionicons name="chevron-forward" size={18} color={colors.onSurfaceVariant} />
-        </TouchableOpacity>
+        />
       </ScrollView>
     </KeyboardAvoidingView>
   );
@@ -206,9 +188,6 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
 
 const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   container: { flex: 1, backgroundColor: LucidColors.surface },
-  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingBottom: 12, gap: 8 },
-  backBtn: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
-  title: { fontSize: 24, fontFamily: LucidFonts.manropeSemiBold, color: LucidColors.onSurface },
   content: { paddingHorizontal: 20, gap: 8 },
   profileCard: { alignItems: 'center', padding: 28, gap: 8, borderRadius: 24, backgroundColor: LucidColors.surfaceContainerLow },
   profileAvatar: { width: 96, height: 96, borderRadius: 48, marginBottom: 8, borderWidth: 2, borderColor: LucidColors.primary },
@@ -227,7 +206,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   },
   card: { backgroundColor: LucidColors.surfaceContainerLow, borderRadius: 16, padding: 16 },
   qrCard: { alignItems: 'center', gap: 8 },
-  qrWrapper: { alignSelf: 'center', padding: 16, borderRadius: 20, backgroundColor: '#fff' },
+  qrWrapper: { alignSelf: 'center', padding: 16, borderRadius: 20, backgroundColor: LucidColors.qrBackground },
   qrUsername: { fontSize: 16, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurface, marginTop: 4 },
   qrHint: { textAlign: 'center', marginTop: 0 },
   lockedRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
@@ -239,7 +218,8 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   error: { color: LucidColors.errorText },
   input: {
     backgroundColor: LucidColors.surfaceContainerHigh,
-    borderRadius: 12,
+    borderRadius: 14,
+    minHeight: 48,
     paddingHorizontal: 14,
     paddingVertical: 12,
     marginTop: 8,
@@ -248,23 +228,4 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     color: LucidColors.onSurface,
   },
   statusInput: { minHeight: 72, textAlignVertical: 'top' },
-  buttonRow: { flexDirection: 'row', gap: 10, marginTop: 12 },
-  flex: { flex: 1 },
-  primaryBtn: {
-    flex: 1,
-    backgroundColor: LucidColors.primaryDim,
-    borderRadius: 12,
-    paddingVertical: 12,
-    alignItems: 'center',
-  },
-  primaryText: { color: LucidColors.onAction, fontFamily: LucidFonts.interSemiBold, fontSize: 14 },
-  secondaryBtn: {
-    borderRadius: 12,
-    paddingVertical: 12,
-    paddingHorizontal: 20,
-    alignItems: 'center',
-    backgroundColor: LucidColors.surfaceContainerHigh,
-  },
-  editBtn: { flexDirection: 'row', justifyContent: 'center', gap: 8 },
-  secondaryText: { color: LucidColors.onSurface, fontFamily: LucidFonts.interSemiBold, fontSize: 14 },
 }));

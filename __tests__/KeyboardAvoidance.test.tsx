@@ -30,6 +30,7 @@ jest.mock('react-native', () => {
       },
     },
     useColorScheme: () => 'dark',
+    useWindowDimensions: () => ({ width: 360, height: 800, fontScale: 1 }),
   };
 });
 jest.mock('expo-blur', () => ({ BlurView: 'BlurView' }));

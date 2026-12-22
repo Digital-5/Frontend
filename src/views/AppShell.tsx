@@ -8,7 +8,8 @@ import ChatView from './ChatView';
 import { pickChatPhoto } from './photoPicker';
 import SettingsView from './SettingsView';
 import ProfileView from './ProfileView';
-import TransferSendView, { PrimaryButton } from './TransferSendView';
+import ActionButton from '../components/ActionButton';
+import TransferSendView from './TransferSendView';
 import TransferReceiveView from './TransferReceiveView';
 import { palettes, type ThemePreference } from '../theme/lucidColors';
 import { ThemeContext, useTheme, useThemeMode } from '../theme/useTheme';
@@ -275,7 +276,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
           {cleanup ? 'Could not check or finish account cleanup. Local data stays locked until this succeeds.'
             : 'Could not load local account data. Try opening it again.'}
         </Text>
-        <PrimaryButton icon="refresh" label={cleanup ? 'Retry cleanup' : 'Retry loading'} onPress={() => setStartup('loading')} />
+        <ActionButton icon="refresh" label={cleanup ? 'Retry cleanup' : 'Retry loading'} onPress={() => setStartup('loading')} />
       </View>
     );
   }

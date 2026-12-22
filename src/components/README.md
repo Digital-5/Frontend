@@ -1,5 +1,10 @@
 # Components Documentation
 
+Für neue Komponenten gilt der [UI-Standard](../../DEVELOPER_GUIDE.md#ui-standard).
+Verwende [ActionButton, ActionRow und NavigationCard](ActionButton.tsx) für
+Aktionen, Aktionsgruppen und erklärende Navigationszeilen. [ScreenHeader](ScreenHeader.tsx)
+übernimmt die gemeinsame Zurück-Navigation.
+
 ## Modal Component
 
 Eine wiederverwendbare Modal-Komponente für Dialoge, Bestätigungen und Benachrichtigungen.
@@ -19,15 +24,14 @@ import { Modal } from '../components';
 ```typescript
 import { useState } from 'react';
 import { Modal } from '../components';
+import ActionButton from '../components/ActionButton';
 
 export default function MyView() {
   const [modalVisible, setModalVisible] = useState(false);
 
   return (
     <>
-      <Button onPress={() => setModalVisible(true)}>
-        Open Modal
-      </Button>
+      <ActionButton label="Open Modal" onPress={() => setModalVisible(true)} />
 
       <Modal
         visible={modalVisible}
@@ -293,18 +297,10 @@ return (
 
 ### 🎨 Styling
 
-Das Modal nutzt automatisch die Theme-Farben aus `src/theme/colors.ts`:
-
-- **Background:** `Colors.inputBackground`
-- **Text:** `Colors.textOnLight` und `Colors.textHeadline`
-- **Primary Button:** `Colors.primary`
-- **Cancel Button:** `Colors.border`
-
-Die Icon-Farben basieren auf dem `type`:
-- `info` → Primary Color
-- `success` → Grün (#4CAF50)
-- `error` → Rot (#F44336)
-- `warning` → Orange (#FF9800)
+Das Modal verwendet die aktive [Lucid-Palette](../theme/lucidColors.ts).
+Die erhöhte Karte nutzt `surfaceContainerHigh`, Titel und Text nutzen
+`onSurface` und `onSurfaceVariant`. Der `type` bestimmt das Statussymbol.
+Beschreibe die Folge einer Bestätigung im Text, nicht nur über Farbe und Icon.
 
 ---
 

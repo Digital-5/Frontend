@@ -45,59 +45,123 @@ export default function LoginView() {
 
 | Layer | Verantwortung | Beispiel |
 |-------|--------------|----------|
-| **Views** | UI Rendering, lokaler State (Form Inputs) | `LoginView.tsx` |
-| **Business Logic** | API Calls, Daten-Transformation, Routing | *Noch nicht implementiert* |
-| **Theme** | Design Tokens (Colors, Fonts, Spacing) | `src/theme/colors.ts` |
+| **Views** | Darstellung, Eingaben, lokale Rückmeldungen | `src/views/SignupView.tsx` |
+| **AppShell** | Navigation, Zugriff, Aktionen und Lebenszyklus | `src/views/AppShell.tsx` |
+| **Services** | Konten, Nachrichten, geschützter Speicher und HTTP | `src/service/Messenger.ts`, `src/service/api.ts` |
+| **Theme** | Farbrollen, Typografie und Icons | `src/theme/` |
 
 ---
 
-## 🎨 Design System Guidelines
+## UI-Standard
 
-### Farb-Nutzung
+Hier stehen die verbindlichen Regeln für neue und überarbeitete Oberflächen.
+Die [Lucid-Entwurfsvorlage](stitch_modern_violet_messenger/DESIGN.md) beschreibt die
+visuelle Idee. Für konkrete Werte gelten die Tokens und Komponenten der App.
+Ändere gemeinsame Stile dort statt in einzelnen Screens.
 
-```typescript
-// Primäre Farben
-Colors.primary          // Haupt-Akzentfarbe (Buttons, Links)
-Colors.background       // Screen Hintergrund
-Colors.textHeadline     // Überschriften
-Colors.textOnLight      // Text auf hellem Hintergrund
-Colors.textOnDark       // Text auf dunklem Hintergrund
+### Farben, Schrift und Abstände
 
-// UI Elemente
-Colors.button           // Button Hintergrund
-Colors.buttonText       // Button Text
-Colors.inputBackground  // Input Felder
-Colors.border           // Rahmen
-Colors.link             // Hyperlinks
-Colors.textPlaceholder  // Placeholder Text
-```
+- **Theme:** `AppShell` setzt System, Light oder Dark für die ganze App.
+  Definiere Styles mit [themedStyles](src/theme/useTheme.ts). Für einzelne Props
+  wie Icon-Farben nutze `palettes[useTheme()]`. Keine statische Palette, eigenen
+  Farbcodes oder separaten Theme-Abfragen pro Screen. Neue Farbrollen in
+  [lucidColors.ts](src/theme/lucidColors.ts) für beide Modi prüfen.
+- **Flächen:** `surface` für den Screen, `surfaceContainerLow` für Karten,
+  `surfaceContainerHigh` für Eingaben und sekundäre Aktionen. Gliedere durch
+  Flächen und Abstand statt durch Trennlinien. `onSurface` für Inhalte,
+  `onSurfaceVariant` für Hinweise, `tertiaryText` für Bestätigung, `errorText`
+  für Fehler. Normaler Text braucht mindestens 4,5:1 Kontrast, auch an beiden
+  Enden eines Verlaufs. QR-Codes behalten in beiden Modi einen hellen Hintergrund.
+- **Schrift:** [LucidTypeScale](src/theme/lucidFonts.ts) bevorzugen:
+  Manrope für Überschriften (`headlineSm`), Inter für Bedienelemente,
+  Fließtext (`bodyMd`) und Hinweise (`labelSm`). Sondergrößen nur mit
+  `LucidFonts`. Keine eigene Schriftfamilie oder abgeschaltete Schriftskalierung.
+- **Layout:** 20 Einheiten Seitenabstand, 24 für zentrierte Formulare.
+  Karten: 16 Innenabstand und Radius 16. Radius 14 für Eingaben und Aktionen.
+  8 zwischen eng verwandten Elementen, 12–16 innerhalb eines Abschnitts,
+  24 zwischen Abschnitten. Abstände über `gap` statt Leertext setzen.
 
-### Spacing System
+### Navigation und Aktionen
 
-```typescript
-// Empfohlene Abstände (nutze diese für Konsistenz)
-const SPACING = {
-  xs: 4,
-  sm: 8,
-  md: 16,
-  lg: 24,
-  xl: 32,
-  xxl: 48,
-};
+- Für Unterseiten mit Zurück-Navigation [ScreenHeader](src/components/ScreenHeader.tsx)
+  verwenden. Er berücksichtigt den oberen sicheren Bereich. Inhalt scrollbar
+  halten und unten Platz für die Systemleiste lassen.
+- Für Formulare und Karten [ActionButton](src/components/ActionButton.tsx)
+  verwenden. Ein Verb beschreibt das Ergebnis. Pro Entscheidung höchstens eine
+  primäre Aktion. Zusammengehörige Aktionen in `ActionRow` setzen: Sie füllen
+  den Platz gleichmäßig und rücken bei schmaler Ansicht oder großer Schrift
+  untereinander. Keine festen Höhen für Text oder abgeschnittenen Aktionsnamen.
+- Führt eine Option auf eine andere Seite und braucht eine Erklärung, nutze
+  `NavigationCard` aus demselben Modul. Icon, Titel, Hinweis und Pfeil bilden
+  **eine** Tippfläche. Beim Gerätewechsel gehört „No invite needed.“ zur
+  Option „Move from my old phone“, nicht zur Registrierung. Auf der Folgeseite
+  klar benennen, welches Gerät den QR-Code zeigt und welches ihn scannt.
+- Namen über `IconName` und `iconMap` in [icons.ts](src/theme/icons.ts) anmelden,
+  mit [Icon](src/components/Icon.tsx) darstellen. Reine Icon-Buttons brauchen
+  `accessibilityRole="button"` und einen verständlichen `accessibilityLabel`.
+  Für Standardaktionen und Zurück mindestens 48 × 48 Einheiten vorsehen.
 
+| Variante | Einsatz | Beispiel |
+|---|---|---|
+| `primary` (Standard) | Nächster Schritt, violetter Verlauf mit `onAction` | Create account |
+| `secondary` | Alternative oder Abbruch, neutrale Fläche | Cancel |
+| `inline` | Aktion im Eingabefeld, ohne eigene Fläche oder eigenen Rahmen im Ruhezustand | Paste |
+| `link` | Option mit niedrigerer Priorität | Continue |
+| `danger` | Widerruf oder Datenverlust, mit klarer Konsequenz im Text | Cancel invitation |
 
-```
+### Eingaben und Rückmeldung
 
-### Border Radius
+- Beschrifte jedes Feld sichtbar, mit passendem zugänglichem Namen und ggf.
+  dauerhaftem Formathinweis. Die Tastatur darf weder Feld noch Aktion verdecken.
+  Siehe [SignupView](src/views/SignupView.tsx) für das Anmeldeformular.
+- Erst nach Interaktion validieren. Bei ungültigen Angaben das erste betroffene
+  Feld fokussieren und in Textform erklären, wie es weitergeht. Meldungen in
+  einer `accessibilityLiveRegion="polite"` aktualisieren. Nie allein auf Farbe setzen.
+- Während einer Anfrage `busy` setzen und doppelte Ausführung verhindern.
+  Erfolg, Fehler, leeren Zustand und erneuten Versuch vorsehen. Bei ungewissem
+  Ergebnis denselben Vorgang fortsetzen, keinen zweiten auslösen.
+- Nur nach ausdrücklichem Tippen einfügen, kopieren oder teilen. Bei abgelehntem
+  Zugriff eine Alternative nennen. Einfügen löst kein Absenden aus. Codes nie
+  kürzen, in der Diagnose wiedergeben oder mit Abbruchschlüsseln teilen.
+- Bei Registrierung und Aktivierung bilden Eingabe und „Paste“ **ein abgerundetes
+  Feld** wie beim Benutzernamen. Nur ein kurzer, mittig ausgerichteter senkrechter
+  Strich trennt die Eingabe links vom Zwischenablage-Icon und „Paste“ rechts.
+  Fokus und Fehler der Eingabe am gemeinsamen Außenrahmen zeigen. „Paste“ bleibt
+  separat fokussierbar und antippbar (mindestens 48 × 48). Bei Platzmangel nur
+  das Icon ausblenden, nie die Aktion aus dem Feld verschieben. Bestätige das
+  Einfügen, nicht die Gültigkeit der Einladung. Prüfe beide Themes bei 320
+  Einheiten Breite und vergrößerter Schrift.
 
-```typescript
-// Standard Border Radius für Konsistenz
-const RADIUS = {
-  small: 4,
-  medium: 8,   // ← Standard für Buttons/Inputs
-  large: 16,
-  full: 9999,  // Für runde Elemente
-};
+### Beispiel: eine Karte mit Aktion
+
+```tsx
+import { StyleSheet, Text, View } from 'react-native';
+import ActionButton from '../components/ActionButton';
+import Icon from '../components/Icon';
+import { palettes } from '../theme/lucidColors';
+import { LucidTypeScale } from '../theme/lucidFonts';
+import { themedStyles, useTheme } from '../theme/useTheme';
+
+type RetryCardProps = { isChecking: boolean; onRetry: () => void };
+
+export default function RetryCard({ isChecking, onRetry }: RetryCardProps) {
+  const colors = palettes[useTheme()];
+  const styles = useStyles();
+  return (
+    <View style={styles.card}>
+      <Icon name="warning" color={colors.errorText} />
+      <Text accessibilityLiveRegion="polite" style={styles.message}>
+        {isChecking ? 'Checking access…' : 'Could not check access. Check your connection.'}
+      </Text>
+      <ActionButton label="Check again" busy={isChecking} onPress={onRetry} />
+    </View>
+  );
+}
+
+const useStyles = themedStyles(colors => StyleSheet.create({
+  card: { backgroundColor: colors.surfaceContainerLow, borderRadius: 16, padding: 16, gap: 12 },
+  message: { ...LucidTypeScale.bodyMd, color: colors.onSurface },
+}));
 ```
 
 ### Chat-Sprechblasen
@@ -109,30 +173,6 @@ Der Pfeil nutzt für beide Seiten denselben gespiegelten SVG-Pfad. Er überlappt
 ### Kontaktprofil im Chat
 
 Ein Tipp auf den Namen im Chat-Kopf zeigt den lokal gespeicherten Namen, den verfügbaren `@Benutzernamen` und das Profilbild (aktuell ein Platzhalter). Der Stift neben dem Anzeigenamen bearbeitet ihn direkt im Profil, ohne den Benutzernamen zu ändern oder weitere Daten zu laden.
-
-### Icon-Nutzung
-
-Verwende die zentrale Icon-Library über das `Icon`-Component, damit Icons im Projekt konsistent sind und in `src/theme/icons.ts` zentral gemappt werden.
-
-Beispiele:
-
-```tsx
-import Colors from '../theme/colors';
-import { Icon } from '../components';
-
-// In JSX
-<Icon name="chat-plus-outline" size={24} color={Colors.primary} />
-<Icon name="search" size={20} color={Colors.textPlaceholder} />
-```
-
-Wo die Icon-Namen definiert sind:
-
-- Öffne `src/theme/icons.ts` — dort ist der Typ `IconName` (Liste verfügbarer Namen) und das `iconMap` mit der Zuordnung zu Icon-Libraries.
-- Falls du ein neues Icon hinzufügen willst, erweitere zuerst die `IconName`-Union und ergänze anschließend `iconMap` mit `{ library: '<LibraryName>', name: '<icon-name-in-lib>' }`.
-
-Hinweis: Das `Icon`-Component unterstützt mehrere Icon-Libraries (z.B. `Ionicons`, `MaterialCommunityIcons`, `Entypo`, `AntDesign`, `Feather`). Wähle die passende Library, wenn du eine neue Zuordnung anlegst.
-
-```
 
 ---
 
@@ -186,7 +226,7 @@ Für Formulare auf Mobile:
 import { KeyboardAvoidingView, Platform } from 'react-native';
 
 <KeyboardAvoidingView
-  style={Style.container}
+  style={styles.container}
   behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
 >
   {/* Form Content */}
@@ -195,29 +235,20 @@ import { KeyboardAvoidingView, Platform } from 'react-native';
 
 ### Controlled Input Pattern
 
-```typescript
+```tsx
+const colors = palettes[useTheme()];
 const [value, setValue] = useState('');
 
+<Text>Username</Text>
 <TextInput
+  accessibilityLabel="Username"
   value={value}
   onChangeText={setValue}
-  placeholder="Enter text"
-  placeholderTextColor={Colors.textPlaceholder}
-  autoCapitalize="none"  // Für Email
-  keyboardType="email-address"  // Passende Tastatur
+  placeholder="Username"
+  placeholderTextColor={colors.onSurfaceVariant}
+  autoCapitalize="none"
+  autoCorrect={false}
 />
-```
-
-### TouchableOpacity vs Button
-
-```typescript
-// ✅ Nutze TouchableOpacity für Custom Styling
-<TouchableOpacity style={Style.button} onPress={handlePress}>
-  <Text style={Style.buttonText}>Submit</Text>
-</TouchableOpacity>
-
-// ❌ Button ist schwer zu stylen
-<Button title="Submit" onPress={handlePress} />
 ```
 
 ---
@@ -243,11 +274,14 @@ Bevor du einen PR öffnest, checke:
 
 - [ ] Code folgt Naming Conventions (`*View.tsx`, `*Props`, etc.)
 - [ ] Keine hardcoded Colors/Fonts (nur aus `src/theme/`)
+- [ ] Light, Dark und Wechsel im Systemmodus geprüft, auch bei 320 Layout-Einheiten und großer Schrift
+- [ ] Tastatur, Zurück-Navigation, Screenreader-Beschriftungen, Fokus und Fehlerrückmeldung geprüft
+- [ ] Laden, Doppeltippen, Erfolg, Fehler und erneuter Versuch getestet, ohne private Daten auszugeben
 - [ ] TypeScript Types für alle Props definiert
 - [ ] `npm run lint` läuft ohne Fehler
 - [ ] `npm run typecheck` läuft ohne Fehler
 - [ ] `npm test` läuft durch
-- [ ] View funktioniert auf Web (Test mit `npm run web`)
+- [ ] Web-Vorschau (`npm run web`) und betroffene native Funktionen auf dem Gerät geprüft
 - [ ] Keine `console.log` Statements vergessen
 - [ ] Business Logic ist außerhalb der View (via Props)
 
@@ -329,12 +363,12 @@ npx tsc --noEmit --listFiles
 
 ```typescript
 // Temporär border hinzufügen um Layout zu sehen
-const styles = StyleSheet.create({
+const useStyles = themedStyles(colors => StyleSheet.create({
   debugBox: {
     borderWidth: 2,
-    borderColor: 'red',  // Oder Colors.primary für Theme-Farbe
+    borderColor: colors.primary,
   },
-});
+}));
 ```
 
 ---

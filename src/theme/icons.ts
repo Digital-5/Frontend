@@ -29,7 +29,15 @@ export type IconName =
   | 'edit'
   | 'delete'
   | 'copy'
+  | 'paste'
   | 'share'
+  | 'scan-code'
+  | 'move-account'
+  | 'phone'
+  | 'verify'
+  | 'warning'
+  | 'dismiss'
+  | 'chevron-right'
   | 'download'
   | 'search'
   
@@ -84,7 +92,15 @@ const iconMap: Record<IconName, IconConfig> = {
   'edit': { library: 'Ionicons', name: 'create-outline' },
   'delete': { library: 'Ionicons', name: 'trash-outline' },
   'copy': { library: 'Ionicons', name: 'copy-outline' },
+  'paste': { library: 'Ionicons', name: 'clipboard-outline' },
   'share': { library: 'Ionicons', name: 'share-social-outline' },
+  'scan-code': { library: 'Ionicons', name: 'qr-code-outline' },
+  'move-account': { library: 'Ionicons', name: 'swap-horizontal' },
+  'phone': { library: 'Ionicons', name: 'phone-portrait-outline' },
+  'verify': { library: 'Ionicons', name: 'shield-checkmark-outline' },
+  'warning': { library: 'Ionicons', name: 'alert-circle-outline' },
+  'dismiss': { library: 'Ionicons', name: 'close-circle-outline' },
+  'chevron-right': { library: 'Ionicons', name: 'chevron-forward' },
   'download': { library: 'Ionicons', name: 'download-outline' },
   'search': { library: 'Ionicons', name: 'search' },
   

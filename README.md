@@ -117,7 +117,7 @@ For a release check, turn off push and take the recipient offline, then send a p
 
 ---
 
-## � Voraussetzungen
+## Voraussetzungen
 
 Bevor du startest, stelle sicher, dass **Node.js** auf deinem System installiert ist:
 
@@ -167,172 +167,21 @@ npm test           # Jest Tests ausführen
 
 ---
 
-## 📁 Projekt Struktur
+## Projektstruktur und neue Screens
 
-```
-d5-frontend/
-├── App.tsx                 # Main Entry Point (Font Loading, Splash Screen)
-├── index.ts                # Expo Root Registration
-│
-├── src/
-│   ├── views/              # UI Screens (ChatOverview, SignupView, etc.)
-│   │   ├── ChatOverview.tsx
-│   │   └── index.ts        # Export aller Views
-│   │
-│   └── theme/              # Design System
-│       ├── colors.ts       # Farb-Palette
-│       └── fonts.ts        # Font-Familie Mapping
-│
-├── assets/                 # Bilder, Icons, Splash Screens
-├── __tests__/              # Jest Tests
-│
-└── Config Files
-    ├── tsconfig.json       # TypeScript Config
-    ├── eslint.config.mjs   # ESLint Rules
-    ├── jest.config.js      # Jest Test Config
-    ├── babel.config.js     # Babel Transform Config
-    └── app.json            # Expo Configuration
-```
+Der [UI-Standard im Developer Guide](DEVELOPER_GUIDE.md#ui-standard) ist die
+verbindliche Referenz für Farben, Manrope und Inter, Abstände, Interaktion und
+Barrierefreiheit. Dort findest du ein vollständiges Komponentenbeispiel.
 
----
-
-## 🎨 Design System
-
-### Farben verwenden
-
-```typescript
-import Colors from '../theme/colors';
-
-const styles = StyleSheet.create({
-  container: {
-    backgroundColor: Colors.background,
-  },
-  text: {
-    color: Colors.textOnLight,
-  },
-  button: {
-    backgroundColor: Colors.primary,
-  },
-});
-```
-
-**Verfügbare Farben:**
-- `Colors.primary` — Rebecca Purple (#5139A7)
-- `Colors.background` — Ink Black (#0E0A1E)
-- `Colors.textHeadline` — Baby Blue Ice (#A3BCF9)
-- `Colors.buttonText` — Ghost White (#ECF1FE)
-- und mehr...
-
-### Fonts verwenden
-
-```typescript
-import Fonts from '../theme/fonts';
-
-const styles = StyleSheet.create({
-  title: {
-    fontFamily: Fonts.bold,     // Roboto Bold
-    fontSize: 24,
-  },
-  body: {
-    fontFamily: Fonts.regular,  // Roboto Regular
-    fontSize: 16,
-  },
-});
-```
-
-**Verfügbare Font Weights:**
-- `Fonts.thin` → Roboto 100
-- `Fonts.light` → Roboto 300
-- `Fonts.regular` → Roboto 400
-- `Fonts.medium` → Roboto 500
-- `Fonts.bold` → Roboto 700
-- `Fonts.black` → Roboto 900
-
----
-
-## 🛠️ Neuen Screen erstellen
-
-### 1. View Component erstellen
-
-Erstelle eine neue Datei in `src/views/`:
-
-```typescript
-// src/views/ProfileView.tsx
-import { View, Text, StyleSheet } from 'react-native';
-import Colors from '../theme/colors';
-import Fonts from '../theme/fonts';
-
-type ProfileViewProps = {
-  username: string;
-  onLogout?: () => void;
-};
-
-export default function ProfileView({ username, onLogout }: ProfileViewProps) {
-  return (
-    <View style={Style.container}>
-      <Text style={Style.title}>Welcome, {username}!</Text>
-      {/* Weitere UI Komponenten */}
-    </View>
-  );
-}
-
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: Colors.background,
-    padding: 20,
-  },
-  title: {
-    fontSize: 28,
-    fontFamily: Fonts.bold,
-    color: Colors.textHeadline,
-  },
-});
-```
-
-### 2. View exportieren
-
-Füge den Export in `src/views/index.ts` hinzu:
-
-```typescript
-export { default as ProfileView } from './ProfileView';  // NEU
-```
-
-### 3. View in App einbinden
-
-```typescript
-// App.tsx
-import { ProfileView } from './src/views';
-
-export default function App() {
-  // ...font loading code...
-  
-  return (
-    <>
-      <ProfileView username="Max" onLogout={() => console.log('Logout')} />
-      <StatusBar style="auto" />
-    </>
-  );
-}
-```
-
----
-
-## ✅ Best Practices
-
-### DO ✅
-- **Theme verwenden:** Immer `Colors` und `Fonts` aus `src/theme/` importieren
-- **TypeScript Types:** Props mit `type` oder `interface` definieren
-- **Controlled Inputs:** `useState` für TextInput `value` und `onChangeText`
-- **KeyboardAvoidingView:** Bei Formularen für besseres Mobile UX
-- **Prop Callbacks:** Business Logic außerhalb der View über Props übergeben
-
-### DON'T ❌
-- **Keine Hardcoded Colors:** Nicht `color: '#5139A7'`, sondern `color: Colors.primary`
-- **Keine Inline Styles:** Nutze `StyleSheet.create()`
-- **Keine Business Logic in Views:** API Calls, Navigation Logic gehören nach außen
-- **Keine globalen Variablen:** Nutze Props und State Management
-- **Keine console.logs vergessen:** Entferne Debug Logs vor dem Commit
+- [App.tsx](App.tsx) lädt Schriften und startet den [CryptoHost](src/crypto/CryptoHost.tsx).
+- Lege neue Screens in [src/views](src/views) an. Übergib Daten und `on…`-Callbacks
+  über einen Props-Typ, wie bei [SignupView](src/views/SignupView.tsx).
+- Verwende die Farb- und Schriftrollen aus [src/theme](src/theme) sowie gemeinsame
+  [Komponenten](src/components) wie `ScreenHeader`, `ActionButton`, `ActionRow` und `Icon`.
+- Verbinde die View in [AppShell](src/views/AppShell.tsx) mit Navigation und
+  [Services](src/service). HTTP, Kontodaten und Schlüssel gehören nicht in die View.
+- Prüfe Änderungen mit [Jest](__tests__), in beiden Farbmodi, bei großer Schrift
+  und auf einem schmalen Gerät mit geöffneter Tastatur.
 
 ---
 
@@ -411,17 +260,9 @@ Stelle sicher, dass `App.tsx` die Fonts mit `useFonts` lädt und `SplashScreen.h
 
 ## 📦 Dependencies
 
-### Production
-- **expo** ~54.0.25
-- **react** 18.2.0
-- **react-native** 0.74.5
-- **@expo-google-fonts/roboto** — Roboto Font Familie
-
-### Development
-- **typescript** ~5.9.2
-- **eslint** ^9.39.1
-- **jest** ^29.7.0
-- **babel-preset-expo** ~12.0.0
+Die Versionen von Expo, React Native, Schriften und Entwicklungswerkzeugen
+stehen in [package.json](package.json). `npm ci` installiert die im
+[Lockfile](package-lock.json) festgehaltenen Versionen.
 
 ---
 
