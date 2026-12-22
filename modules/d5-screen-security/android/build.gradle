@@ -1,0 +1,15 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.digital5.screensecurity'
+version = '1.0.0'
+
+android {
+  namespace 'com.digital5.screensecurity'
+  defaultConfig {
+    versionCode 1
+    versionName '1.0.0'
+  }
+}

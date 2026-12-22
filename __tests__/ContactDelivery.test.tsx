@@ -1,6 +1,8 @@
 import '../test/chatHost';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import { Alert } from 'react-native';
+import { Alert, AppState, type AppStateStatus } from 'react-native';
+import * as Expo from 'expo';
+import * as SecureStore from 'expo-secure-store';
 import { ApiError } from '../src/service/api';
 import { DeliveryDeniedError } from '../src/service/DeliveryDenied';
 import { pickChatPhoto } from '../src/views/photoPicker';
@@ -15,8 +17,9 @@ jest.mock('../src/service/config', () => ({ getApiUrl: () => 'https://example.te
 jest.mock('../src/service/Messenger', () => ({
   resumeAccountErasure: async () => {},
   getPendingUsername: async () => undefined,
+  loadInvitation: jest.fn(),
   refreshAccess: async () => ({ status: 1, mode: 'ENFORCED', canUseApp: true, canInvite: true, canClaimInvite: false }),
-  confirmIdentity: jest.fn(), getOwnSafetyNumber: async () => 'own-code', getAccount: async () => ({ userId: 'me' }), getContacts: async () => [], getProfile: async () => ({ displayName: '', status: '' }),
+  confirmIdentity: jest.fn(), getOwnSafetyNumber: async () => 'own-code', getAccount: async () => ({ userId: 'me' }), getContacts: jest.fn(), getProfile: async () => ({ displayName: '', status: '' }),
   getMessages: jest.fn(), getPhotoData: async () => null, sendPhoto: jest.fn(), retryMessage: jest.fn(), sendText: jest.fn(), subscribe: () => () => {}, markRead: async () => {},
   pollMessages: async () => 0, replenishPreKeys: async () => {},
   getInboxProtection: jest.fn(), enableInboxProtection: jest.fn(), getDeliveryRequests: jest.fn(), requestDelivery: jest.fn(),
@@ -33,12 +36,70 @@ async function openProfile(name: string) {
 const read = jest.mocked(Messenger.getDeliveryGrant), save = jest.mocked(Messenger.setDeliveryGrant);
 beforeEach(() => {
   jest.resetAllMocks();
+  jest.mocked(Messenger.getContacts).mockResolvedValue([]);
   jest.mocked(Messenger.startChat).mockImplementation(async name => ({ name, username: name, userId: `${name}-id`,
     lastMessage: '', updatedAt: 0, unread: 0 }));
   jest.mocked(Messenger.getMessages).mockResolvedValue([]);
+  jest.mocked(Messenger.loadInvitation).mockResolvedValue(null);
   jest.mocked(Messenger.getInboxProtection).mockResolvedValue(true);
   jest.mocked(Messenger.getDeliveryRequests).mockResolvedValue([]);
   read.mockResolvedValue(false); save.mockResolvedValue(undefined);
+});
+afterEach(() => { jest.restoreAllMocks(); });
+
+test('new contact entry waits for protection, then the chat and profile remain protected through a background edit', async () => {
+  jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue('false');
+  const setProtectedAsync = jest.fn(async (_enabled: boolean) => {});
+  jest.spyOn(Expo, 'requireNativeModule').mockReturnValue({ setProtectedAsync });
+  const listeners = new Set<(status: AppStateStatus) => void>();
+  jest.spyOn(AppState, 'addEventListener').mockImplementation((event, listener) => {
+    if (event === 'change') listeners.add(listener);
+    return { remove: () => { listeners.delete(listener); } };
+  });
+  const change = (state: AppStateStatus) => act(async () => { listeners.forEach(listener => listener(state)); });
+  render(<AppShell />);
+  const newChat = await screen.findByLabelText('New chat');
+  expect(setProtectedAsync).toHaveBeenLastCalledWith(false);
+  let confirm!: () => void;
+  setProtectedAsync.mockImplementationOnce(() => new Promise<void>(resolve => { confirm = resolve; }));
+  await tap(newChat);
+  expect(setProtectedAsync).toHaveBeenLastCalledWith(true);
+  expect(screen.getByTestId('privacy-cover')).toBeTruthy();
+  expect(screen.queryByTestId('add-chat-username')).toBeNull();
+  expect(screen.queryByTestId('add-chat-scan-qr')).toBeNull();
+  await act(async () => confirm());
+  expect(screen.queryByTestId('privacy-cover')).toBeNull();
+  fireEvent.changeText(screen.getByTestId('add-chat-username'), 'alice');
+  await tap(screen.getByTestId('add-chat-submit'));
+  expect(setProtectedAsync.mock.calls).toEqual([[true], [false], [true]]);
+  await tap(screen.getByLabelText('View profile for alice'));
+  await tap(screen.getByLabelText('Edit display name'));
+  fireEvent.changeText(screen.getByLabelText('Contact name'), 'Draft name');
+  await change('background');
+  expect(screen.getAllByTestId('privacy-cover')).toHaveLength(2);
+  await change('active');
+  expect(screen.queryByTestId('privacy-cover')).toBeNull();
+  expect(screen.getByDisplayValue('Draft name')).toBeTruthy();
+  expect(setProtectedAsync).toHaveBeenLastCalledWith(true);
+});
+
+test('opening an existing chat from a capturable list waits for native protection', async () => {
+  jest.mocked(Messenger.getContacts).mockResolvedValue([
+    { name: 'alice', username: 'alice', userId: 'alice-id', lastMessage: '', updatedAt: 0, unread: 0 },
+  ]);
+  jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue('false');
+  const setProtectedAsync = jest.fn(async (_enabled: boolean) => {});
+  jest.spyOn(Expo, 'requireNativeModule').mockReturnValue({ setProtectedAsync });
+  render(<AppShell />);
+  const contact = await screen.findByText('alice');
+  expect(setProtectedAsync).toHaveBeenLastCalledWith(false);
+  let confirm!: () => void;
+  setProtectedAsync.mockImplementationOnce(() => new Promise<void>(resolve => { confirm = resolve; }));
+  await tap(contact);
+  expect(setProtectedAsync).toHaveBeenLastCalledWith(true);
+  expect(screen.queryByLabelText('View profile for alice')).toBeNull();
+  await act(async () => confirm());
+  expect(screen.getByLabelText('View profile for alice')).toBeTruthy();
 });
 
 test('opening a profile shows no known-rejected number and does not confirm or send', async () => {
@@ -101,6 +162,25 @@ async function settings() {
   render(<AppShell />);
   await tap(await screen.findByLabelText('Settings'));
 }
+
+test('opting out in member settings releases only on the list, not while loading an invite', async () => {
+  const setProtectedAsync = jest.fn(async (_enabled: boolean) => {});
+  jest.spyOn(Expo, 'requireNativeModule').mockReturnValue({ setProtectedAsync });
+  await settings();
+  await act(async () => { fireEvent(screen.getByLabelText('Screen security'), 'valueChange', false); });
+  expect(setProtectedAsync.mock.calls).toEqual([[true]]);
+  await tap(screen.getByLabelText('Back'));
+  expect(setProtectedAsync).toHaveBeenLastCalledWith(false);
+  let confirm!: () => void;
+  setProtectedAsync.mockImplementationOnce(() => new Promise<void>(resolve => { confirm = resolve; }));
+  await tap(screen.getByLabelText('Settings'));
+  expect(screen.queryByText('Invitations')).toBeNull();
+  expect(Messenger.loadInvitation).toHaveBeenCalledTimes(1);
+  await act(async () => confirm());
+  expect(Messenger.loadInvitation).toHaveBeenCalledTimes(2);
+  expect(screen.getByLabelText('Screen security')).not.toBeChecked();
+  expect(setProtectedAsync).toHaveBeenLastCalledWith(true);
+});
 
 test('missing request support never offers opt-in, even when settings alone report off', async () => {
   jest.mocked(Messenger.getInboxProtection).mockResolvedValue(false);

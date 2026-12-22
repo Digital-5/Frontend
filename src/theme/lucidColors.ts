@@ -18,6 +18,7 @@ export const LucidColors = {
   // ─── Background ───────────────────────────────────────────────────────────
   background:     '#0e0c20',
   onBackground:   '#e7e2ff',
+  privacyCover:   '#000000',
 
   // ─── Primary (violet) ─────────────────────────────────────────────────────
   primary:                '#b6a0ff',

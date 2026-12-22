@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import {
-  Alert,
   View,
   Text,
   FlatList,
@@ -9,7 +8,6 @@ import {
   TouchableOpacity,
   Image,
   TextInput,
-  Modal,
   StyleSheet,
   // ScrollView,  // TODO: Wird wieder benötigt wenn Status-Funktion aktiviert wird
   ImageSourcePropType,
@@ -22,6 +20,8 @@ import { palettes } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
 import { Icon } from '../components';
+import ActionButton, { ActionRow } from '../components/ActionButton';
+import { PrivacyModal } from '../components/ScreenPrivacy';
 import AddChatView from './AddChatView';
 
 export interface Chat {
@@ -55,6 +55,8 @@ const HEADER_CONTENT_HEIGHT = 64;
 type ChatOverviewProps = {
   chats: Chat[];
   onChatPress?: (_chat: Chat) => void;
+  isAddingChat: boolean;
+  onAddingChatChange: (_open: boolean) => void;
   onAddChat: (_username: string) => Promise<void>;
   onOpenSettings: () => void;
   onOpenProfile: () => void;
@@ -66,6 +68,8 @@ type ChatOverviewProps = {
 export default function ChatOverview({
   chats,
   onChatPress,
+  isAddingChat,
+  onAddingChatChange,
   onAddChat,
   onOpenSettings,
   onOpenProfile,
@@ -80,8 +84,8 @@ export default function ChatOverview({
   const HEADER_HEIGHT = insets.top + HEADER_CONTENT_HEIGHT;
 
   const [searchText, setSearchText] = useState('');
-  const [showAddChat, setShowAddChat] = useState(false);
-  const [actionChat, setActionChat] = useState<Chat | null>(null);
+  const [action, setAction] = useState<{ chat: Chat; confirm?: 'clear' | 'delete' } | null>(null);
+  const closeActions = () => setAction(null);
 
   const query = searchText.trim().toLowerCase();
   const filteredChats = chats.filter((chat) =>
@@ -98,39 +102,24 @@ export default function ChatOverview({
     onChatPress?.(chat);
   };
 
-  const confirmAction = (
-    title: string,
-    message: string,
-    confirmLabel: string,
-    onConfirm: () => void,
-  ) => {
-    if (Platform.OS === 'web') {
-      if (window.confirm(`${title}\n\n${message}`)) onConfirm();
-      return;
-    }
-    Alert.alert(title, message, [
-      { text: 'Cancel', style: 'cancel' },
-      { text: confirmLabel, style: 'destructive', onPress: onConfirm },
-    ]);
-  };
-
-  const handleClearChat = (chat: Chat) => {
-    setActionChat(null);
-    confirmAction(
-      'Clear chat history',
-      `Remove all messages in your chat with ${chat.name} on this device?`,
-      'Clear',
-      () => { void onClearChat?.(chat); },
-    );
-  };
-
-  const handleDeleteChat = (chat: Chat) => {
-    setActionChat(null);
-    confirmAction(
-      'Delete chat',
-      `Delete your chat with ${chat.name} and its local history from this device?`,
-      'Delete',
-      () => { void onDeleteChat?.(chat); },
+  // A platform Alert uses a separate window that can expose the contact name.
+  const renderConfirmation = (chat: Chat, choice: 'clear' | 'delete') => {
+    const clear = choice === 'clear';
+    const onConfirm = clear ? onClearChat : onDeleteChat;
+    return (
+      <View style={[styles.actionSheet, styles.confirmation]} accessibilityViewIsModal onAccessibilityEscape={closeActions}>
+        <Text accessibilityRole="alert" style={styles.actionText}>
+          {clear ? `Remove all messages in your chat with ${chat.name} on this device?`
+            : `Delete your chat with ${chat.name} and its local history from this device?`}
+        </Text>
+        <ActionRow>
+          <ActionButton variant="secondary" label="Cancel" onPress={closeActions} />
+          <ActionButton variant="danger" label={clear ? 'Clear' : 'Delete'} onPress={() => {
+            closeActions();
+            void onConfirm?.(chat);
+          }} />
+        </ActionRow>
+      </View>
     );
   };
 
@@ -187,7 +176,7 @@ export default function ChatOverview({
     <TouchableOpacity
       style={[styles.chatItem, item.unreadCount > 0 && styles.chatItemUnread]}
       onPress={() => handleChatPress(item)}
-      onLongPress={() => setActionChat(item)}
+      onLongPress={() => setAction({ chat: item })}
       activeOpacity={0.7}
     >
       <View style={styles.avatarContainer}>
@@ -313,7 +302,7 @@ export default function ChatOverview({
       <TouchableOpacity
         accessibilityLabel="New chat"
         style={[styles.fabWrapper, { bottom: insets.bottom + 16 }]}
-        onPress={() => setShowAddChat(true)}
+        onPress={() => onAddingChatChange(true)}
         activeOpacity={0.85}
       >
         <LinearGradient
@@ -327,36 +316,36 @@ export default function ChatOverview({
       </TouchableOpacity>
 
       {/* ── Add Chat Modal ────────────────────────────────────────────────── */}
-      <Modal
-        visible={showAddChat}
+      <PrivacyModal
+        visible={isAddingChat}
         animationType="slide"
         presentationStyle="pageSheet"
-        onRequestClose={() => setShowAddChat(false)}
+        onRequestClose={() => onAddingChatChange(false)}
       >
-        <AddChatView onClose={() => setShowAddChat(false)} onAdd={onAddChat} ownUsername={ownUsername} />
-      </Modal>
+        <AddChatView onClose={() => onAddingChatChange(false)} onAdd={onAddChat} ownUsername={ownUsername} />
+      </PrivacyModal>
 
       {/* ── Chat Management Modal ─────────────────────────────────────────── */}
-      <Modal
-        visible={actionChat !== null}
+      <PrivacyModal
+        visible={action !== null}
         transparent
         animationType="fade"
-        onRequestClose={() => setActionChat(null)}
+        onRequestClose={closeActions}
       >
         <View style={[styles.actionOverlay, { paddingBottom: Math.max(16, insets.bottom + 8) }]}>
           <Pressable
             style={styles.actionBackdrop}
             accessibilityLabel="Close chat actions"
-            onPress={() => setActionChat(null)}
+            onPress={closeActions}
           />
-          {actionChat && (
+          {action?.confirm ? renderConfirmation(action.chat, action.confirm) : action && (
             <View style={styles.actionSheet} accessibilityViewIsModal>
-              <Text style={styles.actionTitle} numberOfLines={1}>{actionChat.name}</Text>
+              <Text style={styles.actionTitle} numberOfLines={1}>{action.chat.name}</Text>
               <View style={styles.actionDivider} />
               <TouchableOpacity
                 accessibilityRole="button"
                 style={styles.actionItem}
-                onPress={() => handleClearChat(actionChat)}
+                onPress={() => setAction({ chat: action.chat, confirm: 'clear' })}
               >
                 <Ionicons name="trash-bin-outline" size={20} color={LucidColors.onSurface} />
                 <Text style={styles.actionText}>Clear chat history</Text>
@@ -365,7 +354,7 @@ export default function ChatOverview({
               <TouchableOpacity
                 accessibilityRole="button"
                 style={styles.actionItem}
-                onPress={() => handleDeleteChat(actionChat)}
+                onPress={() => setAction({ chat: action.chat, confirm: 'delete' })}
               >
                 <Ionicons name="trash-outline" size={20} color={LucidColors.errorText} />
                 <Text style={[styles.actionText, styles.actionDestructive]}>Delete chat</Text>
@@ -374,14 +363,14 @@ export default function ChatOverview({
               <TouchableOpacity
                 accessibilityRole="button"
                 style={styles.actionCancelItem}
-                onPress={() => setActionChat(null)}
+                onPress={closeActions}
               >
                 <Text style={styles.actionCancelText}>Cancel</Text>
               </TouchableOpacity>
             </View>
           )}
         </View>
-      </Modal>
+      </PrivacyModal>
     </View>
   );
 }
@@ -655,6 +644,10 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     borderRadius: 20,
     backgroundColor: LucidColors.surfaceContainerLow,
     overflow: 'hidden',
+  },
+  confirmation: {
+    padding: 16,
+    gap: 16,
   },
   actionTitle: {
     fontSize: 14,

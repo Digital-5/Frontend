@@ -132,6 +132,56 @@ visuelle Idee. Für konkrete Werte gelten die Tokens und Komponenten der App.
   Einfügen, nicht die Gültigkeit der Einladung. Prüfe beide Themes bei 320
   Einheiten Breite und vergrößerter Schrift.
 
+### Bildschirmschutz
+
+- Neue Screens sind standardmäßig geschützt. Nur die Chatliste und die
+  Einstellungen vor der Anmeldung dürfen in [AppShell](src/views/AppShell.tsx)
+  der abschaltbaren Regel folgen. Entscheidend ist der angezeigte Inhalt:
+  Anmeldung und Aktivierung teilen sich den Routennamen mit der Chatliste.
+- [useScreenSecurity](src/views/useScreenSecurity.ts) wartet vor dem Anzeigen
+  auf die lokale Einstellung und die native Bestätigung. Bei einem Fehler
+  nur den erneuten Versuch anbieten. Beim Wechsel zwischen geschützten
+  Screens die Sperre nicht lösen.
+- Verwende [PrivacyModal](src/components/ScreenPrivacy.tsx) für Dialoge. Sie
+  liegen über dem Hauptfenster und brauchen eine eigene schwarze Abdeckung.
+  Öffne z. B. **New chat** erst nach der Bestätigung des Fensterschutzes.
+  Keine Kontaktnamen, Codes oder Nachrichten an `Alert.alert` übergeben:
+  Systemdialoge übernehmen den Schutz nicht zuverlässig. Im Hintergrund
+  keine Formulare zurücksetzen.
+
+#### Warum ein lokales Android-Modul?
+
+Auf iOS verwenden wir `expo-screen-capture`. Die Android-Version 8.0.10
+(Expo SDK 54) registriert ab Android 14 auch ohne JS-Listener einen
+[Screenshot-Callback](https://developer.android.com/about/versions/14/features/screenshot-detection)
+und deklariert für ältere Versionen Lesezugriffe auf Fotos. Berechtigungen
+aus dem Manifest zu entfernen schaltet den Callback nicht ab. Wir wollen
+Aufnahmen verhindern, nicht erkennen. Deshalb schließt [package.json](package.json)
+das Paket nur beim Android-Autolinking aus.
+
+Der Android-Build kompiliert bereits Kotlin. Das
+[lokale Expo-Modul](modules/d5-screen-security) hat eine einzige Schnittstelle:
+`setProtectedAsync(boolean)` setzt [FLAG_SECURE](https://developer.android.com/security/fraud-prevention/activities)
+und steuert ab Android 13 zusätzlich die Vorschau in der App-Übersicht.
+Auch beim Wiederherstellen eines Fensters nur auf dem UI-Thread arbeiten:
+Expo kann beim Kaltstart das erste Resume-Ereignis auf dem JS-Thread nachholen.
+Bildschirmregeln, Schalter und Speicherung bleiben in TypeScript.
+
+`setFlags` plant die Änderung zunächst nur ein. Beim Einschalten bleibt die
+Abdeckung bis zum nächsten geschützten Frame sichtbar. Beim Ausschalten muss
+zuerst ein Frame ohne private Inhalte gezeichnet sein. Teste deshalb auch
+eine laufende Bildschirmaufnahme beim Wechsel zwischen Einstellungen und
+Registrierung in beide Richtungen, nicht nur einzelne Screenshots.
+
+Bei jedem SDK-Upgrade prüfen, ob Expo den Schutz ohne Erkennung und zusätzliche
+Berechtigungen auch nach einem Fensterwechsel bietet. Dann das lokale Modul
+und die Android-Ausnahme entfernen. Bis dahin nach nativen Änderungen neu
+bauen, das zusammengeführte Manifest prüfen und auf einem leeren Testgerät
+Kaltstart, Rückkehr aus der App-Übersicht und beide Schalterstellungen testen.
+Bei ausgeschaltetem Schutz muss die abgemeldete Einstellungsseite in Aufnahmen
+sichtbar sein, die Registrierung dagegen nicht. Keine echten Codes oder Chats
+aufnehmen.
+
 ### Beispiel: eine Karte mit Aktion
 
 ```tsx

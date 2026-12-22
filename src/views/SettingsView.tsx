@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react';
-import { Alert, AppState, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, useWindowDimensions, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { Alert, AppState, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { palettes, type ThemePreference } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
-import LucidFonts from '../theme/lucidFonts';
+import LucidFonts, { LucidTypeScale } from '../theme/lucidFonts';
 import { checkServer, type ServerCheck } from '../service/api';
 import { getAppStats } from '../service/AppStats';
 import { DEFAULT_API_URL, getApiUrl, setApiUrl } from '../service/config';
@@ -16,6 +16,7 @@ import InboxProtection, { type InboxActions } from '../components/InboxProtectio
 import Invitations, { type InvitationActions } from '../components/Invitations';
 import ScreenHeader from '../components/ScreenHeader';
 import type { Account } from '../service/Messenger';
+import type { ScreenSecuritySetting } from './useScreenSecurity';
 
 type Props = {
   account: Account | null;
@@ -25,6 +26,7 @@ type Props = {
   onError: (operation: string, error: unknown) => void;
   themePreference: ThemePreference;
   onChangeTheme: (preference: ThemePreference) => Promise<void>;
+  screenSecurity?: ScreenSecuritySetting;
   onBack: () => void;
   invitationActions?: InvitationActions;
   onActivateAccount?: () => void;
@@ -34,6 +36,69 @@ type Props = {
 };
 
 const SERVER_CHECK_INTERVAL_MS = 15000;
+
+function ScreenSecurityCard({ enabled, busy, onChange }: ScreenSecuritySetting) {
+  const styles = useStyles();
+  const colors = palettes[useTheme()];
+  const [isFocused, setFocused] = useState(false);
+  const [status, setStatus] = useState<'idle' | 'saving' | 'failed'>('idle');
+  const isBusy = busy || status === 'saving';
+  const inFlight = useRef(false);
+
+  const change = async (next: boolean) => {
+    if (busy || inFlight.current || next === enabled) return;
+    inFlight.current = true;
+    setStatus('saving');
+    try {
+      await onChange(next);
+      setStatus('idle');
+    } catch {
+      setStatus('failed');
+    } finally {
+      inFlight.current = false;
+    }
+  };
+
+  return (
+    <>
+      <Text accessibilityRole="header" style={styles.sectionLabel}>Privacy</Text>
+      <View style={[styles.card, styles.privacyCard]}>
+        <View style={styles.switchRow}>
+          <Text accessible={false} style={styles.rowValue}>Screen security</Text>
+          <View style={[styles.switchFrame, isFocused && styles.switchFocused]}>
+            <Switch
+              accessible
+              focusable
+              accessibilityRole="switch"
+              accessibilityLabel="Screen security"
+              accessibilityHint="Controls screen capture for the chat list and signed-out settings. Sensitive screens stay protected."
+              accessibilityState={{ checked: enabled, disabled: isBusy, busy: isBusy }}
+              value={enabled}
+              disabled={isBusy}
+              onValueChange={change}
+              onFocus={() => setFocused(true)}
+              onBlur={() => setFocused(false)}
+              trackColor={{ false: colors.outline, true: colors.tertiaryText }}
+              thumbColor={colors.surface}
+              style={styles.securitySwitch}
+            />
+          </View>
+        </View>
+        {status === 'failed' && (
+          <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={[styles.privacyText, styles.error]}>
+            Could not save screen security. Try again.
+          </Text>
+        )}
+        <Text style={styles.privacyText}>
+          Block screenshots, screen recordings and app-switcher previews across D5 on this device where supported.
+        </Text>
+        <Text style={styles.privacyText}>
+          Turning this off allows capture of the chat list and signed-out settings only. Sign-up, invite codes, device transfer, identity verification and chats stay protected.
+        </Text>
+      </View>
+    </>
+  );
+}
 
 function ServerStatus({ baseUrl }: { baseUrl: string }) {
   const styles = useStyles();
@@ -96,7 +161,7 @@ function ServerStatus({ baseUrl }: { baseUrl: string }) {
 
 export default function SettingsView({
   account, inboxActions, lastError, onClearError, onError, themePreference, onChangeTheme, onBack,
-  notifications, invitationActions, onActivateAccount, isRestricted, onServerChange,
+  screenSecurity, notifications, invitationActions, onActivateAccount, isRestricted, onServerChange,
 }: Props) {
   const mode = useTheme();
   const colors = palettes[mode];
@@ -187,6 +252,8 @@ export default function SettingsView({
             <Text style={styles.hint}>Currently: {THEME_LABELS[mode]}</Text>
           )}
         </View>
+
+        {screenSecurity && <ScreenSecurityCard {...screenSecurity} />}
 
         {account && (
           <>
@@ -330,6 +397,12 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     paddingHorizontal: 4,
   },
   card: { backgroundColor: LucidColors.surfaceContainerLow, borderRadius: 16, padding: 16 },
+  privacyCard: { gap: 8 },
+  privacyText: { ...LucidTypeScale.bodyMd, color: LucidColors.onSurfaceVariant },
+  switchRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  switchFrame: { borderRadius: 14, borderWidth: 2, borderColor: LucidColors.surfaceContainerLow, paddingHorizontal: 4 },
+  switchFocused: { borderColor: LucidColors.primary },
+  securitySwitch: { minWidth: 48, minHeight: 48 },
   rowLabel: { fontSize: 12, fontFamily: LucidFonts.interMedium, color: LucidColors.onSurfaceVariant },
   rowGap: { marginTop: 12 },
   rowValue: { fontSize: 16, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurface, marginTop: 2 },

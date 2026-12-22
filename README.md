@@ -33,6 +33,23 @@ einem Mitgliedscode, ohne Chats, Konto-ID oder Schlüssel zu ersetzen. Bei einer
 Sperre pausiert die App die Zustellung, ohne lokale Daten zu löschen.
 **Move from my old phone** überträgt ein aktives Konto ohne Einladung.
 
+## Bildschirmschutz
+
+**Settings → Privacy → Screen security** ist auf dem Smartphone standardmäßig
+eingeschaltet. Die Auswahl gilt nur für dieses Gerät und bleibt nach einem
+Neustart erhalten. Der Schutz sperrt Bildschirmaufnahmen, soweit das
+Betriebssystem das unterstützt, und verdeckt den Inhalt im App-Umschalter.
+
+Wenn du ihn ausschaltest, lassen sich nur die Chatliste **einschließlich der
+Nachrichtenvorschau** und die Einstellungen vor der Anmeldung aufnehmen.
+Registrierung, Aktivierung, Kontoeinstellungen mit Einladungen, Gerätewechsel,
+neue Kontakte, Profile, Sicherheitsnummern, Unterhaltungen und Fotos bleiben geschützt.
+
+Android sperrt die Aufnahme über das App-Fenster. Auf iOS hängt die
+Aufnahmesperre von der Systemversion ab. Die Webvorschau bietet diesen
+Schutz nicht. Er gilt weder für andere Apps noch für das Gerät deines
+Gesprächspartners oder eine externe Kamera.
+
 ## Einstellungen und Entwicklerdiagnose
 
 - Unter **Settings → Appearance** lässt sich **System**, **Light** oder **Dark**
@@ -170,15 +187,19 @@ npm --version    # Sollte eine Version anzeigen
 
 ### Installation
 
+Für den [Bildschirmschutz](DEVELOPER_GUIDE.md#bildschirmschutz) brauchst du
+einen nativen Build. Expo Go enthält das lokale Android-Modul nicht.
+
 ```bash
 # Dependencies installieren
 npm install
 
-# Development Server starten
-npm start
+# App für die gewünschte Plattform bauen und starten
+npm run android   # oder: npm run ios (macOS)
+npm run web       # alternativ: Webvorschau
 ```
 
-Nach dem Start kannst du wählen:
+Mit `npm start` kannst du später den Entwicklungsserver starten und wählen:
 - **`w`** → Web im Browser öffnen (`http://localhost:8081`)
 - **`a`** → Android Emulator/Gerät
 - **`i`** → iOS Simulator (nur macOS)

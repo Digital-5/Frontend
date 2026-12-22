@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ActivityIndicator, Alert, AppState, BackHandler, Platform, ScrollView, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as SystemUI from 'expo-system-ui';
@@ -6,11 +6,13 @@ import ChatOverview from './ChatOverview';
 import SignupView from './SignupView';
 import ActivationView from './ActivationView';
 import { invitationError, useAccountAccess } from './useAccountAccess';
+import { useScreenSecurity } from './useScreenSecurity';
 import ChatView from './ChatView';
 import { pickChatPhoto } from './photoPicker';
 import SettingsView from './SettingsView';
 import ProfileView from './ProfileView';
 import ActionButton from '../components/ActionButton';
+import { PrivacyCover, ScreenPrivacy } from '../components/ScreenPrivacy';
 import TransferSendView from './TransferSendView';
 import TransferReceiveView from './TransferReceiveView';
 import { palettes, type ThemePreference } from '../theme/lucidColors';
@@ -23,7 +25,7 @@ import * as Messenger from '../service/Messenger';
 import type { Account, ChatMessage, Contact, Profile } from '../service/Messenger';
 import type { Chat } from './ChatOverview';
 
-type ViewName = 'chats' | 'chat' | 'settings' | 'profile' | 'transfer';
+type ViewName = 'chats' | 'newChat' | 'chat' | 'settings' | 'profile' | 'transfer';
 
 const invitationActions = {
   onLoad: Messenger.loadInvitation,
@@ -112,6 +114,11 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   const [pushError, setPushError] = useState('');
   const { access, checking, pollNow, refresh: checkAccess, claim, claimError } = useAccountAccess(account?.userId);
   const accountUserId = access?.canUseApp ? account?.userId : undefined;
+  const needsActivation = access?.canClaimInvite && (showActivation || !access.canUseApp);
+  // 'chats' also hosts signup and activation. Only known non-sensitive destinations may opt out.
+  const isChatList = currentView === 'chats' && !!accountUserId && !needsActivation;
+  const isGeneralSettings = currentView === 'settings' && !account;
+  const security = useScreenSecurity(!isChatList && !isGeneralSettings);
   const chatSession = useRef(0);
   const selectedChatRef = useRef<Contact | null>(null);
   selectedChatRef.current = currentView === 'chat' ? selectedChat : null;
@@ -282,10 +289,29 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
     Alert.alert('Account moved', 'Your account now lives on your new phone. This phone has been signed out.');
   }, []);
 
+  // Covering an inactive window must not restart the transfer completion effect.
+  const onReceived = useCallback((moved: Account) => {
+    setAccount(moved);
+    setCurrentView('chats');
+    void refresh().catch((e: unknown) => recordError('Load app data', e));
+  }, [recordError, refresh]);
+
+  if (security.error) {
+    return (
+      <View style={{ flex: 1, backgroundColor: LucidColors.surface, justifyContent: 'center', padding: 24, gap: 16 }}>
+        <Text accessibilityRole="alert" style={[LucidTypeScale.bodyMd, { color: LucidColors.errorText }]}>
+          {security.error}
+        </Text>
+        <ActionButton icon="refresh" label="Retry screen security" onPress={security.retry} />
+      </View>
+    );
+  }
+  if (!security.ready) return <PrivacyCover />;
   if (startup === 'loading') return <LoadingView />;
+  const present = (content: ReactNode) => <ScreenPrivacy covered={security.covered}>{content}</ScreenPrivacy>;
   if (startup !== 'ready') {
     const cleanup = startup === 'cleanupFailed';
-    return (
+    return present(
       <View style={{ flex: 1, backgroundColor: LucidColors.surface, justifyContent: 'center', padding: 24, gap: 16 }}>
         <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={{ color: LucidColors.errorText }}>
           {cleanup ? 'Could not check or finish account cleanup. Local data stays locked until this succeeds.'
@@ -297,8 +323,9 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   }
 
   if (currentView === 'settings') {
-    return (
+    return present(
       <SettingsView
+        screenSecurity={security.setting}
         inboxActions={inboxActions}
         account={account}
         isRestricted={!access?.canUseApp}
@@ -334,15 +361,8 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   }
 
   if (!account && currentView === 'transfer') {
-    return (
-      <TransferReceiveView
-        onBack={() => setCurrentView('chats')}
-        onDone={(moved) => {
-          setAccount(moved);
-          setCurrentView('chats');
-          void refresh().catch((e: unknown) => recordError('Load app data', e));
-        }}
-      />
+    return present(
+      <TransferReceiveView onBack={() => setCurrentView('chats')} onDone={onReceived} />
     );
   }
 
@@ -367,7 +387,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
         }
       }
     };
-    return (
+    return present(
       <SignupView
         pendingUsername={pendingUsername}
         onRetry={() => signup()}
@@ -380,8 +400,8 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   }
 
   if (access === undefined) return <LoadingView />;
-  if (access?.canClaimInvite && (showActivation || !access.canUseApp)) {
-    return (
+  if (needsActivation) {
+    return present(
       <ActivationView
         username={account.username}
         onSubmit={claim}
@@ -395,7 +415,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
 
   // A replacement may invalidate this phone while it is waiting to finish cleanup.
   if (!access?.canUseApp && !(currentView === 'transfer' && access === null)) {
-    return (
+    return present(
       <ScrollView style={{ backgroundColor: LucidColors.surface }}
         contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', padding: 24, gap: 16 }}>
         <Text accessibilityRole="header" style={[LucidTypeScale.headlineSm, { color: LucidColors.onSurface }]}>
@@ -413,7 +433,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   }
 
   if (currentView === 'transfer') {
-    return (
+    return present(
       <TransferSendView
         account={account}
         onBack={() => setCurrentView('profile')}
@@ -423,7 +443,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   }
 
   if (currentView === 'profile') {
-    return (
+    return present(
       <ProfileView
         account={account}
         profile={profile}
@@ -444,7 +464,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   }
 
   const contact = contacts.find(c => c.userId === selectedChat?.userId) ?? selectedChat;
-  return (
+  return present(
     <View style={{ flex: 1, backgroundColor: LucidColors.surface }}>
       {currentView === 'chat' && selectedChat && (
         <ChatView
@@ -502,8 +522,10 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
           }}
         />
       )}
-      {currentView === 'chats' && (
+      {(currentView === 'chats' || currentView === 'newChat') && (
         <ChatOverview
+          isAddingChat={currentView === 'newChat'}
+          onAddingChatChange={open => setCurrentView(open ? 'newChat' : 'chats')}
           chats={contacts.map((contact) => ({
             uuid: contact.userId,
             username: contact.username ?? '',
@@ -521,7 +543,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
             const contact = contacts.find((item) => item.userId === chat.uuid);
             if (contact) void openChat(contact).catch((e: unknown) => {
               recordError('Open chat', e);
-              Alert.alert('Could not open chat', errorText(e));
+              Alert.alert('Could not open chat', 'Try again. Details are available in Settings.');
             });
           }}
           onAddChat={async (username) => {

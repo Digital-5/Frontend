@@ -5,7 +5,6 @@ import {
   ActivityIndicator,
   Image,
   KeyboardAvoidingView,
-  Modal,
   ScrollView,
   StyleSheet,
   Text,
@@ -32,6 +31,7 @@ import { DeliveryGrantControl, type DeliveryGrantProps } from '../components/Del
 import { PhotoAction } from '../components/PhotoAction';
 import { PhotoBubble } from '../components/PhotoBubble';
 import { PhotoViewerModal } from '../components/PhotoViewerModal';
+import { PrivacyModal } from '../components/ScreenPrivacy';
 import { PhotoAccessError } from './photoPicker';
 import type { ChatMessage, ReplyRef } from '../service/Messenger';
 import { canRetry, failureHint, formatMessageTime, messageAccessibilityLabel, sendStatus, textStatusLabel } from './messageMeta';
@@ -402,7 +402,7 @@ export default function ChatView({
         onOpenProfile={() => setActiveModal('profile')}
         topInset={insets.top}
       />
-      <Modal visible={activeModal !== null} transparent animationType="fade" onRequestClose={closeProfile}>
+      <PrivacyModal visible={activeModal !== null} transparent animationType="fade" onRequestClose={closeProfile}>
         <KeyboardAvoidingView style={styles.modalOverlay} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <ScrollView contentContainerStyle={styles.modalContent} keyboardShouldPersistTaps="handled">
             <View style={styles.profileCard} accessibilityViewIsModal>
@@ -473,10 +473,10 @@ export default function ChatView({
             </View>
           </ScrollView>
         </KeyboardAvoidingView>
-      </Modal>
+      </PrivacyModal>
 
       {/* ── Message Actions Modal ─────────────────────────────────────────── */}
-      <Modal
+      <PrivacyModal
         visible={actionMessage !== null}
         transparent
         animationType="fade"
@@ -531,7 +531,7 @@ export default function ChatView({
             </View>
           )}
         </View>
-      </Modal>
+      </PrivacyModal>
 
       {/* ── Glass Input Bar ───────────────────────────────────────────────── */}
       <BlurView

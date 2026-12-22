@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Image,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -16,6 +15,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { themedStyles } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
 import { formatMessageTime } from '../views/messageMeta';
+import { PrivacyModal } from './ScreenPrivacy';
 import {
   PhotoExportError,
   PhotoPermissionError,
@@ -52,9 +52,9 @@ export function PhotoViewerModal({
 }: PhotoViewerModalProps) {
   if (!visible || !base64) return null;
   return (
-    <Modal visible transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
+    <PrivacyModal visible transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
       <ViewerContent base64={base64} label={label} timestamp={timestamp} onClose={onClose} />
-    </Modal>
+    </PrivacyModal>
   );
 }
 

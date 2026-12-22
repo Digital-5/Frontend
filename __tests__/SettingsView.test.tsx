@@ -12,6 +12,7 @@ jest.mock('react-native', () => ({
   View: 'View',
   Text: 'Text',
   TextInput: 'TextInput',
+  Switch: 'Switch',
   ScrollView: 'ScrollView',
   TouchableOpacity: 'TouchableOpacity',
   ActivityIndicator: 'ActivityIndicator',
@@ -113,6 +114,71 @@ describe('SettingsView account access', () => {
   }
 
   const press = (label: string) => act(async () => { fireEvent.press(screen.getByLabelText(label)); });
+
+  describe('Screen security', () => {
+    const toggle = () => screen.getByRole('switch', { name: 'Screen security' });
+
+    it('omits the Privacy section when screen security is unavailable', async () => {
+      const { props } = invitationSettings();
+      render(<SettingsView {...props} />);
+      await screen.findByLabelText('Create invite code');
+      expect(screen.queryByText('Privacy')).toBeNull();
+      expect(screen.queryByRole('switch', { name: 'Screen security' })).toBeNull();
+    });
+
+    it('uses the device setting signed in and out, without enabling notifications', async () => {
+      const { props } = invitationSettings();
+      const onChange = jest.fn(async (_enabled: boolean) => {});
+      const setting = { enabled: true, busy: false, onChange };
+      const notifications = { ...props.notifications, enabled: false };
+      const { rerender } = render(<SettingsView {...props} notifications={notifications} screenSecurity={setting} />);
+      await screen.findByLabelText('Create invite code');
+      expect(screen.getByText('Privacy')).toBeTruthy();
+      expect(screen.getByText(/screenshots, screen recordings and app-switcher previews/)).toBeTruthy();
+      expect(screen.getByText(/invite codes, device transfer, identity verification and chats stay protected/)).toBeTruthy();
+      expect(toggle()).toBeChecked();
+      await act(async () => { fireEvent(toggle(), 'valueChange', false); });
+      expect(onChange).toHaveBeenCalledWith(false);
+      expect(toggle()).toBeChecked();
+
+      rerender(<SettingsView {...props} account={null} screenSecurity={{ ...setting, enabled: false }} />);
+      expect(toggle()).not.toBeChecked();
+      await act(async () => { fireEvent(toggle(), 'valueChange', true); });
+      expect(onChange.mock.calls).toEqual([[false], [true]]);
+      expect(notifications.onEnable).not.toHaveBeenCalled();
+    });
+
+    it('ignores changes while busy and allows retry after a failed save without exposing details', async () => {
+      const { props } = invitationSettings();
+      let rejectSave!: (reason: Error) => void;
+      const onChange = jest.fn(async (_enabled: boolean) => {})
+        .mockImplementationOnce(() => new Promise<void>((_resolve, reject) => { rejectSave = reject; }));
+      const view = (busy: boolean) => <SettingsView {...props} account={null} screenSecurity={{ enabled: false, busy, onChange }} />;
+      const { rerender } = render(view(true));
+      await act(async () => {});
+      expect(screen.getByRole('switch', { name: 'Screen security', busy: true })).toBeDisabled();
+      fireEvent(toggle(), 'valueChange', true);
+      expect(onChange).not.toHaveBeenCalled();
+
+      rerender(view(false));
+      act(() => {
+        fireEvent(toggle(), 'valueChange', true);
+        fireEvent(toggle(), 'valueChange', true);
+      });
+      expect(onChange).toHaveBeenCalledTimes(1);
+      expect(toggle()).toBeDisabled();
+      await act(async () => rejectSave(new Error('not-for-display')));
+      expect(screen.getByRole('alert')).toHaveTextContent('Could not save screen security. Try again.');
+      expect(screen.queryByText(/not-for-display/)).toBeNull();
+      expect(props.onError).not.toHaveBeenCalled();
+      expect(toggle()).not.toBeChecked();
+      expect(toggle()).toBeEnabled();
+
+      await act(async () => { fireEvent(toggle(), 'valueChange', true); });
+      expect(onChange).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
+  });
 
   describe('Invitations', () => {
     it('exposes only the full code, on explicit copy or share, and removes it after cancellation', async () => {

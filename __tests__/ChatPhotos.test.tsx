@@ -4,6 +4,8 @@ import AppShell from '../src/views/AppShell';
 import * as Messenger from '../src/service/Messenger';
 import { pickChatPhoto, PhotoAccessError } from '../src/views/photoPicker';
 import { Alert, AppState, Platform, type AppStateStatus } from 'react-native';
+import * as Expo from 'expo';
+import * as SecureStore from 'expo-secure-store';
 import { accountInactive, ApiError, setRelayAccess, type AccountAccess } from '../src/service/api';
 import { loadThemePreference } from '../src/service/config';
 import { palettes } from '../src/theme/lucidColors';
@@ -62,6 +64,20 @@ function foregroundEvent() {
   return () => act(async () => change('active'));
 }
 
+test('signup stays hidden on protection failure even if screen security is off', async () => {
+  jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue('false');
+  const setProtectedAsync = jest.fn().mockRejectedValueOnce(new Error('private detail')).mockResolvedValue(undefined);
+  jest.spyOn(Expo, 'requireNativeModule').mockReturnValue({ setProtectedAsync });
+  jest.mocked(Messenger.getAccount).mockResolvedValue(null);
+  render(<AppShell />);
+  const retry = await screen.findByText('Retry screen security');
+  expect(screen.queryByLabelText('Invite code')).toBeNull();
+  expect(screen.queryByText(/private detail/)).toBeNull();
+  await tap(retry);
+  expect(screen.getByLabelText('Invite code')).toBeTruthy();
+  expect(setProtectedAsync.mock.calls).toEqual([[true], [true]]);
+});
+
 test('a pending signup can retry after a restart and must pass access before polling', async () => {
   jest.mocked(Messenger.getAccount).mockResolvedValueOnce(null);
   jest.mocked(Messenger.getPendingUsername).mockResolvedValueOnce('reader');
@@ -80,6 +96,9 @@ test('a pending signup can retry after a restart and must pass access before pol
 
 test('grace can be dismissed, but expiry requires activating the same account before polling resumes', async () => {
   const foreground = foregroundEvent();
+  jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue('false');
+  const setProtectedAsync = jest.fn(async (_enabled: boolean) => {});
+  jest.spyOn(Expo, 'requireNativeModule').mockReturnValue({ setProtectedAsync });
   const grace: AccountAccess = { status: 0, mode: 'GRACE', canUseApp: true, canClaimInvite: true, canInvite: false };
   jest.mocked(Messenger.refreshAccess).mockResolvedValueOnce(grace)
     .mockResolvedValueOnce({ ...grace, mode: 'ENFORCED', canUseApp: false });
@@ -89,8 +108,10 @@ test('grace can be dismissed, but expiry requires activating the same account be
   render(<AppShell />);
   await tap(await screen.findByText('Continue'));
   expect(screen.getByText('Open chat')).toBeTruthy();
+  expect(setProtectedAsync).toHaveBeenLastCalledWith(false);
   await foreground();
   expect(screen.getByText('Signed in as @self')).toBeTruthy();
+  expect(setProtectedAsync).toHaveBeenLastCalledWith(true);
   expect(screen.queryByText('Continue')).toBeNull();
   jest.mocked(Messenger.pollMessages).mockClear();
   fireEvent.changeText(screen.getByLabelText('Invite code'), code);

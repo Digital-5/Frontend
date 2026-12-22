@@ -3,7 +3,7 @@ jest.mock('react-native', () => {
   const React = jest.requireActual<typeof import('react')>('react');
   type MockRow = { id?: string; uuid?: string };
   return {
-    Pressable: 'Pressable', View: 'View', Text: 'Text', Image: 'Image', TextInput: 'TextInput', ActivityIndicator: 'ActivityIndicator',
+    Pressable: 'Pressable', View: 'View', Text: 'Text', Image: 'Image', TextInput: 'TextInput', ActivityIndicator: 'ActivityIndicator', Switch: 'Switch',
     KeyboardAvoidingView: 'View', ScrollView: 'View', TouchableOpacity: 'TouchableOpacity',
     Modal: ({ visible, children }: { visible: boolean; children: React.ReactNode }) => visible ? children : null,
     FlatList: ({ data, renderItem }: { data: MockRow[]; renderItem: (row: { item: MockRow }) => React.ReactNode }) =>
@@ -12,9 +12,11 @@ jest.mock('react-native', () => {
     Platform: { OS: 'android', select: (options: { android: string }) => options.android },
     Keyboard: { addListener: () => ({ remove() {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) },
     useWindowDimensions: () => ({ width: 360, height: 800 }),
-    useColorScheme: () => 'dark', AppState: { addEventListener: () => ({ remove() {} }) }, Alert: { alert: jest.fn() },
+    useColorScheme: () => 'dark', AppState: { currentState: 'active', addEventListener: () => ({ remove() {} }) }, Alert: { alert: jest.fn() },
   };
 });
+jest.mock('expo', () => ({ __esModule: true, requireNativeModule: () => ({ setProtectedAsync: async () => {} }) }));
+jest.mock('expo-secure-store', () => ({ __esModule: true, getItemAsync: async () => null, setItemAsync: async () => {} }));
 jest.mock('expo-system-ui', () => ({ setBackgroundColorAsync: async () => {} }));
 jest.mock('expo-status-bar', () => ({ StatusBar: () => null }));
 jest.mock('expo-blur', () => ({ BlurView: 'View' }));

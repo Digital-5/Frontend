@@ -3,6 +3,7 @@ import { Alert } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import ChatView from '../src/views/ChatView';
 import ChatOverview, { type Chat } from '../src/views/ChatOverview';
+import { ScreenPrivacy } from '../src/components/ScreenPrivacy';
 import type { ChatMessage } from '../src/service/Messenger';
 import { chatProps } from '../test/chatProps';
 
@@ -39,6 +40,7 @@ jest.mock('react-native', () => {
     Keyboard: { addListener: () => ({ remove() {} }) },
     Alert: { alert: jest.fn() },
     useColorScheme: () => 'dark',
+    useWindowDimensions: () => ({ width: 384, height: 832, fontScale: 1 }),
   };
 });
 
@@ -218,37 +220,46 @@ describe('ChatOverview chat management', () => {
   it('long-pressing a chat row opens management sheet and requires confirmation for Clear and Delete', async () => {
     const onClearChat = jest.fn(async () => {});
     const onDeleteChat = jest.fn(async () => {});
-    render(
-      <ChatOverview
-        chats={[sampleChat]}
-        onAddChat={async () => {}}
-        onOpenSettings={() => {}}
-        onOpenProfile={() => {}}
-        onClearChat={onClearChat}
-        onDeleteChat={onDeleteChat}
-      />,
+    const view = (covered: boolean) => (
+      <ScreenPrivacy covered={covered}>
+        <ChatOverview
+          chats={[sampleChat]}
+          isAddingChat={false}
+          onAddingChatChange={() => {}}
+          onAddChat={async () => {}}
+          onOpenSettings={() => {}}
+          onOpenProfile={() => {}}
+          onClearChat={onClearChat}
+          onDeleteChat={onDeleteChat}
+        />
+      </ScreenPrivacy>
     );
+    const { rerender } = render(view(false));
 
     await longPress(screen.getByText('Alice'));
     expect(screen.getByText('Clear chat history')).toBeTruthy();
     expect(screen.getByText('Delete chat')).toBeTruthy();
     expect(screen.getByText('Cancel')).toBeTruthy();
 
-    // Clear chat confirmation
     await tap(screen.getByText('Clear chat history'));
     expect(onClearChat).not.toHaveBeenCalled();
-    expect(Alert.alert).toHaveBeenCalledTimes(1);
-    const clearButtons = jest.mocked(Alert.alert).mock.calls[0][2] as { text: string; onPress?: () => void }[];
-    await act(async () => { clearButtons.find((b) => b.text === 'Clear')?.onPress?.(); });
+    expect(Alert.alert).not.toHaveBeenCalled();
+    expect(screen.getByText(/Remove all messages in your chat with Alice/)).toBeTruthy();
+    rerender(view(true));
+    expect(screen.getAllByTestId('privacy-cover')).toHaveLength(2);
+    rerender(view(false));
+    await tap(screen.getByText('Clear'));
     expect(onClearChat).toHaveBeenCalledWith(sampleChat);
 
-    // Delete chat confirmation
     await longPress(screen.getByText('Alice'));
     await tap(screen.getByText('Delete chat'));
+    expect(screen.getByText(/Delete your chat with Alice/)).toBeTruthy();
+    await tap(screen.getByText('Cancel'));
     expect(onDeleteChat).not.toHaveBeenCalled();
-    expect(Alert.alert).toHaveBeenCalledTimes(2);
-    const deleteButtons = jest.mocked(Alert.alert).mock.calls[1][2] as { text: string; onPress?: () => void }[];
-    await act(async () => { deleteButtons.find((b) => b.text === 'Delete')?.onPress?.(); });
+    await longPress(screen.getByText('Alice'));
+    await tap(screen.getByText('Delete chat'));
+    expect(Alert.alert).not.toHaveBeenCalled();
+    await tap(screen.getByText('Delete'));
     expect(onDeleteChat).toHaveBeenCalledWith(sampleChat);
   });
 });
