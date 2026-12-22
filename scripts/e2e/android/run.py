@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the native journey on a pair supplied by the disposable fixture owner."""
 import argparse
+import getpass
 import http.client
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import re
 import shlex
 import subprocess
 import sys
+import warnings
 
 from journey import APP, Fail, journey
 
@@ -53,6 +55,10 @@ class Guest:
     def shell(self, *args):
         return adb([*self.adb, 'shell', '-T', owned_command(self.name, args)])
 
+    def hierarchy(self):
+        # A fresh PTY streams the hierarchy; never leave a signup form in a dump file.
+        return adb([*self.adb, 'shell', '-tt', owned_command(self.name, ['uiautomator', 'dump', '/dev/tty'])])
+
     def check(self, sha, port):
         if self.shell('getprop', 'sys.boot_completed') != '1': raise Fail('guest not booted')
         path = self.shell('pm', 'path', APP)
@@ -76,6 +82,21 @@ def relay(directory):
     return port
 
 
+def private_entry(role):
+    if not sys.stdin.isatty() or not sys.stderr.isatty():
+        raise Fail('private local terminal required')
+    instruction = ('Enter the relay setup code directly on Bob.' if role == 'Bob' else
+                   'Create an invitation in Bob’s settings, enter it directly on Alice and return Bob to chats.')
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', getpass.GetPassWarning)
+        try:
+            ready = getpass.getpass(f'{instruction} Hide the keyboard; do not submit. Type READY here, never a code: ')
+        except (EOFError, getpass.GetPassWarning):
+            raise Fail('private confirmation unavailable') from None
+    if ready != 'READY':
+        raise Fail('private entry not confirmed')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--adb', default='adb')
@@ -96,7 +117,7 @@ def main():
     for guest in pair: guest.check(a.sha256, port)
     for guest in pair:
         if 'Error' in guest.shell('am', 'start', '-W', '-n', APP + '/.MainActivity'): raise Fail('launch failed')
-    journey(*pair, mark=lambda phase: print('observed', phase, flush=True))
+    journey(*pair, private_entry, mark=lambda phase: print('observed', phase, flush=True))
     print('NATIVE_UI_COMPLETE', flush=True)
 
 

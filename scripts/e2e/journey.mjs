@@ -1,18 +1,28 @@
-// ProtocolInteropTest passes its random loopback port as the only argument.
+// ProtocolInteropTest passes only its random loopback port in argv and one invitation on stdin.
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import process from 'node:process';
 import { bootDevice } from './device.mjs';
+import { registrationFields } from './test-invites.mjs';
 
 const base = `http://127.0.0.1:${process.argv[2]}/api/v1`;
 const text = 'fixture first', reply = 'fixture reply';
 const history = async (device, peer) => (await device.call('getMessages', peer)).map(m => [m.text, m.isSent]);
 const only = items => { assert.equal(items.length, 1); return items[0]; };
+async function register(device, username, inviteCode) {
+  const account = await device.call('register', username, inviteCode);
+  assert.deepEqual(await device.call('refreshAccess'), {
+    status: 1, canUseApp: true, canInvite: true, canClaimInvite: false, mode: 'ENFORCED',
+  });
+  return account;
+}
 let sender = bootDevice('sender', base, { dropResponse: true });
 const recipient = bootDevice('recipient', base);
 try {
-  const alice = await sender.call('register', 'fixturealice');
-  const bob = await recipient.call('register', 'fixturebob');
+  const alice = await register(sender, 'fixturealice', (await registrationFields()).inviteCode);
+  const invitation = await sender.call('createInvitation');
+  assert(!Object.hasOwn(invitation, 'revocationSecret') && invitation.expiresAt > Date.now());
+  const bob = await register(recipient, 'fixturebob', invitation.inviteCode);
   const aid = alice.userId, bid = bob.userId;
   await sender.call('startChat', bob.username);
   await recipient.call('enableInboxProtection');

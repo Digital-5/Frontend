@@ -65,11 +65,11 @@ class UI:
     def __init__(self, device, role): self.dev, self.role = device, role
 
     def tree(self):
-        # A failed dump must not allow the previous tree to be consumed.
-        p='/data/local/tmp/d5-ui.xml'
-        self.dev.shell('rm','-f',p)
-        self.dev.shell('uiautomator','dump',p)
-        try: return ET.fromstring(self.dev.shell('cat',p))
+        # UIAutomator can append a status line after the XML on the PTY.
+        xml, end, tail = self.dev.hierarchy().partition('</hierarchy>')
+        if not end or tail.strip() not in ('', 'UI hierarchy dumped to: /dev/tty', 'UI hierchary dumped to: /dev/tty'):
+            raise Fail(self.role+': invalid hierarchy')
+        try: return ET.fromstring(xml + end)
         except ET.ParseError: raise Fail(self.role+': invalid hierarchy') from None
 
     def swipe(self, rect):
@@ -107,11 +107,13 @@ class UI:
         if re.search(r'\bmInputShown=true\b',self.dev.shell('dumpsys','input_method')):
             self.dev.shell('input','keyevent','4')
 
-    def signup(self,name):
+    def signup(self,name,private_entry):
         self.see('Sign Up'); self.click('Settings')
         # On a clean install the URL is bundled, not a persisted personal setting.
         self.until(lambda root:one(root,lambda n:n.get('class')=='android.widget.EditText' and n.get('text')==BASE),'local API URL',True)
-        self.see('Online',True); self.click('Back'); self.fill('Username',name); self.click('Create account'); self.see('New chat')
+        self.see('Online',True); self.click('Back'); self.fill('Username',name)
+        private_entry(self.role)
+        self.click('Create account'); self.see('New chat')
 
     def open_chat(self,name):
         self.click('New chat'); self.fill('Username',name); self.click('Start chat'); self.see('View profile for '+name)
@@ -146,10 +148,10 @@ def watch_denied(a, b, peer, body, positive=None, seconds=9):
         if samples >= 3 and started >= end: return denied
         time.sleep(.4)
 
-def journey(alice,bob,mark):
+def journey(alice,bob,private_entry,mark):
     a,b=UI(alice,'Alice'),UI(bob,'Bob'); tag=secrets.token_hex(4); an,bn='alice'+tag,'bob'+tag
     before,good,reply,after,live=[s+' '+tag for s in ('Pending note','Hello Bob','Hello Alice','Revoked note','Still online')]
-    b.signup(bn); a.signup(an); mark('two-registrations')
+    b.signup(bn, private_entry); a.signup(an, private_entry); mark('two-registrations')
     b.click('Settings'); b.see('Inbox protection is off',True); b.click('Enable inbox protection',True); b.see('Inbox protection is on'); b.click('Back')
     # Pre-open by username to bind the contact name even before a first inbound envelope.
     b.open_chat(an); b.see('No messages yet')

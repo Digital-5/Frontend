@@ -12,7 +12,9 @@ import { hostAdapters, observeFetch } from './host.mjs';
 
 export function bootDevice(side, base, { dropResponse = false } = {}) {
   assert(['sender', 'recipient'].includes(side));
-  const worker = fork(new URL(import.meta.url), [side, base, String(dropResponse)], { serialization: 'advanced' });
+  const worker = fork(new URL(import.meta.url), [side, base, String(dropResponse)], {
+    serialization: 'advanced', stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+  });
   let pending, closed = false;
   const failed = () => pending?.reject(new Error('Worker stopped'));
   worker.on('error', failed); worker.on('exit', () => { closed = true; failed(); });
