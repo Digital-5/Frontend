@@ -1,10 +1,9 @@
-// WARNING: On web platform, expo-secure-store falls back to unencrypted localStorage.
-// Do not store private keys when running on web without additional encryption.
+// SecureStore is native-only. Never fall back to browser storage for private keys.
 import * as SecureStore from 'expo-secure-store';
+import { CHUNK_SIZE } from './ChunkedValue';
 
 // SecureStore warns above ~2 KB per value and only allows [A-Za-z0-9._-] in keys.
 // ML-KEM private keys and sessions are larger, so values are split into chunks.
-const CHUNK_SIZE = 1800;
 
 const countKey = (key: string) => `${key}.n`;
 const chunkKey = (key: string, i: number) => `${key}.c${i}`;

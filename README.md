@@ -45,6 +45,8 @@ which runs automatically on `npm install`, `npm start`, and `npm run android`.
 Run it manually before a direct Gradle build or after rebuilding
 `SignalProtocolReactLib`. Private keys and sessions stay in SecureStore; chats
 and contacts are cached in memory and saved as encrypted files.
+The web preview keeps signed-out Settings available. Use the mobile app to
+create or move an account: the browser build has no native SecureStore or WebView.
 
 1. In Firebase **Project settings**, add an Android app with package
    `com.digital5.messenger`. Download `google-services.json` into the Frontend
@@ -79,13 +81,37 @@ The push says only **“You have a new message”**: no sender, chat ID, plainte
 or ciphertext is sent to FCM. Opening the app fetches encrypted messages from the
 Backend as usual. Push delivery is best effort; messaging also works without it.
 
+### Inbox protection and retries
+
+Deploy the matching backend through migration V13 on every relay instance first. In **Settings**, **Enable inbox protection** allows only approved senders to deliver new texts and photos. This is one-way and cannot be switched off. Opening a chat grants nothing. Use **Request permission to send** in a contact’s profile. The recipient can accept, decline or block in Settings. **Accept** applies only to the request shown. If it changed, refresh the list and decide again. **Allow delivery** in a profile is a separate grant.
+
+After approval or a temporary first-contact failure, tap the failed text to retry. The 24-hour retry window begins when D5 prepares an encrypted envelope, not when you wrote the draft. For **Inbox full**, wait for the recipient to free space, then tap to retry. D5 keeps the original encrypted bytes, ID and timestamp. Only a matching 201 envelope confirms sending. **Delivery uncertain** is not proof of failure: use the retry action if offered rather than sending a new copy.
+
+Deleting the message, clearing the chat or deleting the chat stops its local retries, not mail the relay already accepted. Deleting a chat removes its visible history and alias but keeps the session and any required identity check.
+
+### Comparing security codes
+
+A username lookup opens a chat; it does not verify a person. On first contact you can send without verifying, or choose **Compare security codes**. Compare both full codes in person or on a trusted call: your code should be the contact code on the other device, and vice versa.
+
+If the contact’s identity changes, verification is cleared. Text stays on this device, including after restarting. **Not now** leaves it on hold. **Codes don’t match — cancel** cancels the reviewed sends without trusting the key. Only confirm a match if the codes agree; the button names how many held messages it will send. A change alone does not explain why the key changed.
+
+### Moving to a new phone
+
+If a waiting message came from a different phone, ask the sender to message you from their current phone and compare codes there before retrying the move. Only after a fresh relay check and a verified match can you explicitly discard the listed previous-phone messages. Ask for a resend first. A failed lookup or missing local key does not authorize discard.
+
+After the new phone takes over, **Retry cleanup** on the old phone removes local keys, chats and contacts. It does not repeat the transfer. An interrupted cleanup resumes on startup before chats, polling or signup become available.
+
 ### Sending a private photo
 
 Open the updated app on both devices at least once so the recipient advertises support. In a one-to-one chat, choose a photo from the gallery. The sender resizes and re-encodes it as a still JPEG, then encrypts it on-device. Only ciphertext is uploaded: the file key and receipt proof travel in a separate end-to-end encrypted chat message. The sender and recipient do not need to be online at the same time.
 
-A clock icon (uploading or queued) is not “delivered”; the checkmark appears only after the recipient has verified and saved the picture. If 14 days pass without confirmation, the bubble turns grey with “(not sent – tap to retry)”; tap it while the local photo is still available. This creates a fresh encrypted transfer, not a duplicate chat message. Expiry applies to the server transfer, not local chat history or the next text in the conversation.
+A clock on an outgoing photo means it is uploading or queued. Only a matching receipt earns the photo checkmark (“Saved on recipient’s device”); the text checkmark means “Sent to server”. Neither means the message was opened. If 14 days pass without confirmation, tap the grey bubble (“delivery unconfirmed – tap to retry”) while the local photo is still available. This creates a fresh encrypted transfer, not a duplicate chat message. Expiry applies to the server transfer, not local chat history or the next text in the conversation.
 
-If a contact moves to a new phone, old photo jobs stop rather than forwarding an old file key or retrying the photo for the new identity. Check the new safety number in the chat and choose the photo again if you still want to send it. The matching backend must check `X-Recipient-Identity-Key` on blob uploads and `recipientIdentityKey` on descriptor envelopes under its account-transfer lock.
+If a contact’s identity changes, old photo jobs stop rather than forwarding an old file key or retrying the photo for the new identity. Check the new safety number in the chat and choose the photo again if you still want to send it. New uploads use `X-Photo-Staged: true`. Only acceptance of the encrypted message with `X-Photo-Transfer-Id` makes the bytes available. If delivery is refused, an unlinked upload does not block a phone move.
+
+### Release checks
+
+Run `npm run typecheck`, `npm run lint`, `npm test -- --runInBand` and `node --test scripts/test-*.mjs`. Check the paired builds with the [cold retry journey](scripts/e2e/README.md). On two Android devices, verify denial, approval, manual retry and revocation in the app.
 
 For a release check, turn off push and take the recipient offline, then send a photo followed by text. Close the sender, restart a staging API with the same database, and open only the recipient. Verify both appear and that delivery is confirmed when the sender returns. Also check the gallery-cancel and expired-retry flows on a native build; mock picker tests do not exercise OS permissions or the native JPEG encoder.
 

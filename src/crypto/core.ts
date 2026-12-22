@@ -5,6 +5,7 @@ import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
 import {
   createAuthToken,
   decrypt,
+  DecryptionFailedError, InvalidSerializedStateError,
   deserializeIdentity,
   deserializeKemPreKey,
   deserializeMessage,
@@ -66,6 +67,19 @@ function outgoing(session: Session, message: RatchetMessage | InitialMessage) {
     type: messageType(message),
     ...peerIdentity(session.remoteIdentityKey),
   };
+}
+
+// Preserve explicit protocol rejections across the WebView as data. Storage,
+// engine and unexpected failures still reject the call and must be retried.
+function readMessage(content: string) {
+  try { return deserializeMessage(content); } catch (e) {
+    if (e instanceof InvalidSerializedStateError) return null;
+    throw e;
+  }
+}
+function decryptionFailure(e: unknown) {
+  if (e instanceof DecryptionFailedError) return null;
+  throw e;
 }
 
 export const ops = {
@@ -142,7 +156,8 @@ export const ops = {
   },
 
   async inspect(p: { content: string }) {
-    const message = deserializeMessage(p.content);
+    const message = readMessage(p.content);
+    if (!message) return null;
     if (!isInitialMessage(message)) return { initial: false as const };
     return {
       initial: true as const,
@@ -153,7 +168,10 @@ export const ops = {
   },
 
   async decrypt(p: { session: string; content: string }) {
-    const result = await decrypt(deserializeSession(p.session), deserializeMessage(p.content));
+    const message = readMessage(p.content);
+    if (!message) return null;
+    const result = await decrypt(deserializeSession(p.session), message).catch(decryptionFailure);
+    if (!result) return null;
     return {
       session: serializeSession(result.session),
       text: decoder.decode(result.plaintext),
@@ -172,7 +190,8 @@ export const ops = {
         oneTimePreKey: p.oneTimePreKey ? deserializeOneTimePreKey(p.oneTimePreKey) : undefined,
       },
       message,
-    );
+    ).catch(decryptionFailure);
+    if (!result) return null;
     return {
       session: serializeSession(result.session),
       text: decoder.decode(result.plaintext),

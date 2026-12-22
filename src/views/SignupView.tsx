@@ -32,6 +32,7 @@ export default function SignupView({ onSubmit, error, onOpenSettings, onMoveFrom
   const [username, setUsername] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const isWebPreview = Platform.OS === 'web';
 
   useEffect(() => {
     if (Platform.OS !== 'android') return;
@@ -91,20 +92,23 @@ export default function SignupView({ onSubmit, error, onOpenSettings, onMoveFrom
             keyboardAppearance={mode}
             style={styles.input}
             placeholder="Username"
+            editable={!isWebPreview}
             value={username}
             onChangeText={setUsername}
             autoCapitalize="none"
             autoCorrect={false}
             placeholderTextColor={LucidColors.onSurfaceVariant}
           />
-          <Text style={styles.hint}>Use 4-30 lowercase letters or numbers.</Text>
+          <Text style={styles.hint}>
+            {isWebPreview ? 'Use the mobile app to create or move an account.' : 'Use 4-30 lowercase letters or numbers.'}
+          </Text>
         </View>
 
         {/* Request access button */}
         <TouchableOpacity
           onPress={handleSignup}
           activeOpacity={0.85}
-          disabled={!/^[a-z0-9]{4,30}$/.test(username) || submitting}
+          disabled={isWebPreview || !/^[a-z0-9]{4,30}$/.test(username) || submitting}
         >
           <LinearGradient
             colors={
@@ -122,7 +126,7 @@ export default function SignupView({ onSubmit, error, onOpenSettings, onMoveFrom
           </LinearGradient>
         </TouchableOpacity>
         {!!error && <Text style={styles.errorText}>{error}</Text>}
-        {onMoveFromOldPhone && (
+        {!isWebPreview && onMoveFromOldPhone && (
           <TouchableOpacity
             accessibilityRole="button"
             onPress={onMoveFromOldPhone}

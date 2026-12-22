@@ -91,7 +91,11 @@ test.each(['malformed record', 'escaped literal'] as const)(
     const literal = encodePhoto(photo().d);
     const escaped = kind === 'escaped literal';
     const text = escaped ? literal : '[Photo]';
-    await receive(escaped ? escapePhotoText(literal) : PHOTO_PREFIX + 'unfinished');
+    // The first pin may create the contact after the receive journal was timestamped.
+    let tick = 1_000;
+    const clock = jest.spyOn(Date, 'now').mockImplementation(() => ++tick);
+    try { await receive(escaped ? escapePhotoText(literal) : PHOTO_PREFIX + 'unfinished'); }
+    finally { clock.mockRestore(); }
     const [row] = await messenger.getMessages(peer);
     expect(row.text).toBe(text);
     expect(row.photo).toBeUndefined();

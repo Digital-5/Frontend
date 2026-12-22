@@ -4,6 +4,7 @@ import * as Clipboard from 'expo-clipboard';
 import ChatView from '../src/views/ChatView';
 import ChatOverview, { type Chat } from '../src/views/ChatOverview';
 import type { ChatMessage } from '../src/service/Messenger';
+import { chatProps } from '../test/chatProps';
 
 // This project runs Jest in Node: replace native host views, while rendering Modal children when visible.
 jest.mock('react-native', () => {
@@ -34,7 +35,7 @@ jest.mock('react-native', () => {
       absoluteFillObject: {},
       hairlineWidth: 1,
     },
-    Platform: { OS: 'android' },
+    Platform: { OS: 'android', select: (options: { android: string }) => options.android },
     Keyboard: { addListener: () => ({ remove() {} }) },
     Alert: { alert: jest.fn() },
     useColorScheme: () => 'dark',
@@ -42,6 +43,7 @@ jest.mock('react-native', () => {
 });
 
 jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(async () => {}) }));
+jest.mock('../src/service/photoActions', () => ({ savePhotoToLibrary: jest.fn(), sharePhoto: jest.fn() }));
 jest.mock('expo-blur', () => ({ BlurView: 'View' }));
 jest.mock('react-native-svg', () => ({ __esModule: true, default: 'Svg', Path: 'Path' }));
 jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
@@ -56,6 +58,7 @@ jest.mock('../src/components', () => ({
 jest.mock('../src/components/PhotoAction', () => ({ PhotoAction: () => null }));
 jest.mock('../src/views/AddChatView', () => () => null);
 jest.mock('../src/views/photoPicker', () => ({ PhotoAccessError: class extends Error {} }));
+jest.mock('../src/service/config', () => ({ getApiUrl: () => 'fixture' }));
 jest.mock('../assets/profile.jpeg', () => 1);
 
 Object.assign(globalThis, { IS_REACT_NATIVE_TEST_ENVIRONMENT: true });
@@ -97,17 +100,12 @@ function renderChat(messages: ChatMessage[], overrides: Partial<Parameters<typeo
   const onDeleteMessage = jest.fn(async () => {});
   render(
     <ChatView
+      {...chatProps}
       chatPartnerName="Alice"
       messages={messages}
-      loadingMessages={false}
-      onBack={() => {}}
       onSend={onSend}
       peer="peer-1"
-      onChoosePhoto={async () => {}}
-      onLoadPhoto={async () => null}
-      onRetry={async () => {}}
       onDeleteMessage={onDeleteMessage}
-      onRename={async () => {}}
       {...overrides}
     />,
   );

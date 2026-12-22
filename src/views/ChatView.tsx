@@ -26,12 +26,15 @@ import { palettes } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
 import { ChatHeader, Icon, IdentityChangedNotice, SafetyNumber } from '../components';
+import { IdentityReview, type IdentityReviewProps } from '../components/IdentityReview';
+import { DELIVERY_DENIED_HINT } from '../service/DeliveryDenied';
+import { DeliveryGrantControl, type DeliveryGrantProps } from '../components/DeliveryGrantControl';
 import { PhotoAction } from '../components/PhotoAction';
 import { PhotoBubble } from '../components/PhotoBubble';
 import { PhotoViewerModal } from '../components/PhotoViewerModal';
 import { PhotoAccessError } from './photoPicker';
 import type { ChatMessage, ReplyRef } from '../service/Messenger';
-import { failureHint, formatMessageTime, messageAccessibilityLabel, sendStatus } from './messageMeta';
+import { canRetry, failureHint, formatMessageTime, messageAccessibilityLabel, sendStatus, textStatusLabel } from './messageMeta';
 import { MessageMeta } from '../components/MessageMeta';
 
 const HEADER_CONTENT_HEIGHT = 60;
@@ -49,15 +52,15 @@ const showAlert = (title: string, text: string) => {
 const metaSpacer = (time: string) =>
   ` \u00a0${time.replace(/\d/g, '\u2007').replace(/:/g, '\u00a0')}${'\u00a0'.repeat(7)}`;
 
-type ChatViewProps = {
+type ChatViewProps = DeliveryGrantProps & {
   chatPartnerName?: string;
   profilePicture?: ImageSourcePropType;
   onBack: () => void;
   username?: string;
+  trust: IdentityReviewProps;
   messages: ChatMessage[];
   loadingMessages: boolean;
   onSend: (_text: string, _replyTo?: ReplyRef) => void;
-  peer: string;
   onChoosePhoto: () => Promise<void>;
   onLoadPhoto: (_peer: string, _id: string) => Promise<string | null>;
   /** Retries a failed sent message (text or photo). */
@@ -73,10 +76,15 @@ export default function ChatView({
   profilePicture,
   onBack,
   username,
+  trust,
   messages,
   loadingMessages,
   onSend,
   peer,
+  onReadProtection,
+  onRequestDelivery,
+  onReadGrant,
+  onSetGrant,
   onChoosePhoto,
   onLoadPhoto,
   onRetry,
@@ -95,13 +103,14 @@ export default function ChatView({
   const [message, setMessage] = useState('');
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [measuredBarHeight, setMeasuredBarHeight] = useState(0);
+  const [reviewHeight, setReviewHeight] = useState(0);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const flatListRef = useRef<FlatList<ChatMessage>>(null);
   const scrolledUpRef = useRef(false);
   const prevCount = useRef(messages.length);
   const reversedMessages = useMemo(() => [...messages].reverse(), [messages]);
   const minBarHeight = keyboardVisible ? INPUT_BAR_CONTENT_HEIGHT : INPUT_BAR_HEIGHT;
-  const topClearance = HEADER_HEIGHT + 12;
+  const topClearance = HEADER_HEIGHT + reviewHeight + 12;
   const bottomClearance = (measuredBarHeight > 0 ? measuredBarHeight : minBarHeight) + 12;
   const [activeModal, setActiveModal] = useState<'profile' | 'rename' | null>(null);
   const [actionMessage, setActionMessage] = useState<ChatMessage | null>(null);
@@ -149,9 +158,13 @@ export default function ChatView({
     if (!saving) setActiveModal(activeModal === 'rename' ? 'profile' : null);
   };
 
+  // The durable chat row, not transient input state, owns a held draft. Keep it visible
+  // in the composer after a restart without overwriting anything typed in the meantime.
+  const heldDraft = messages.find(m => m.held);
+  const canSend = !!message.trim() && !heldDraft && !loadingMessages;
   const handleSend = () => {
+    if (!canSend) return;
     const text = message.trim();
-    if (!text) return;
     const reply = replyingTo;
     setMessage('');
     setReplyingTo(null);
@@ -254,6 +267,7 @@ export default function ChatView({
             const isPending = isSent && item.pending;
             const status = sendStatus(item);
             const isFailed = status === 'failed';
+            const retryable = canRetry(item);
             const bubbleColor = isFailed ? LucidColors.outline : isSent ? LucidColors.sentBubble : LucidColors.receivedBubble;
             const textColor = isSent ? LucidColors.onAction : LucidColors.onReceivedBubble;
             const time = formatMessageTime(item.timestamp);
@@ -269,12 +283,12 @@ export default function ChatView({
             };
             return (
               <Pressable
-                onPress={isFailed ? retry : undefined}
+                onPress={retryable ? retry : undefined}
                 onLongPress={() => setActionMessage(item)}
                 accessible
-                accessibilityRole={isFailed ? 'button' : undefined}
+                accessibilityRole={retryable ? 'button' : undefined}
                 accessibilityLabel={messageAccessibilityLabel(item)}
-                accessibilityHint={isFailed ? 'Double tap to retry sending' : undefined}
+                accessibilityHint={retryable ? item.failureReason === 'deliveryDenied' ? DELIVERY_DENIED_HINT : 'Double tap to retry sending' : undefined}
                 needsOffscreenAlphaCompositing={isPending}
                 style={[
                   styles.bubble,
@@ -318,6 +332,10 @@ export default function ChatView({
                     {/* Glyph-free spacer that reserves room on the last line for the time pinned to the corner. */}
                     <Text style={[styles.messageText, { color: textColor }]}>
                       {item.text}{isFailed ? ` ${failureHint(item)}` : ''}
+                      {status && status !== 'failed' && status !== 'sending' && (
+                        <Text style={styles.statusCaption}>{`\n${textStatusLabel(item)}${item.retryExact ? ' — tap to retry' : ''}`}</Text>
+                      )}
+                      {isFailed && item.failureReason === 'deliveryDenied' ? `\n${DELIVERY_DENIED_HINT}` : ''}
                       <Text style={styles.metaSpacer} accessible={false} importantForAccessibility="no">
                         {metaSpacer(time)}
                       </Text>
@@ -336,7 +354,6 @@ export default function ChatView({
           }}
           keyExtractor={(item) => item.id}
         />
-      
 
         {/* Loading / empty-state overlay */}
         {(loadingMessages || messages.length === 0) && (
@@ -352,7 +369,7 @@ export default function ChatView({
             ) : (
               <View style={styles.emptyMessages}>
                 <Text style={styles.emptyText}>No messages yet</Text>
-                <Text style={styles.emptySubtext}>Send a message to start the conversation</Text>
+                <Text style={styles.emptySubtext}>Tap the contact’s name to manage who can send to you.</Text>
               </View>
             )}
           </View>
@@ -373,6 +390,10 @@ export default function ChatView({
       </View>
 
       {/* ── Glass Chat Header ──────────────────────────────────────────────── */}
+      <View style={[styles.reviewOverlay, { top: HEADER_HEIGHT }]}
+        onLayout={e => setReviewHeight(Math.ceil(e.nativeEvent.layout.height))}>
+        <IdentityReview {...trust} />
+      </View>
       <ChatHeader
         profilePicture={avatar}
         chatPartnerName={chatPartnerName}
@@ -419,14 +440,20 @@ export default function ChatView({
                   </TouchableOpacity>
                 </View>
               )}
+              {activeModal === 'profile' && (
+                <DeliveryGrantControl key={peer} peer={peer} onReadGrant={onReadGrant} onSetGrant={onSetGrant}
+                  onReadProtection={onReadProtection} onRequestDelivery={onRequestDelivery} />
+              )}
               {!!username && <Text style={styles.emptySubtext}>@{username}</Text>}
               {activeModal === 'profile' && (
                 <View style={styles.safetyBlock}>
                   <Text style={styles.safetyLabel}>Safety number</Text>
-                  <SafetyNumber value={safetyNumber} />
-                  <Text style={styles.safetyHint}>
+                  {trust.isRequired && !safetyNumber ? (
+                    <Text style={styles.safetyHint}>The current safety number is unavailable. Use Compare security codes to check again.</Text>
+                  ) : <SafetyNumber value={safetyNumber} />}
+                  {!!safetyNumber && <Text style={styles.safetyHint}>
                     Should match the number in {chatPartnerName}'s own profile.
-                  </Text>
+                  </Text>}
                 </View>
               )}
               {activeModal === 'rename' ? (
@@ -556,15 +583,16 @@ export default function ChatView({
             style={styles.input}
             placeholder="Type a message..."
             placeholderTextColor={LucidColors.onSurfaceVariant}
-            value={message}
+            value={heldDraft?.text ?? message}
+            editable={!heldDraft}
             onChangeText={setMessage}
             multiline
             maxLength={2000}
           />
-          <TouchableOpacity accessibilityLabel="Send message" onPress={handleSend} activeOpacity={0.85} disabled={!message.trim()}>
+          <TouchableOpacity accessibilityLabel="Send message" onPress={handleSend} activeOpacity={0.85} disabled={!canSend}>
             <LinearGradient
               colors={
-                message.trim()
+                canSend
                   ? [LucidColors.actionGradientStart, LucidColors.primaryDim]
                   : [LucidColors.surfaceContainerHigh, LucidColors.surfaceContainerHigh]
               }
@@ -572,7 +600,7 @@ export default function ChatView({
               end={{ x: 1, y: 1 }}
               style={styles.sendButton}
             >
-              <Ionicons name="send" size={18} color={!message.trim() && mode === 'light' ? LucidColors.onSurfaceVariant : LucidColors.onAction} />
+              <Ionicons name="send" size={18} color={!canSend && mode === 'light' ? LucidColors.onSurfaceVariant : LucidColors.onAction} />
             </LinearGradient>
           </TouchableOpacity>
         </View>
@@ -735,6 +763,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   receivedMeta: { marginRight: 6 },
   // Pinned to the bubble's bottom padding so it lines up with the last text line.
   sentMeta: { position: 'absolute', right: 10, bottom: 10 },
+  statusCaption: { fontSize: 11 },
   metaSpacer: { fontSize: 11 },
   sentBubble: {
     alignSelf: 'flex-end',
@@ -764,6 +793,11 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   },
   chatBody: {
     flex: 1,
+  },
+  reviewOverlay: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
   },
   messagesArea: {
     flex: 1,

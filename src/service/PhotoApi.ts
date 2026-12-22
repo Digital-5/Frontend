@@ -78,7 +78,8 @@ export function uploadPhoto(
 ): Promise<PhotoStatus> {
   return request(token, `${encodeURIComponent(transfer)}?recipient=${encodeURIComponent(recipient)}`, {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/octet-stream', 'X-Receipt-Hash': receiptHash, 'X-Recipient-Identity-Key': recipientIdentityKey },
+    headers: { 'Content-Type': 'application/octet-stream', 'X-Receipt-Hash': receiptHash,
+      'X-Recipient-Identity-Key': recipientIdentityKey, 'X-Photo-Staged': 'true' },
     body: new Uint8Array(bytes).buffer,
   }, readStatus);
 }

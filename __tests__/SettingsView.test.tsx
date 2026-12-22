@@ -73,6 +73,8 @@ describe('SettingsView Appearance Color mode buttons', () => {
       <ThemeContext.Provider value={themePreference === 'light' ? 'light' : 'dark'}>
         <SettingsView
           account={null}
+          inboxActions={{ onReadProtection: jest.fn(), onEnableProtection: jest.fn(), onReadRequests: jest.fn(),
+            onAccept: jest.fn(), onDecline: jest.fn(), onBlock: jest.fn() }}
           lastError=""
           onClearError={() => {}}
           onError={() => {}}

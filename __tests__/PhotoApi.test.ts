@@ -39,6 +39,7 @@ test('uploads only the selected byte range and puts the hash in a header', async
   const { headers, body } = expectRequest(`${base}/id%2F1?recipient=a%2Bb%20%26c`, 'PUT');
   expect(headers.get('Content-Type')).toBe('application/octet-stream');
   expect(headers.get('X-Receipt-Hash')).toBe('test-hash');
+  expect(headers.get('X-Photo-Staged')).toBe('true');
   expect(headers.get('X-Recipient-Identity-Key')).toBe('peer-key');
   expect(new Uint8Array(await new Response(body).arrayBuffer())).toEqual(Uint8Array.of(0, 255, 128));
 });

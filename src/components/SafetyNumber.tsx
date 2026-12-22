@@ -8,7 +8,7 @@ type Props = {
 
 /**
  * A safety number laid out as 3 rows of 4 groups, the same layout as the
- * "moved to a new phone" notice, so two screens can be compared group by group.
+ * identity-change notice, so two screens can be compared group by group.
  */
 export default function SafetyNumber({ value }: Props) {
   const styles = useStyles();
