@@ -24,14 +24,12 @@ Ein modernes **React Native** Projekt mit **Expo** für iOS, Android und Web.
 - Die Diagnose zeigt Versions- und Build-Informationen, HTTP-Status, Dauer und
   Zeitpunkt der letzten Serverprüfung sowie den letzten erfassten App-Fehler mit
   vorhandenem JavaScript-Stacktrace. App-Fehler bleiben bis zum Löschen,
-  nächsten Fehler oder Neustart sichtbar. Ungefangene JavaScript-Fehler werden
-  nach Möglichkeit separat gespeichert und beim nächsten Start unter
-  **Last crash** angezeigt. Die App überträgt diese Diagnoseinfos nicht.
+  nächsten Fehler oder Neustart sichtbar. Unter **Last crash** wird nach Möglichkeit nur die Kategorie des letzten
+  ungefangenen Fehlers mit Anzahl 1 gespeichert, kein Fehlertext oder Stacktrace. Die App überträgt diese Diagnoseinfos nicht.
   Release-Stacktraces können minifizierte Funktionsnamen enthalten.
 - Fehler in der Diagnose sind standardmäßig eingeklappt und zeigen nur die
   erste Zeile; **Expand** zeigt die vollständigen Details mit Stacktrace.
-  Ein Tipp auf den roten Fehlerblock öffnet das Teilen-Menü mit dem
-  vollständigen Fehlertext, z. B. zum Kopieren.
+  Das Teilen-Menü enthält nur Fehlerkategorie und Anzahl, auch nach dem Aufklappen.
 
 ## Messaging and Firebase notifications (Android)
 

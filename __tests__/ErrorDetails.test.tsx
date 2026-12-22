@@ -24,8 +24,19 @@ it('shows only the summary until expanded', () => {
   expect(screen.queryByText(details)).toBeNull();
 });
 
-it('shares the full details when the error is tapped', () => {
-  render(<ErrorDetails details={details} />);
-  fireEvent.press(screen.getByHintText('Opens the share sheet with the full error'));
-  expect(Share.share).toHaveBeenCalledWith({ message: details });
+it.each([['server', 'Server check error: 1'], ['crash', 'Uncaught error: 1']] as const)(
+  'shares the fixed %s count, not the displayed details', (source, message) => {
+    render(<ErrorDetails source={source} details={details} />);
+    fireEvent.press(screen.getByHintText('Shares only the error category and count'));
+    expect(Share.share).toHaveBeenLastCalledWith({ message });
+  },
+);
+
+it('shares only the category and count, even after expanding a retry error', () => {
+  const retry = 'Retry failed for 00000000-0000-4000-8000-000000000017 at 2040-01-02T03:04:05Z'
+    + '\nBearer synthetic.payload.signature; key=fixture-key; text=fixture-message';
+  render(<ErrorDetails details={retry} />);
+  fireEvent.press(screen.getByText('Expand'));
+  fireEvent.press(screen.getByText(retry));
+  expect(Share.share).toHaveBeenCalledWith({ message: 'App error: 1' });
 });

@@ -7,19 +7,23 @@ import LucidFonts from '../theme/lucidFonts';
 
 type Props = {
   details: string;
+  source?: 'app' | 'server' | 'crash';
   onError?: (operation: string, error: unknown) => void;
 };
+
+// Each diagnostics card represents one failure, not a history of events.
+const shareCounts = { app: 'App error: 1', server: 'Server check error: 1', crash: 'Uncaught error: 1' };
 
 export const errorSummary = (details: string): string =>
   details.split('\n').find((line) => line.trim())?.trim() ?? details;
 
-export default function ErrorDetails({ details, onError }: Props) {
+export default function ErrorDetails({ details, source = 'app', onError }: Props) {
   const styles = useStyles();
   const colors = palettes[useTheme()];
   const [expanded, setExpanded] = useState(false);
 
   const share = () => {
-    Share.share({ message: details }).catch((e: unknown) => onError?.('Share error details', e));
+    Share.share({ message: shareCounts[source] }).catch((e: unknown) => onError?.('Share error details', e));
   };
 
   return (
@@ -27,13 +31,13 @@ export default function ErrorDetails({ details, onError }: Props) {
       <TouchableOpacity
         accessibilityRole="button"
         accessibilityLabel={`Error: ${errorSummary(details)}`}
-        accessibilityHint="Opens the share sheet with the full error"
+        accessibilityHint="Shares only the error category and count"
         onPress={share}
         style={styles.block}
       >
         <View style={styles.blockText}>
           {expanded ? (
-            <Text selectable style={styles.error}>{details}</Text>
+            <Text style={styles.error}>{details}</Text>
           ) : (
             <Text numberOfLines={2} style={styles.error}>{errorSummary(details)}</Text>
           )}
