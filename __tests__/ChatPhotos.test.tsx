@@ -18,6 +18,12 @@ jest.mock('react-native', () => {
     StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s }, Platform: { OS: 'android' },
     Keyboard: { addListener: () => ({ remove() {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) },
     AppState: { addEventListener: () => ({ remove() {} }) }, Alert: { alert: jest.fn() }, useColorScheme: () => 'dark',
+    Animated: {
+      View: 'View',
+      Value: class { setValue() {} interpolate() { return 0; } stopAnimation() {} },
+      spring: () => ({ start: () => {}, stop: () => {} }),
+    },
+    PanResponder: { create: () => ({ panHandlers: {} }) },
   };
 });
 jest.mock('expo-blur', () => ({ BlurView: 'View' }));
