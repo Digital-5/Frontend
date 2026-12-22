@@ -12,4 +12,4 @@ On Windows with the same prerequisites and `mvn.cmd` on PATH, run `python -B scr
 
 Two Node processes run real Messenger and Signal crypto with file-backed Expo storage. The recipient accepts the sender’s listed request by ID. The relay accepts a message; the sender loses the 201 response. After the recipient decrypts and ACKs, a cold sender retries the identical body, idempotency key and creation header. The relay returns 201 with the original ID. A fresh inbox GET after retry must be empty, one received message must remain, and the restarted sender must decrypt a ratcheted reply.
 
-Pass requires the client verdict and one passing, unskipped JUnit method. Use the [native suite](android/README.md) for the permission UI, revocation and device keystore.
+Pass requires the client verdict and one passing, unskipped JUnit method. This test does not cover the native permission UI or device keystore.

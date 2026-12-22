@@ -24,12 +24,14 @@ Ein modernes **React Native** Projekt mit **Expo** für iOS, Android und Web.
 - Die Diagnose zeigt Versions- und Build-Informationen, HTTP-Status, Dauer und
   Zeitpunkt der letzten Serverprüfung sowie den letzten erfassten App-Fehler mit
   vorhandenem JavaScript-Stacktrace. App-Fehler bleiben bis zum Löschen,
-  nächsten Fehler oder Neustart sichtbar. Unter **Last crash** wird nach Möglichkeit nur die Kategorie des letzten
-  ungefangenen Fehlers mit Anzahl 1 gespeichert, kein Fehlertext oder Stacktrace. Die App überträgt diese Diagnoseinfos nicht.
+  nächsten Fehler oder Neustart sichtbar. Ungefangene JavaScript-Fehler werden
+  nach Möglichkeit separat gespeichert und beim nächsten Start unter
+  **Last crash** angezeigt. Die App überträgt diese Diagnoseinfos nicht.
   Release-Stacktraces können minifizierte Funktionsnamen enthalten.
 - Fehler in der Diagnose sind standardmäßig eingeklappt und zeigen nur die
   erste Zeile; **Expand** zeigt die vollständigen Details mit Stacktrace.
-  Das Teilen-Menü enthält nur Fehlerkategorie und Anzahl, auch nach dem Aufklappen.
+  Ein Tipp auf den roten Fehlerblock öffnet das Teilen-Menü mit dem
+  vollständigen Fehlertext, z. B. zum Kopieren.
 
 ## Messaging and Firebase notifications (Android)
 
@@ -111,7 +113,7 @@ If a contact’s identity changes, old photo jobs stop rather than forwarding an
 
 ### Release checks
 
-Run `npm run typecheck`, `npm run lint`, `npm test -- --runInBand` and `node --test scripts/test-*.mjs`. Then check the paired builds with the [cold retry journey](scripts/e2e/README.md) and the [two-device Android journey](scripts/e2e/android/README.md). Host-only guards are not a native pass.
+Run `npm run typecheck`, `npm run lint`, `npm test -- --runInBand` and `node --test scripts/test-*.mjs`. Check the paired builds with the [cold retry journey](scripts/e2e/README.md). On two Android devices, verify denial, approval, manual retry and revocation in the app.
 
 For a release check, turn off push and take the recipient offline, then send a photo followed by text. Close the sender, restart a staging API with the same database, and open only the recipient. Verify both appear and that delivery is confirmed when the sender returns. Also check the gallery-cancel and expired-retry flows on a native build; mock picker tests do not exercise OS permissions or the native JPEG encoder.
 
