@@ -17,12 +17,11 @@ type Entry = api.TextRetry & Binding & { state: State; manualOnly?: boolean; ope
 export type Outcome = 'sent' | 'not sent' | 'delivery uncertain' | 'held';
 type Ports = {
   sender: () => Promise<string>;
-  fingerprint: (peer: string) => Promise<string | undefined>;
+  contact: (peer: string) => Promise<{ fingerprint?: string; trustRequired?: boolean } | undefined>;
   session: (peer: string) => Promise<string | null>;
   sessionKey: (peer: string) => Promise<string | null>;
   install: (peer: string, session: string) => Promise<void>;
   show: (peer: string, id: string, outcome: Outcome | 'retryable' | 'denied' | 'inbox full' | 'manual uncertain') => Promise<void>;
-  blocked: (peer: string) => Promise<boolean>;
   changed: (peer: string, definitelyRejectedId?: string) => Promise<void>;
   token: () => Promise<string>;
 };
@@ -43,13 +42,14 @@ export function textOutbox(ports: Ports) {
     await put(self, { ...item, state: { phase: 'finished', outcome } });
     await publish(self, item, outcome);
   }
-  async function bound(item: Entry) {
-    return item.relay === getApiUrl() && item.sender === await ports.sender() &&
-      item.fingerprint === await ports.fingerprint(item.envelope.recipientUserId);
+  async function boundContact(item: Entry) {
+    if (item.relay !== getApiUrl() || item.sender !== await ports.sender()) return;
+    const contact = await ports.contact(item.envelope.recipientUserId);
+    if (contact?.fingerprint === item.fingerprint) return contact;
   }
   async function commit(self: string, item: Entry) {
     if (item.state.phase !== 'commit') return;
-    if (!await bound(item)) return finish(self, item, 'not sent');
+    if (!await boundContact(item)) return finish(self, item, 'not sent');
     // The queue barrier prevents *any* later session consumer until this write
     // and the transition to ready commit. This also repairs a torn chunked session.
     const peer = item.envelope.recipientUserId;
@@ -76,9 +76,10 @@ export function textOutbox(ports: Ports) {
     const uncertain = state.phase === 'attempted';
     const unknown = item.manualOnly ? 'manual uncertain' : 'delivery uncertain';
     const stop = () => finish(self, item, uncertain ? 'delivery uncertain' : 'not sent');
-    if (expired(item) || (state.phase === 'attempted' && !state.keyed) || !await bound(item) ||
+    if (expired(item) || (state.phase === 'attempted' && !state.keyed)) return stop();
+    const contact = await boundContact(item);
+    if (!contact || (!reviewed && contact.trustRequired) ||
         await ports.sessionKey(envelope.recipientUserId) !== envelope.recipientIdentityKey) return stop();
-    if (!reviewed && await ports.blocked(envelope.recipientUserId)) return stop();
     let token: string, keyed: boolean;
     try {
       token = await ports.token();

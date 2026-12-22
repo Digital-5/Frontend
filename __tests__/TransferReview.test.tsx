@@ -1,22 +1,14 @@
+import '../test/chatHost';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import TransferSendView from '../src/views/TransferSendView';
 import * as Messenger from '../src/service/Messenger';
 
-jest.mock('react-native', () => ({
-  View: 'View', Text: 'Text', ScrollView: 'ScrollView', TouchableOpacity: 'TouchableOpacity',
-  ActivityIndicator: 'ActivityIndicator', StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s },
-  BackHandler: { addEventListener: () => ({ remove() {} }) },
-}));
-jest.mock('expo-camera', () => ({ CameraView: 'Camera', useCameraPermissions: () => [{ granted: true }] }));
-jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
-jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
-jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0 }) }));
 jest.mock('../src/service/Messenger', () => ({
   parseTransferQr: () => 'key', describeTransferKey: async () => ({ safetyCode: '12345' }), approveTransfer: jest.fn(),
   transferState: jest.fn(), forgetMovedAccount: jest.fn(),
   UnreadableEnvelopes: class extends Error {
-    ids: number[];
-    previousPhoneIds: number[];
+    readonly ids: number[];
+    readonly previousPhoneIds: number[];
     constructor(ids: number[], previousPhoneIds: number[] = []) {
       super();
       this.ids = ids;
@@ -24,7 +16,6 @@ jest.mock('../src/service/Messenger', () => ({
     }
   },
 }));
-Object.assign(globalThis, { IS_REACT_NATIVE_TEST_ENVIRONMENT: true });
 const tap = (label: string) => act(async () => { fireEvent.press(screen.getByText(label)); });
 const onMoved = jest.fn();
 

@@ -47,7 +47,7 @@ export type Contact = {
 };
 
 // Deleting the chat removes its profile, not the session, identity barrier or key index.
-type StoredContact = Contact & { sessionOnly?: true };
+type StoredContact = Contact & { sessionOnly?: true; lastInboxId?: number };
 
 export type ChatMessage = {
   id: string;
@@ -223,6 +223,7 @@ export async function register(username: string): Promise<Account> {
 }
 
 const loadContacts = () => Local.read<StoredContact[]>(K.contacts, []);
+const loadContact = async (peer: string) => (await loadContacts()).find(c => c.userId === peer);
 
 export async function getContacts(): Promise<Contact[]> {
   const generation = accountGeneration;
@@ -235,6 +236,8 @@ export async function getContacts(): Promise<Contact[]> {
 // Do not classify a bubble between its initial append and its journal commit as interrupted.
 const sending = new Set<string>();
 const recovered = new Set<string>();
+const chatRows = (peer: string) => committed<ChatMessage[]>(K.chat(peer), []);
+const chatRow = async (peer: string, id: string) => (await chatRows(peer)).find(m => m.id === id);
 
 export async function getMessages(peer: string): Promise<ChatMessage[]> {
   const generation = accountGeneration;
@@ -246,7 +249,7 @@ export async function getMessages(peer: string): Promise<ChatMessage[]> {
     checkAccount(generation);
     recovered.add(peer);
   }
-  const rows = await committed<ChatMessage[]>(K.chat(peer), []);
+  const rows = await chatRows(peer);
   checkAccount(generation);
   return [...rows];
 }
@@ -256,7 +259,7 @@ const needsBundle = (row: ChatMessage) => row.prekeyDenied || row.failureReason 
 async function failInterruptedSends(peer: string, self: string, generation: number) {
   const held = new Set((await textEntries(self)).map(o => o.id));
   const interrupted = (m: ChatMessage) => m.isSent && (m.pending || m.failed) && !m.photo && !needsBundle(m) && !held.has(m.id) && !sending.has(m.id);
-  if (!(await committed<ChatMessage[]>(K.chat(peer), [])).some(interrupted)) return;
+  if (!(await chatRows(peer)).some(interrupted)) return;
   checkAccount(generation);
   await editMessages(peer, (messages) => {
     for (const [i, m] of messages.entries()) {
@@ -265,51 +268,46 @@ async function failInterruptedSends(peer: string, self: string, generation: numb
   });
 }
 
-// Contact edits apply synchronously to the latest cached list, so they never wait for crypto or network.
-async function editContacts<T>(edit: (contacts: StoredContact[]) => { result: T; changed: boolean }) {
+// Publish edits against the latest list without waiting for the ratchet queue.
+// Callers still need the actual write result, especially before changing a pin.
+async function editContact<T extends StoredContact | undefined>(peer: string, edit: (current?: Readonly<StoredContact>) => T) {
   const generation = accountGeneration;
   await loadContacts();
   checkAccount(generation);
-  const next = (Local.peek<StoredContact[]>(K.contacts) ?? []).map((c) => ({ ...c }));
-  const { result, changed } = edit(next);
-  const saved = changed ? Local.write(K.contacts, next) : Promise.resolve();
-  if (changed) notify();
-  return { result, saved };
+  const contacts = Local.peek<StoredContact[]>(K.contacts) ?? [];
+  const index = contacts.findIndex(c => c.userId === peer);
+  const updated = edit(contacts[index]);
+  if (updated) {
+    const next = [...contacts];
+    next[index < 0 ? next.length : index] = updated;
+    const saved = Local.write(K.contacts, next);
+    notify();
+    await saved;
+  }
+  return updated;
 }
 
 export async function markRead(peer: string) {
-  await editContacts((contacts) => {
-    const c = contacts.find((x) => x.userId === peer);
-    if (!c || c.unread === 0) return { result: undefined, changed: false };
-    c.unread = 0;
-    return { result: undefined, changed: true };
-  });
+  await editContact(peer, c => c?.unread ? { ...c, unread: 0 } : undefined);
 }
 
-async function upsertContact(peer: string, patch: Partial<Contact>, incrementUnread = false) {
-  return editContacts((contacts) => {
-    let c = contacts.find((x) => x.userId === peer);
-    if (!c) {
-      c = { userId: peer, name: patch.username ?? peer.slice(0, 8), lastMessage: '', updatedAt: Date.now(), unread: 0 };
-      contacts.push(c);
-    }
-    if (c.sessionOnly) {
-      delete c.sessionOnly;
-      c.name = patch.username ?? peer.slice(0, 8);
-      c.updatedAt = Date.now();
-    }
-    Object.assign(c, patch);
-    if (incrementUnread) c.unread++;
-    return { result: { ...c }, changed: true };
-  });
+function visibleContact(peer: string, current?: StoredContact, username?: string | null, updatedAt = Date.now()): StoredContact {
+  if (current && !current.sessionOnly) return current;
+  return { ...current, userId: peer, sessionOnly: undefined, name: username ?? peer.slice(0, 8),
+    lastMessage: '', updatedAt, unread: 0 };
+}
+
+function upsertContact(peer: string, patch: Partial<Contact>) {
+  return editContact(peer, current => ({ ...visibleContact(peer, current, patch.username), ...patch }));
 }
 
 export async function startChat(username: string): Promise<Contact> {
   const generation = accountGeneration;
   const peer = await api.lookupUsername(await authToken(), username);
   checkAccount(generation);
-  const { result } = await upsertContact(peer.userId, { username: peer.username });
-  return result;
+  const contact = await upsertContact(peer.userId, { username: peer.username });
+  checkAccount(generation);
+  return { ...contact };
 }
 
 // A profile can be closed and reopened before its PUT/DELETE completes. Order
@@ -356,11 +354,9 @@ export async function getInboxProtection(): Promise<boolean> {
 export async function renameContact(userId: string, name: string) {
   const alias = name.trim();
   if (!alias || alias.length > 60) throw new Error('Enter a contact name between 1 and 60 characters.');
-  await editContacts((contacts) => {
-    const contact = contacts.find((item) => item.userId === userId && !item.sessionOnly);
-    if (!contact) throw new Error('Contact not found.');
-    contact.name = alias;
-    return { result: undefined, changed: true };
+  await editContact(userId, contact => {
+    if (!contact || contact.sessionOnly) throw new Error('Contact not found.');
+    return { ...contact, name: alias };
   });
 }
 
@@ -441,6 +437,7 @@ async function cancelPhotos(self: string, peer: string) {
   const index = await jobs(self);
   const outgoing = index.out.filter(j => j.peer === peer);
   const incoming = index.incoming.filter(j => j.peer === peer);
+  if (!outgoing.length && !incoming.length && !index.pendingPosts.some(p => p.envelope.recipientUserId === peer)) return;
   for (const job of outgoing) await Local.write(uploadKey(self, job.descriptor.transfer), null);
   const stopped = new Set([...outgoing, ...incoming].map(j => j.descriptor.transfer));
   if (stopped.size) await editMessages(peer, messages => {
@@ -461,39 +458,62 @@ async function forgetPeerSessions(peer: string) {
   await deleteSession(peer);
 }
 
+// Persist the barrier first: recovery must stop queued sends even if cancellation is interrupted.
+async function pauseDelivery(peer: string, rejectedFingerprint?: string, definitelyRejectedId?: string) {
+  await editContact(peer, current => ({
+    ...visibleContact(peer, current), trustRequired: true, trustRevision: (current?.trustRevision ?? 0) + 1,
+    verifiedFingerprint: undefined, rejectedFingerprint: rejectedFingerprint ?? current?.rejectedFingerprint,
+  }));
+  const self = await selfId();
+  await texts.invalidate(self, peer, definitelyRejectedId);
+  await cancelPhotos(self, peer);
+}
+
+async function retireIdentity(peer: string, fingerprint: string | undefined, definitelyRejectedId?: string) {
+  await pauseDelivery(peer, fingerprint, definitelyRejectedId);
+  await forgetPeerSessions(peer);
+}
+
 // Complete invalidation before publishing the new fingerprint. The inbox journal
 // may replay after any write, including between the notice and contact commit.
 async function recordIdentity(peer: string, fingerprint: string, username?: string | null, previous?: string) {
-  const contact = (await loadContacts()).find(c => c.userId === peer);
-  const known = contact?.fingerprint ?? previous;
+  const known = (await loadContact(peer))?.fingerprint ?? previous;
+  if (known && known !== fingerprint) await retireIdentity(peer, known);
+  return publishIdentity(peer, known, fingerprint, username);
+}
+
+async function publishIdentity(peer: string, known: string | undefined, fingerprint: string, username?: string | null) {
   if (known === fingerprint) return false;
-  if (known) {
-    await (await upsertContact(peer, { trustRequired: true, trustRevision: (contact?.trustRevision ?? 0) + 1, rejectedFingerprint: known, verifiedFingerprint: undefined })).saved;
-    await texts.invalidate(await selfId(), peer);
-    await cancelPhotos(await selfId(), peer);
-    await forgetPeerSessions(peer);
-    const now = Date.now();
-    await editMessages(peer, messages => {
-      const latest = messages.filter(m => m.kind === 'identity-changed').at(-1);
-      if (latest?.fingerprint !== fingerprint) messages.push({ id: newId(), kind: 'identity-changed', text: '',
-        isSent: false, timestamp: now, fingerprint });
-    });
-    await (await upsertContact(peer, { fingerprint, identityChangedAt: now, trustRequired: true, verifiedFingerprint: undefined, rejectedFingerprint: undefined })).saved;
-  } else {
-    await (await upsertContact(peer, { fingerprint, ...(username && { username }) })).saved;
+  if (!known) {
+    await upsertContact(peer, { fingerprint, ...(username && { username }) });
+    return false;
   }
-  return !!known;
+  const now = Date.now();
+  await editMessages(peer, messages => {
+    const latest = messages.findLast(m => m.kind === 'identity-changed');
+    if (latest?.fingerprint !== fingerprint) messages.push({ id: newId(), kind: 'identity-changed', text: '',
+      isSent: false, timestamp: now, fingerprint });
+  });
+  await upsertContact(peer, { fingerprint, identityChangedAt: now, rejectedFingerprint: undefined });
+  return true;
 }
 
-async function currentBundlePeer(token: string, peer: string) {
-  const bundle = await api.fetchBundle(token, peer, DEVICE_ID);
-  return call('bundlePeer', { identityKey: bundle.identityKey });
+async function lookupFingerprint(peer: string) {
+  const { identityKey } = await api.fetchBundle(await authToken(), peer, DEVICE_ID);
+  return (await call('bundlePeer', { identityKey })).fingerprint;
 }
 
-async function refreshIdentity(peer: string) {
-  const { fingerprint } = await currentBundlePeer(await authToken(), peer);
-  await recordIdentity(peer, fingerprint);
-  return fingerprint;
+// This lookup is optional: the persistent hold stays visible and comparison
+// fetches the code again if offline. Failures saving the new pin must propagate.
+async function refreshRetiredIdentity(peer: string, known: string | undefined) {
+  const fingerprint = await lookupFingerprint(peer).catch(() => undefined);
+  if (fingerprint) await publishIdentity(peer, known, fingerprint);
+}
+
+async function rejectIdentity(peer: string, definitelyRejectedId?: string) {
+  const known = (await loadContact(peer))?.fingerprint;
+  await retireIdentity(peer, known, definitelyRejectedId);
+  await refreshRetiredIdentity(peer, known);
 }
 
 export type IdentityComparison = { peer: string; fingerprint: string; ownFingerprint: string; revision: number; heldIds: string[] };
@@ -501,48 +521,51 @@ export type IdentityComparison = { peer: string; fingerprint: string; ownFingerp
 /** Never infer trust from a lookup, a displayed code, or the receipt of an INITIAL. */
 export function compareIdentity(peer: string): Promise<IdentityComparison> {
   return exclusive(async () => {
-    const contact = (await loadContacts()).find(c => c.userId === peer);
+    const contact = await loadContact(peer);
     if (!contact) throw new Error('Contact not found.');
-    const fingerprint = !contact.fingerprint || contact.rejectedFingerprint ? await refreshIdentity(peer) : contact.fingerprint;
+    const fingerprint = !contact.fingerprint || contact.rejectedFingerprint ? await lookupFingerprint(peer) : contact.fingerprint;
     if (fingerprint === contact.rejectedFingerprint) throw new Error('Replacement security code unavailable.');
-    const current = (await loadContacts()).find(c => c.userId === peer);
+    if (fingerprint !== contact.fingerprint) await recordIdentity(peer, fingerprint);
+    const current = await loadContact(peer);
     return { peer, fingerprint, revision: current?.trustRevision ?? 0, ownFingerprint: await getOwnSafetyNumber(),
       heldIds: (await getMessages(peer)).filter(m => m.held).map(m => m.id) };
   });
 }
 
-export function confirmIdentity({ peer, fingerprint, ownFingerprint, revision, heldIds }: IdentityComparison) {
+async function checkComparison({ peer, fingerprint, ownFingerprint, revision }: IdentityComparison) {
+  const contact = await loadContact(peer);
+  if (!fingerprint || fingerprint !== contact?.fingerprint || fingerprint === contact.rejectedFingerprint ||
+      revision !== (contact.trustRevision ?? 0) || ownFingerprint !== await getOwnSafetyNumber()) {
+    throw new Error('The security code changed. Compare again.');
+  }
+}
+
+export function confirmIdentity(review: IdentityComparison) {
   return exclusive(async () => {
-    const contact = (await loadContacts()).find(c => c.userId === peer);
+    const { peer, fingerprint, heldIds } = review;
+    await checkComparison(review);
     const held = (await getMessages(peer)).filter(m => m.held);
-    if (!fingerprint || ownFingerprint !== await getOwnSafetyNumber() || revision !== (contact?.trustRevision ?? 0) || fingerprint !== contact?.fingerprint || fingerprint === contact.rejectedFingerprint ||
-        held.length !== heldIds.length || held.some((m, i) => m.id !== heldIds[i])) {
+    if (held.length !== heldIds.length || held.some((m, i) => m.id !== heldIds[i])) {
       throw new Error('The code or held messages changed. Compare again.');
     }
     // Keep the durable barrier until the entire reviewed batch finishes. Only these
     // ids may pass it, and only for the key the sender just compared.
     for (const message of held) {
       // Claim before attempting delivery. Polls never recreate a draft from plaintext after this claim.
-      await editMessages(peer, rows => {
-        const i = rows.findIndex(m => m.id === message.id);
-        rows[i] = { ...rows[i], held: undefined, pending: true };
-      });
+      await showText(peer, message.id, { pending: true });
       await stageText(peer, message, fingerprint);
-      if ((await committed<ChatMessage[]>(K.chat(peer), [])).some(m => m.id === message.id && m.held)) return;
+      if ((await chatRow(peer, message.id))?.held) return;
     }
-    await (await upsertContact(peer, { verifiedFingerprint: fingerprint, trustRequired: false, rejectedFingerprint: undefined })).saved;
+    await upsertContact(peer, { verifiedFingerprint: fingerprint, trustRequired: false, rejectedFingerprint: undefined });
   });
 }
 
 /** Cancel the reviewed sends, not the identity barrier. Nothing here touches the network. */
-export function cancelIdentity({ peer, fingerprint, ownFingerprint, revision, heldIds }: IdentityComparison) {
+export function cancelIdentity(review: IdentityComparison) {
   return exclusive(async () => {
-    const contact = (await loadContacts()).find(c => c.userId === peer);
-    if (!contact || contact.fingerprint !== fingerprint || revision !== (contact.trustRevision ?? 0) ||
-        ownFingerprint !== await getOwnSafetyNumber()) throw new Error('The security code changed. Compare again.');
-    await (await upsertContact(peer, { trustRequired: true, trustRevision: (contact.trustRevision ?? 0) + 1, verifiedFingerprint: undefined })).saved;
-    await texts.invalidate(await selfId(), peer);
-    await cancelPhotos(await selfId(), peer);
+    const { peer, heldIds } = review;
+    await checkComparison(review);
+    await pauseDelivery(peer);
     await markCancelled(peer, heldIds);
   });
 }
@@ -557,9 +580,7 @@ function markCancelled(peer: string, heldIds: string[]) {
 }
 
 export function cancelHeldTexts(peer: string, heldIds: string[]) {
-  return exclusive(async () => {
-    await markCancelled(peer, heldIds);
-  });
+  return exclusive(() => markCancelled(peer, heldIds));
 }
 
 const newId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -577,10 +598,10 @@ export async function sendText(peer: string, text: string, replyTo?: Reply.Reply
     // authorizes reconstruction of a possibly sent envelope from its plaintext.
     await editMessages(peer, messages => { messages.push(entry); });
     checkAccount(generation);
-    await (await upsertContact(peer, { lastMessage: text, updatedAt: entry.timestamp })).saved;
+    await upsertContact(peer, { lastMessage: text, updatedAt: entry.timestamp });
     await exclusive(async () => {
       // A local delete may have won the queue while the preview was being saved.
-      if ((await committed<ChatMessage[]>(K.chat(peer), [])).some(m => m.id === entry.id)) await stageText(peer, entry);
+      if (await chatRow(peer, entry.id)) await stageText(peer, entry);
     }, generation);
   } finally {
     sending.delete(entry.id);
@@ -590,11 +611,11 @@ export async function sendText(peer: string, text: string, replyTo?: Reply.Reply
 /** Only a failed bundle lookup permits fresh allocation. All other retries require the exact journal entry. */
 export async function retryMessage(peer: string, id: string): Promise<void> {
   const generation = accountGeneration;
-  const message = (await committed<ChatMessage[]>(K.chat(peer), [])).find(m => m.id === id);
+  const message = await chatRow(peer, id);
   checkAccount(generation);
   if (message?.photo) return retryPhoto(peer, id);
   if (message?.isSent) await exclusive(async () => {
-    const row = (await committed<ChatMessage[]>(K.chat(peer), [])).find(m => m.id === id);
+    const row = await chatRow(peer, id);
     if (!row || row.held || row.cancelled) return;
     if (needsBundle(row)) {
       await showText(peer, id, { pending: true }); // claim before allocating any bytes
@@ -615,32 +636,28 @@ function showText(peer: string, id: string, status: Partial<ChatMessage>) {
 const texts = textOutbox({
   token: authToken,
   sender: async () => identityTag(await getIdentity()),
-  fingerprint: async peer => (await loadContacts()).find(c => c.userId === peer)?.fingerprint,
+  contact: loadContact,
   session: loadSession,
   sessionKey: async peer => {
     const session = await loadSession(peer);
     return session ? (await call('sessionPeer', { session })).remoteIdentityKey : null;
   },
   install: saveSession,
-  blocked: async peer => !!(await loadContacts()).find(c => c.userId === peer)?.trustRequired,
-  changed: async (peer, definitelyRejectedId) => {
-    await invalidateRejectedIdentity(peer, undefined, definitelyRejectedId);
-    await refreshIdentity(peer).catch(() => undefined); // comparison can refresh offline failures later
-  },
+  changed: rejectIdentity,
   show: async (peer, id, outcome) => {
+    if (outcome === 'held') return showText(peer, id, { held: true });
+    if (outcome === 'retryable') return showText(peer, id, { failed: true });
+    if (outcome === 'sent') return showText(peer, id, {});
+    if (outcome === 'not sent' || outcome === 'delivery uncertain') return showText(peer, id, { textOutcome: outcome });
+
+    // Recovery revisits these manual retries on every poll. Don't rewrite an unchanged chat.
+    const row = await chatRow(peer, id);
     if (outcome === 'manual uncertain') {
-      const row = (await committed<ChatMessage[]>(K.chat(peer), [])).find(m => m.id === id);
       if (!row?.retryExact) await showText(peer, id, { textOutcome: 'delivery uncertain', retryExact: true });
-      return;
-    }
-    if (outcome === 'denied' || outcome === 'inbox full') {
+    } else {
       const failureReason = outcome === 'denied' ? 'deliveryDenied' : 'inboxFull';
-      const row = (await committed<ChatMessage[]>(K.chat(peer), [])).find(m => m.id === id);
-      if (row?.failureReason !== failureReason || !row.failed) await showText(peer, id, { failed: true, failureReason });
-      return;
+      if (!row?.failed || row.failureReason !== failureReason) await showText(peer, id, { failed: true, failureReason });
     }
-    await showText(peer, id, outcome === 'held' ? { held: true } : outcome === 'retryable' ? { failed: true } :
-      { textOutcome: outcome === 'sent' ? undefined : outcome });
   },
 });
 
@@ -654,7 +671,7 @@ async function discardTexts(self: string, peer: string, id?: string) {
 async function wipeChatData(peer: string): Promise<void> {
   const self = await selfId();
   await discardTexts(self, peer);
-  const existing = await committed<ChatMessage[]>(K.chat(peer), []);
+  const existing = await chatRows(peer);
   for (const m of existing) {
     if (m.photo) await writeMedia(mediaKey(self, peer, m.id), null);
   }
@@ -667,8 +684,7 @@ async function wipeChatData(peer: string): Promise<void> {
 /** Removes a single message (and its local media / pending jobs) and updates the contact preview. */
 export function deleteMessage(peer: string, id: string): Promise<void> {
   return exclusive(async () => {
-    const existing = await committed<ChatMessage[]>(K.chat(peer), []);
-    const target = existing.find((m) => m.id === id);
+    const target = await chatRow(peer, id);
     if (!target) return;
     if (target.photo) {
       const self = await selfId();
@@ -690,15 +706,9 @@ export function deleteMessage(peer: string, id: string): Promise<void> {
       const index = messages.findIndex((m) => m.id === id);
       if (index >= 0) messages.splice(index, 1);
     });
-    const remaining = await committed<ChatMessage[]>(K.chat(peer), []);
-    const latest = [...remaining].reverse().find((m) => m.kind !== 'identity-changed');
-    await (await editContacts((contacts) => {
-      const c = contacts.find((x) => x.userId === peer);
-      if (!c) return { result: undefined, changed: false };
-      c.lastMessage = latest ? (latest.photo ? 'Photo' : latest.text) : '';
-      if (latest) c.updatedAt = latest.timestamp;
-      return { result: undefined, changed: true };
-    })).saved;
+    const latest = (await chatRows(peer)).findLast(m => m.kind !== 'identity-changed');
+    await editContact(peer, c => c && { ...c, lastMessage: latest?.photo ? 'Photo' : latest?.text ?? '',
+      updatedAt: latest?.timestamp ?? c.updatedAt });
   });
 }
 
@@ -706,13 +716,7 @@ export function deleteMessage(peer: string, id: string): Promise<void> {
 export function clearChat(peer: string): Promise<void> {
   return exclusive(async () => {
     await wipeChatData(peer);
-    await (await editContacts((contacts) => {
-      const c = contacts.find((x) => x.userId === peer);
-      if (!c) return { result: undefined, changed: false };
-      c.lastMessage = '';
-      c.unread = 0;
-      return { result: undefined, changed: true };
-    })).saved;
+    await editContact(peer, c => c && { ...c, lastMessage: '', unread: 0 });
   });
 }
 
@@ -721,20 +725,18 @@ export function deleteChat(peer: string): Promise<void> {
   return exclusive(async () => {
     await wipeChatData(peer);
     // Keep only what the retained ratchet and eventual account erasure need.
-    await (await editContacts((contacts) => {
-      const index = contacts.findIndex((x) => x.userId === peer);
-      if (index < 0) return { result: undefined, changed: false };
-      const { fingerprint, rejectedFingerprint, trustRequired, trustRevision } = contacts[index];
-      contacts[index] = { userId: peer, sessionOnly: true, name: '', lastMessage: '', updatedAt: 0, unread: 0,
+    await editContact(peer, current => {
+      if (!current) return;
+      const { fingerprint, rejectedFingerprint, trustRequired, trustRevision } = current;
+      return { userId: peer, sessionOnly: true, name: '', lastMessage: '', updatedAt: 0, unread: 0,
         fingerprint, rejectedFingerprint, trustRequired, trustRevision: (trustRevision ?? 0) + 1 };
-      return { result: undefined, changed: true };
-    })).saved;
+    });
   });
 }
 
 async function stageText(peer: string, entry: ChatMessage, matchedFingerprint?: string) {
   const self = await selfId();
-  const contact = (await loadContacts()).find(c => c.userId === peer);
+  const contact = await loadContact(peer);
   const hold = () => showText(peer, entry.id, { held: true });
   if (contact?.trustRequired && (!matchedFingerprint || matchedFingerprint !== contact.fingerprint)) return hold();
   const relay = getApiUrl();
@@ -748,9 +750,9 @@ async function stageText(peer: string, entry: ChatMessage, matchedFingerprint?: 
       identity: await getIdentity(), bundle: await api.fetchBundle(await authToken(), peer, DEVICE_ID), text,
     });
     if (existing && contact?.fingerprint && contact.fingerprint !== out.fingerprint) {
-      await invalidateRejectedIdentity(peer, out.fingerprint);
-      await hold(); await refreshIdentity(peer).catch(() => undefined);
-      return;
+      await retireIdentity(peer, out.fingerprint);
+      await hold();
+      return refreshRetiredIdentity(peer, contact.fingerprint);
     }
     if (await recordIdentity(peer, out.fingerprint)) return hold();
   } catch (error) {
@@ -776,10 +778,7 @@ async function flushOutbox() {
   // Pre-journal transfer holds have neither an identity pin nor exact bytes.
   // Retire them as uncertain instead of encrypting against today's bundle.
   const legacy = await Local.read<HeldText[]>(K.outbox, []);
-  for (const { peer, id } of legacy) await editMessages(peer, msgs => {
-    const i = msgs.findIndex(m => m.id === id);
-    if (i >= 0) msgs[i] = { ...msgs[i], pending: undefined, textOutcome: 'delivery uncertain' };
-  });
+  for (const { peer, id } of legacy) await showText(peer, id, { textOutcome: 'delivery uncertain' });
   if (legacy.length) await Local.write(K.outbox, []);
   await texts.flush(await selfId());
 }
@@ -864,7 +863,7 @@ async function photoRecipient(token: string, peer: string) {
   const session = await loadSession(peer);
   if (session) {
     const identity = await call('sessionPeer', { session });
-    const known = (await loadContacts()).find(c => c.userId === peer)?.fingerprint;
+    const known = (await loadContact(peer))?.fingerprint;
     if (!known || identity.fingerprint === known) return { session, ...identity };
     await forgetPeerSessions(peer); // never let a stale cached session change the contact pin
   }
@@ -962,27 +961,11 @@ async function advanceOutgoing(self: string, token: string, job: Outgoing, recip
   }
 }
 
-// A definite rejection is not a lost response. Retire old capabilities even
-// if fetching the replacement phone's safety number now fails (e.g. offline).
-async function invalidateRejectedIdentity(peer: string, obsoleteFingerprint?: string, definitelyRejectedId?: string) {
-  const contact = (await loadContacts()).find(c => c.userId === peer);
-  await (await upsertContact(peer, { trustRequired: true, trustRevision: (contact?.trustRevision ?? 0) + 1, rejectedFingerprint: obsoleteFingerprint ?? contact?.fingerprint,
-    verifiedFingerprint: undefined })).saved;
-  await texts.invalidate(await selfId(), peer, definitelyRejectedId);
-  await cancelPhotos(await selfId(), peer);
-  await forgetPeerSessions(peer);
-}
-
-async function handleRejectedPhoto(peer: string) {
-  await invalidateRejectedIdentity(peer);
-  await refreshIdentity(peer);
-}
-
 async function driveOutgoing(self: string, token: string, job: Outgoing, recipient?: PhotoRecipient, resume = false) {
   try { await advanceOutgoing(self, token, job, recipient, resume); }
   catch (error) {
     if (api.hasCode(error, api.IDENTITY_CHANGED)) {
-      await handleRejectedPhoto(job.peer);
+      await rejectIdentity(job.peer);
       throw new Error('Photo recipient changed');
     }
     defer(job.descriptor.transfer, 10_000);
@@ -1015,7 +998,7 @@ async function stagePhoto(self: string, peer: string, id: string, jpeg: string, 
     throw error;
   });
   const changed = await recordIdentity(peer, identity.fingerprint);
-  if (changed || (await loadContacts()).find(c => c.userId === peer)?.trustRequired ||
+  if (changed || (await loadContact(peer))?.trustRequired ||
       (previous && previous.recipientIdentityKey !== identity.remoteIdentityKey)) {
     throw new Error('Recipient changed. Choose the photo again.');
   }
@@ -1046,7 +1029,7 @@ async function showOutgoing(job: Outgoing) {
     }
   } else {
     await editMessages(peer, msgs => { msgs.push({ id, isSent: true, timestamp, text: 'Photo', photo }); });
-    await (await upsertContact(peer, { lastMessage: 'Photo', updatedAt: timestamp })).saved;
+    await upsertContact(peer, { lastMessage: 'Photo', updatedAt: timestamp });
   }
 }
 
@@ -1095,7 +1078,7 @@ type Received = {
 async function receive(self: string, identity: string, e: Envelope): Promise<Received | null | 'check-sender' | 'superseded'> {
   const { senderUserId: peer, content } = e;
   const session = await loadSession(peer);
-  const contact = (await loadContacts()).find(c => c.userId === peer);
+  const contact = await loadContact(peer);
   const known = contact?.fingerprint;
   // Successful decryption authenticates a branch, not its continued ownership
   // of this account. An archived branch cannot announce a phone change.
@@ -1152,12 +1135,9 @@ type InboxRecord = {
   peer: string; envelopeId: number; username?: string | null; timestamp: number; localId: string;
   result: Received; descriptor: Protocol.PhotoDescriptor | null; duplicate: boolean; photoEnvelope?: string;
 };
-const journal = new Map<string, InboxRecord | null>();
 const inboxKey = (self: string) => `inbox_commit_${scope(self)}`;
-async function writeJournal(self: string, record: InboxRecord | null) {
-  await Local.write(inboxKey(self), record);
-  journal.set(self, record);
-}
+const writeJournal = (self: string, record: InboxRecord | null) =>
+  updateFile<InboxRecord | null>(inboxKey(self), null, () => record);
 
 // Redo every step idempotently. No plaintext/control is discarded until the
 // bubble, media job, contact, dedupe marker and new private state are all durable.
@@ -1204,24 +1184,14 @@ async function finishReceive(self: string, record: InboxRecord) {
       { peer, content: record.photoEnvelope! }].slice(-500));
   }
   if (!duplicate) {
-    await (await editContacts(contacts => {
-      type SavedContact = StoredContact & { lastInboxId?: number };
-      let c = contacts.find(x => x.userId === peer) as SavedContact | undefined;
-      if (!c) {
-        c = { userId: peer, name: record.username ?? peer.slice(0, 8), updatedAt: timestamp, lastMessage: '', unread: 0 };
-        contacts.push(c);
-      }
-      if (c.sessionOnly) {
-        delete c.sessionOnly;
-        c.name = record.username ?? peer.slice(0, 8);
-      }
-      if (record.username) c.username = record.username;
-      if (c.lastInboxId !== envelopeId) { c.unread++; c.lastInboxId = envelopeId; }
+    await editContact(peer, current => {
+      const c = visibleContact(peer, current, record.username, timestamp);
       // Recording a first pin can create an empty contact after the journal timestamp.
-      if (!c.lastMessage || timestamp >= c.updatedAt) c.lastMessage = text;
-      c.updatedAt = Math.max(c.updatedAt, timestamp);
-      return { result: undefined, changed: true };
-    })).saved;
+      return { ...c, username: record.username || c.username, lastInboxId: envelopeId,
+        unread: c.lastInboxId === envelopeId ? c.unread : c.unread + 1,
+        lastMessage: !c.lastMessage || timestamp >= c.updatedAt ? text : c.lastMessage,
+        updatedAt: Math.max(c.updatedAt, timestamp) };
+    });
   }
   const processed = await Local.read<number[]>(K.processed, []);
   await Local.write(K.processed, [...processed.filter(i => i !== envelopeId), envelopeId].slice(-500));
@@ -1229,8 +1199,7 @@ async function finishReceive(self: string, record: InboxRecord) {
 }
 
 async function recoverInbox(self: string) {
-  if (!journal.has(self)) journal.set(self, await Local.read<InboxRecord | null>(inboxKey(self), null));
-  const record = journal.get(self);
+  const record = await committed<InboxRecord | null>(inboxKey(self), null);
   if (record) await finishReceive(self, record);
 }
 
@@ -1366,7 +1335,7 @@ export async function pollMessages(): Promise<number> {
         // jobs or superseded POSTs before re-entering the recovery barrier.
         const unfinished = remaining.out.some(j => j.peer === job.peer) ||
           remaining.pendingPosts.some(p => p.envelope.recipientUserId === job.peer);
-        if (unfinished && (await loadContacts()).some(c => c.userId === job.peer && c.trustRequired)) throw error;
+        if (unfinished && (await loadContact(job.peer))?.trustRequired) throw error;
       }
     }
     for (const post of (await jobs(self)).pendingPosts) {
@@ -1376,7 +1345,7 @@ export async function pollMessages(): Promise<number> {
         await editJobs(self, old => ({ ...old, pendingPosts: old.pendingPosts.filter(p => p.transfer !== post.transfer) }));
         nextCheck.delete(post.transfer);
       } catch (error) {
-        if (api.hasCode(error, api.IDENTITY_CHANGED)) await handleRejectedPhoto(post.envelope.recipientUserId);
+        if (api.hasCode(error, api.IDENTITY_CHANGED)) await rejectIdentity(post.envelope.recipientUserId);
         else if (error instanceof api.ApiError && error.status === 403) {
           // The logical photo has already been superseded. Don't replay this old
           // descriptor after a new grant or touch its already-spent ratchet step.
@@ -1644,7 +1613,6 @@ export function forgetMovedAccount(): Promise<void> {
     sessionCache.clear();
     recovered.clear();
     sending.clear();
-    journal.clear();
     accountGeneration++;
     erasingAccount = false;
     notify();

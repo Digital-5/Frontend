@@ -1,10 +1,9 @@
+import '../test/chatHost';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import { IdentityReview } from '../src/components/IdentityReview';
-jest.mock('react-native', () => ({ ScrollView: 'ScrollView', View: 'View', Text: 'Text', TouchableOpacity: 'TouchableOpacity',
-  Platform: { select: (options: { default: string }) => options.default }, StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s } }));
-jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
-Object.assign(globalThis, { IS_REACT_NATIVE_TEST_ENVIRONMENT: true });
-const comparison = { peer: 'peer', fingerprint: 'peer-code', ownFingerprint: 'my-code', heldIds: ['id1'] };
+import type { IdentityComparison } from '../src/service/Messenger';
+
+const comparison: IdentityComparison = { peer: 'peer', fingerprint: 'peer-code', ownFingerprint: 'my-code', revision: 0, heldIds: ['id1'] };
 const tap = (s: string) => act(async () => { fireEvent.press(screen.getByText(s)); });
 const props = { isRequired: true, isVerified: false, hasHeld: true,
   onCancelHeld: jest.fn(), onCompare: jest.fn(), onMatch: jest.fn(), onMismatch: jest.fn() };

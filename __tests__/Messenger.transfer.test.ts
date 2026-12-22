@@ -1,6 +1,7 @@
 import * as api from '../src/service/api';
 import * as Local from '../src/service/LocalStore';
 import * as Messenger from '../src/service/Messenger';
+import { editJobs } from '../src/service/PhotoJobs';
 import * as Store from '../src/service/StoreKeys';
 import { call } from '../src/crypto/engine';
 
@@ -249,10 +250,11 @@ test("shows this phone's own safety number, computed from its identity key", asy
 describe('two accounts on the same phone without restarting', () => {
   const peer = 'shared-peer';
   const key = `chat_${peer}`;
+  let account: Messenger.Account;
   beforeEach(async () => {
     useStore([]);
-    jest.mocked(api.register).mockResolvedValueOnce('account-a').mockResolvedValueOnce('account-b');
-    await Messenger.register('first');
+    jest.mocked(api.register).mockReset().mockResolvedValueOnce('account-a').mockResolvedValueOnce('account-b');
+    account = await Messenger.register('first');
   });
 
   afterEach(() => Messenger.forgetMovedAccount());
@@ -293,6 +295,20 @@ describe('two accounts on the same phone without restarting', () => {
     const own = { ...row, id: 'b', text: 'second account' };
     await Local.write(key, [{ ...own, pending: true }]);
     expect(await Messenger.getMessages(peer)).toEqual([{ ...own, textOutcome: 'delivery uncertain' }]);
+  });
+
+  test('moving the same account back cannot replay a photo queued before erasure', async () => {
+    await editJobs(account.userId, jobs => ({ ...jobs, pendingPosts: [{
+      transfer: 'before-move',
+      envelope: { recipientUserId: peer, recipientDeviceId: 1, recipientIdentityKey: 'old', type: 'RATCHET', content: 'old' },
+    }] }));
+    await Messenger.forgetMovedAccount();
+    await Messenger.startReceivingTransfer();
+    jest.mocked(api.completeTransfer).mockResolvedValueOnce(account);
+    await expect(Messenger.completeReceivingTransfer()).resolves.toEqual(account);
+    jest.mocked(api.pendingEnvelopes).mockResolvedValueOnce([]);
+    await Messenger.pollMessages();
+    expect(api.sendEnvelope).not.toHaveBeenCalled();
   });
 
   test('a poll started by the erased account cannot append its late inbox page', async () => {

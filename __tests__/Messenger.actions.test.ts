@@ -159,6 +159,13 @@ test('pollMessages decodes inbound reply and populates empty contact preview eve
   expect(contact?.updatedAt).toBe(future);
 });
 
+test('a rejected contact write cannot report a successful rename', async () => {
+  const original = await Messenger.startChat('bob123');
+  jest.mocked(Local.write).mockRejectedValueOnce(new Error('storage unavailable'));
+  await expect(Messenger.renameContact('peer', 'New alias')).rejects.toThrow('storage unavailable');
+  expect(await Messenger.getContacts()).toContainEqual(original);
+});
+
 test('deleteMessage removes a text message and recomputes contact lastMessage', async () => {
   await resetChatsAndJobs('peer');
   await Messenger.startChat('bob123');
