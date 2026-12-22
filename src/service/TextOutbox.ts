@@ -12,7 +12,7 @@ import { scope } from './PhotoJobs';
 type Envelope = Parameters<typeof api.sendEnvelope>[1];
 type Binding = { sender: string; relay: string; fingerprint: string; envelope: Envelope };
 type State = { phase: 'commit'; session: string; previous: string | null } | { phase: 'ready' } |
-  { phase: 'attempted'; keyed: boolean } | { phase: 'denied' } | { phase: 'finished'; outcome: Outcome };
+  { phase: 'attempted'; keyed: boolean } | { phase: 'denied'; reason?: 'inbox full' } | { phase: 'finished'; outcome: Outcome };
 type Entry = api.TextRetry & Binding & { state: State; manualOnly?: boolean; operationId?: string };
 export type Outcome = 'sent' | 'not sent' | 'delivery uncertain' | 'held';
 type Ports = {
@@ -21,7 +21,7 @@ type Ports = {
   session: (peer: string) => Promise<string | null>;
   sessionKey: (peer: string) => Promise<string | null>;
   install: (peer: string, session: string) => Promise<void>;
-  show: (peer: string, id: string, outcome: Outcome | 'retryable' | 'denied' | 'manual uncertain') => Promise<void>;
+  show: (peer: string, id: string, outcome: Outcome | 'retryable' | 'denied' | 'inbox full' | 'manual uncertain') => Promise<void>;
   blocked: (peer: string) => Promise<boolean>;
   changed: (peer: string, definitelyRejectedId?: string) => Promise<void>;
   token: () => Promise<string>;
@@ -65,7 +65,7 @@ export function textOutbox(ports: Ports) {
         else await ports.show(item.envelope.recipientUserId, item.id, 'manual uncertain');
       } else if (item.state.phase === 'denied') {
         if (expired(item)) await finish(self, item, 'not sent');
-        else await ports.show(item.envelope.recipientUserId, item.id, 'denied');
+        else await ports.show(item.envelope.recipientUserId, item.id, item.state.reason ?? 'denied');
       } else if (item.state.phase === 'finished') await publish(self, item, item.state.outcome);
       else if (item.state.phase === 'commit') await commit(self, item);
     }
@@ -85,7 +85,7 @@ export function textOutbox(ports: Ports) {
       if (item.relay !== getApiUrl()) return stop();
       keyed = await api.textReplaySupported(token);
     } catch (error) {
-      await ports.show(envelope.recipientUserId, id, uncertain ? unknown : state.phase === 'denied' ? 'denied' : 'retryable');
+      await ports.show(envelope.recipientUserId, id, uncertain ? unknown : state.phase === 'denied' ? state.reason ?? 'denied' : 'retryable');
       throw error; // authentication/transport errors do not authorize a legacy POST
     }
     if (uncertain && !keyed) return stop();
@@ -99,13 +99,17 @@ export function textOutbox(ports: Ports) {
       if (api.hasCode(error, api.TRANSFER_IN_PROGRESS)) {
         // Only a definite first-attempt rejection proves no enqueue; a later
         // lock must not erase uncertainty about an earlier accepted request.
-        if (!uncertain) await put(self, { ...item, state: item.manualOnly ? { phase: 'denied' } : { phase: 'ready' } });
+        if (!uncertain) await put(self, item);
         return;
       }
       if (api.hasCode(error, api.IDENTITY_CHANGED)) {
         // Install the barrier before changing any chat row or deleting retry evidence.
         await ports.changed(envelope.recipientUserId, uncertain ? undefined : id);
         return;
+      } else if (api.hasCode(error, 'INBOX_FULL') && error.status === 429) {
+        // A full inbox needs user-paced retries, not another POST on every poll.
+        await put(self, { ...item, manualOnly: true, state: uncertain ? state : { phase: 'denied', reason: 'inbox full' } });
+        await ports.show(envelope.recipientUserId, id, uncertain ? 'manual uncertain' : 'inbox full');
       } else if (error instanceof api.ApiError && error.status === 403) {
         // A denial on replay cannot disprove the earlier acceptance. Never turn
         // that plaintext into a new send, even after verification or regrant.
@@ -128,6 +132,10 @@ export function textOutbox(ports: Ports) {
     if (item) await post(self, item);
   }
   return { recover, retry,
+    async discard(self: string, peer: string, id?: string) {
+      const matches = (item: Entry) => item.envelope.recipientUserId === peer && (id === undefined || item.id === id);
+      if ((await entries(self)).some(matches)) await updateFile<Entry[]>(key(self), [], old => old.filter(item => !matches(item)));
+    },
     async stage(self: string, metadata: api.TextRetry & { operationId?: string }, binding: Binding, session: string, reviewed = false) {
       const peer = binding.envelope.recipientUserId;
       const item: Entry = { ...metadata, ...binding, state: { phase: 'commit', session, previous: await ports.session(peer) } };

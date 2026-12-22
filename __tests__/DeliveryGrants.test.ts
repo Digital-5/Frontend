@@ -6,7 +6,7 @@ jest.mock('../src/crypto/engine', () => ({ call: async (op: string) => {
   throw new Error('Unexpected engine operation');
 } }));
 jest.mock('../src/service/StoreKeys', () => ({ getValue: async (key: string) => key === 'account'
-  ? JSON.stringify({ userId: 'recipient', username: 'reader' }) : 'identity' }));
+  ? JSON.stringify({ userId: 'recipient', username: 'reader' }) : key === 'identity' ? 'identity' : null }));
 jest.mock('../src/service/LocalStore', () => {
   const files = new Map<string, unknown>();
   return { read: async (key: string, fallback: unknown) => files.get(key) ?? fallback,
@@ -57,21 +57,22 @@ test('reopening the same peer waits for its outstanding edit, without blocking a
   await expect(reopened).resolves.toBe(true);
 });
 const senderId = 'aaaaaaaa-0000-4400-8000-aaaaaaaaaaaa';
+const requestId = 'bbbbbbbb-0000-4400-8000-bbbbbbbbbbbb';
 test('inbox settings and request decisions use the authenticated wire contract, never a content envelope', async () => {
-  const rows = [{ senderId, username: 'reader' }];
+  const rows = [{ senderId, requestId, username: 'reader' }];
   for (const response of [reply(200, { protectedInbox: false }), reply(200, { protectedInbox: true }),
     reply(204), reply(200, rows), reply(204), reply(204), reply(204)]) fetchMock.mockResolvedValueOnce(response);
   await expect(Messenger.getInboxProtection()).resolves.toBe(false);
   await Messenger.enableInboxProtection();
   await Messenger.requestDelivery(senderId);
   await expect(Messenger.getDeliveryRequests()).resolves.toEqual(rows);
-  await Messenger.setDeliveryGrant(senderId, true);
+  await Messenger.acceptDeliveryRequest(senderId, requestId);
   await Messenger.declineDeliveryRequest(senderId);
   await Messenger.blockDeliveryRequest(senderId);
   expect(fetchMock.mock.calls.map(([url, init]) => [init.method, url.split('/api/v1')[1], init.body])).toEqual([
     ['GET', '/delivery-grants/settings', undefined], ['PUT', '/delivery-grants/settings', '{"protectedInbox":true}'],
     ['POST', `/delivery-requests/${senderId}`, undefined], ['GET', '/delivery-requests', undefined],
-    ['PUT', `/delivery-grants/${senderId}`, undefined], ['DELETE', `/delivery-requests/${senderId}`, undefined],
+    ['PUT', `/delivery-requests/${senderId}/accept/${requestId}`, undefined], ['DELETE', `/delivery-requests/${senderId}`, undefined],
     ['PUT', `/delivery-requests/${senderId}/block`, undefined],
   ]);
   for (const [, init] of fetchMock.mock.calls) {
@@ -85,11 +86,17 @@ test('invalid settings are unknown, and opt-in requires true from the server', a
   await expect(Messenger.getInboxProtection()).rejects.toThrow();
   await expect(Messenger.enableInboxProtection()).rejects.toThrow();
 });
-test.each([{}, [null], [{ senderId: 'settings', username: 'reader' }], [{ senderId, username: null }]].map(bad => ({ bad })))(
+test.each([{}, [null], [{ senderId: 'settings', requestId, username: 'reader' }], [{ senderId, requestId, username: null }],
+  [{ senderId, username: 'reader' }], [{ senderId, requestId: 'invalid', username: 'reader' }]].map(bad => ({ bad })))(
   'a malformed incoming list must not become an actionable request', async ({ bad }) => {
     fetchMock.mockResolvedValueOnce(reply(200, bad));
     await expect(Messenger.getDeliveryRequests()).rejects.toThrow();
   });
+test('a stale approval never falls back to an unconditional profile grant', async () => {
+  fetchMock.mockResolvedValueOnce(reply(409, { code: 'STALE_DELIVERY_REQUEST' }));
+  await expect(Messenger.acceptDeliveryRequest(senderId, requestId)).rejects.toMatchObject({ status: 409, code: 'STALE_DELIVERY_REQUEST' });
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+});
 test('a generic success page cannot confirm a grant or a request', async () => {
   fetchMock.mockResolvedValueOnce(reply(200, {})).mockResolvedValueOnce(reply(200, {}));
   await expect(Messenger.setDeliveryGrant(senderId, true)).rejects.toThrow();

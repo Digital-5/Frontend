@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import { type DeliveryRequest, unsupportedDeliveryControls } from '../service/api';
+import { type DeliveryRequest, hasCode, unsupportedDeliveryControls } from '../service/api';
 import LucidFonts from '../theme/lucidFonts';
 import { themedStyles } from '../theme/useTheme';
 
@@ -8,11 +8,11 @@ export type InboxActions = {
   onReadProtection: () => Promise<boolean>;
   onEnableProtection: () => Promise<void>;
   onReadRequests: () => Promise<DeliveryRequest[]>;
-  onAccept: (_id: string) => Promise<void>;
+  onAccept: (_senderId: string, _requestId: string) => Promise<void>;
   onDecline: (_id: string) => Promise<void>;
   onBlock: (_id: string) => Promise<void>;
 };
-type State = 'busy' | 'unknown' | 'unsupported' | { protectedInbox: boolean; requests: DeliveryRequest[] };
+type State = 'busy' | 'unknown' | 'unsupported' | 'stale' | { protectedInbox: boolean; requests: DeliveryRequest[] };
 
 export default function InboxProtection({ actions }: { actions: InboxActions }) {
   const styles = useStyles();
@@ -29,7 +29,8 @@ export default function InboxProtection({ actions }: { actions: InboxActions }) 
       const [protectedInbox, requests] = await Promise.all([actions.onReadProtection(), actions.onReadRequests()]);
       if (op === active.current) setState({ protectedInbox, requests });
     } catch (e) {
-      if (op === active.current) setState(unsupportedDeliveryControls(e) ? 'unsupported' : 'unknown');
+      if (op === active.current) setState(hasCode(e, 'STALE_DELIVERY_REQUEST') ? 'stale' :
+        unsupportedDeliveryControls(e) ? 'unsupported' : 'unknown');
     } finally {
       if (op === active.current) active.current = null;
     }
@@ -46,9 +47,10 @@ export default function InboxProtection({ actions }: { actions: InboxActions }) 
   );
   if (typeof state === 'string') return (
     <View style={styles.section}>
-      <Text accessibilityLiveRegion="polite" style={styles.text}>{state === 'busy' ? 'Checking inbox controls…' : state === 'unsupported'
+      <Text accessibilityLiveRegion={state === 'busy' ? 'none' : 'polite'} style={styles.text}>{state === 'busy' ? 'Checking inbox controls…' : state === 'unsupported'
         ? 'This relay does not support inbox controls. Protection cannot be confirmed.'
-        : 'Could not confirm inbox settings and requests.'}</Text>
+        : state === 'stale' ? 'This request is no longer current. Check your inbox again before accepting.'
+          : 'Could not confirm inbox settings and requests.'}</Text>
       {state !== 'busy' && button('Check inbox again', () => void check())}
     </View>
   );
@@ -60,11 +62,11 @@ export default function InboxProtection({ actions }: { actions: InboxActions }) 
       <Text style={styles.heading}>Incoming delivery requests</Text>
       <Text style={styles.text}>Accept allows future delivery. Decline dismisses this request. Block stops new requests and deliveries from this sender.</Text>
       {!state.requests.length && <Text style={styles.text}>No pending requests</Text>}
-      {state.requests.map(({ senderId, username }) => (
-        <View key={senderId} style={styles.section}>
+      {state.requests.map(({ senderId, username, requestId }) => (
+        <View key={requestId} style={styles.section}>
           <Text style={styles.heading}>@{username}</Text>
           <View style={styles.row}>
-            {button('Accept', () => void check(() => actions.onAccept(senderId)), `Accept request from ${username}`)}
+            {button('Accept', () => void check(() => actions.onAccept(senderId, requestId)), `Accept request from ${username}`)}
             {button('Decline', () => void check(() => actions.onDecline(senderId)), `Decline request from ${username}`)}
             {button('Block', () => void check(() => actions.onBlock(senderId)), `Block request from ${username}`)}
           </View>

@@ -8,9 +8,12 @@ import { DEVICE_ID, getApiUrl } from './config';
 import * as Local from './LocalStore';
 import * as Store from './StoreKeys';
 import * as Protocol from './PhotoProtocol';
+import * as Reply from './ReplyProtocol';
 import * as Photos from './PhotoApi';
 import { committed, updateFile, readMedia, writeMedia, matches, wipeChatFiles } from './ChatFiles';
 import { jobs, editJobs, putOut, mediaKey, uploadKey, pack, unpack, scope, type Incoming, type Outgoing, type PhotoView } from './PhotoJobs';
+
+export type { ReplyRef } from './ReplyProtocol';
 
 const ONE_TIME_TARGET = 10;
 // Refill to ONE_TIME_TARGET once the server-side pool drops below this.
@@ -43,12 +46,16 @@ export type Contact = {
   unread: number;
 };
 
+// Deleting the chat removes its profile, not the session, identity barrier or key index.
+type StoredContact = Contact & { sessionOnly?: true };
+
 export type ChatMessage = {
   id: string;
   text: string;
   isSent: boolean;
   timestamp: number;
   photo?: PhotoView;
+  replyTo?: Reply.ReplyRef;
   pending?: boolean;
   failed?: boolean;
   textOutcome?: Exclude<Outcome, 'held' | 'sent'>;
@@ -58,14 +65,14 @@ export type ChatMessage = {
   kind?: 'identity-changed';
   /** For identity-changed notices: the contact's new safety number. */
   fingerprint?: string;
-  failureReason?: 'deliveryDenied';
+  failureReason?: 'deliveryDenied' | 'prekeyUnavailable' | 'inboxFull';
   /** A denied prekey lookup allocated neither an envelope nor a ratchet step. */
   prekeyDenied?: boolean;
   retryExact?: boolean;
 };
 
 // Legacy transfer holds (migration only; never replay their plaintext).
-type HeldText = { peer: string; id: string; text: string };
+type HeldText = { peer: string; id: string };
 
 type Counters = { ec: number; kem: number };
 
@@ -73,6 +80,7 @@ type Counters = { ec: number; kem: number };
 // Chats, contacts and bookkeeping live in the faster LocalStore.
 const K = {
   account: 'account',
+  erasure: 'account_erasure',
   identity: 'identity',
   counters: 'counters',
   contacts: 'contacts',
@@ -92,7 +100,22 @@ const K = {
 // Serialises all operations touching ratchet state (spec: one operation per session at a time).
 let queue: Promise<unknown> = Promise.resolve();
 let accountGeneration = 0;
-let erasingAccount = false;
+let erasingAccount: boolean | undefined;
+let erasure: Promise<void> | undefined;
+async function erasurePhase() {
+  const phase = await Store.getValue(K.erasure);
+  if (phase !== null && phase !== 'keys' && phase !== 'files') throw new Error('Invalid account cleanup state');
+  return phase;
+}
+
+async function erasurePending() {
+  if (erasingAccount === undefined) {
+    const marker = await erasurePhase();
+    erasingAccount ??= marker !== null;
+  }
+  return erasingAccount;
+}
+
 function checkAccount(generation: number) {
   if (erasingAccount || generation !== accountGeneration) throw new Error('Account no longer active');
 }
@@ -133,8 +156,11 @@ let tokenCache: { userId: string; expiresAt: number; token: Promise<string> } | 
 const sessionCache = new Map<string, string | null>();
 
 async function getIdentity(): Promise<string> {
+  const generation = accountGeneration;
+  if (await erasurePending()) throw new Error('Erasing local account');
   if (!identityCache) {
     const raw = await Store.getValue(K.identity);
+    checkAccount(generation);
     if (!raw) throw new Error('No identity stored');
     identityCache = raw;
   }
@@ -156,7 +182,7 @@ async function authToken(): Promise<string> {
 }
 
 export async function getAccount(): Promise<Account | null> {
-  if (erasingAccount) return null;
+  if (await erasurePending()) return null;
   if (!accountCache) {
     const generation = accountGeneration;
     const raw = await Store.getValue(K.account);
@@ -184,7 +210,7 @@ async function createKeys() {
 
 // Saves the keys locally first and only then registers the public half.
 export async function register(username: string): Promise<Account> {
-  if (erasingAccount) throw new Error('Erasing local account');
+  if (await erasurePending()) throw new Error('Erasing local account');
   // These keys replace any half-finished move from an old phone.
   await Local.write(K.pendingTransfer, null);
   const keys = await createKeys();
@@ -196,11 +222,14 @@ export async function register(username: string): Promise<Account> {
   return account;
 }
 
-const loadContacts = () => Local.read<Contact[]>(K.contacts, []);
+const loadContacts = () => Local.read<StoredContact[]>(K.contacts, []);
 
 export async function getContacts(): Promise<Contact[]> {
+  const generation = accountGeneration;
+  if (await erasurePending()) throw new Error('Erasing local account');
   const contacts = await loadContacts();
-  return contacts.map((c) => ({ ...c })).sort((a, b) => b.updatedAt - a.updatedAt);
+  checkAccount(generation);
+  return contacts.filter(c => !c.sessionOnly).map(c => ({ ...c })).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 // Do not classify a bubble between its initial append and its journal commit as interrupted.
@@ -222,9 +251,11 @@ export async function getMessages(peer: string): Promise<ChatMessage[]> {
   return [...rows];
 }
 
+const needsBundle = (row: ChatMessage) => row.prekeyDenied || row.failureReason === 'prekeyUnavailable';
+
 async function failInterruptedSends(peer: string, self: string, generation: number) {
   const held = new Set((await textEntries(self)).map(o => o.id));
-  const interrupted = (m: ChatMessage) => m.isSent && (m.pending || m.failed) && !m.photo && !m.prekeyDenied && !held.has(m.id) && !sending.has(m.id);
+  const interrupted = (m: ChatMessage) => m.isSent && (m.pending || m.failed) && !m.photo && !needsBundle(m) && !held.has(m.id) && !sending.has(m.id);
   if (!(await committed<ChatMessage[]>(K.chat(peer), [])).some(interrupted)) return;
   checkAccount(generation);
   await editMessages(peer, (messages) => {
@@ -235,11 +266,11 @@ async function failInterruptedSends(peer: string, self: string, generation: numb
 }
 
 // Contact edits apply synchronously to the latest cached list, so they never wait for crypto or network.
-async function editContacts<T>(edit: (contacts: Contact[]) => { result: T; changed: boolean }) {
+async function editContacts<T>(edit: (contacts: StoredContact[]) => { result: T; changed: boolean }) {
   const generation = accountGeneration;
   await loadContacts();
   checkAccount(generation);
-  const next = (Local.peek<Contact[]>(K.contacts) ?? []).map((c) => ({ ...c }));
+  const next = (Local.peek<StoredContact[]>(K.contacts) ?? []).map((c) => ({ ...c }));
   const { result, changed } = edit(next);
   const saved = changed ? Local.write(K.contacts, next) : Promise.resolve();
   if (changed) notify();
@@ -261,6 +292,11 @@ async function upsertContact(peer: string, patch: Partial<Contact>, incrementUnr
     if (!c) {
       c = { userId: peer, name: patch.username ?? peer.slice(0, 8), lastMessage: '', updatedAt: Date.now(), unread: 0 };
       contacts.push(c);
+    }
+    if (c.sessionOnly) {
+      delete c.sessionOnly;
+      c.name = patch.username ?? peer.slice(0, 8);
+      c.updatedAt = Date.now();
     }
     Object.assign(c, patch);
     if (incrementUnread) c.unread++;
@@ -286,14 +322,18 @@ export async function getDeliveryGrant(senderId: string): Promise<boolean> {
 }
 
 function orderGrantWrite(senderId: string, save: () => Promise<void>): Promise<void> {
+  const generation = accountGeneration;
   const prior = grantWrites.get(senderId);
-  const write = prior ? prior.then(save, save) : save();
+  const apply = async () => { checkAccount(generation); await save(); };
+  const write = prior ? prior.then(apply, apply) : apply();
   grantWrites.set(senderId, write);
   return write.finally(() => { if (grantWrites.get(senderId) === write) grantWrites.delete(senderId); });
 }
 
 export const setDeliveryGrant = (senderId: string, allowed: boolean) =>
   orderGrantWrite(senderId, async () => api.setDeliveryGrant(await authToken(), senderId, allowed));
+export const acceptDeliveryRequest = (senderId: string, requestId: string) =>
+  orderGrantWrite(senderId, async () => api.acceptDeliveryRequest(await authToken(), senderId, requestId));
 export const blockDeliveryRequest = (senderId: string) =>
   orderGrantWrite(senderId, async () => api.blockDeliveryRequest(await authToken(), senderId));
 export const declineDeliveryRequest = (senderId: string) =>
@@ -317,7 +357,7 @@ export async function renameContact(userId: string, name: string) {
   const alias = name.trim();
   if (!alias || alias.length > 60) throw new Error('Enter a contact name between 1 and 60 characters.');
   await editContacts((contacts) => {
-    const contact = contacts.find((item) => item.userId === userId);
+    const contact = contacts.find((item) => item.userId === userId && !item.sessionOnly);
     if (!contact) throw new Error('Contact not found.');
     contact.name = alias;
     return { result: undefined, changed: true };
@@ -325,12 +365,17 @@ export async function renameContact(userId: string, name: string) {
 }
 
 export async function getProfile(): Promise<Profile> {
+  const generation = accountGeneration;
+  if (await erasurePending()) throw new Error('Erasing local account');
   const saved = await Local.read<Partial<Profile>>(K.profile, {});
+  checkAccount(generation);
   return { displayName: saved.displayName ?? '', status: saved.status ?? '' };
 }
 
 export async function updateProfile(changes: Partial<Profile>): Promise<Profile> {
+  const generation = accountGeneration;
   const current = await getProfile();
+  checkAccount(generation);
   const displayName = (changes.displayName ?? current.displayName).trim();
   const status = (changes.status ?? current.status).trim();
   if (displayName.length > PROFILE_LIMITS.displayName) {
@@ -521,11 +566,11 @@ const newId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
 // Shows the message immediately, then encrypts and sends it in the background.
 // The first message to a peer runs the PQXDH handshake against its prekey bundle.
-export async function sendText(peer: string, text: string): Promise<void> {
+export async function sendText(peer: string, text: string, replyTo?: Reply.ReplyRef): Promise<void> {
   const generation = accountGeneration;
   if (!await getAccount()) throw new Error('Not registered');
   checkAccount(generation);
-  const entry: ChatMessage = { id: Protocol.newPhotoId(), text, isSent: true, timestamp: Date.now(), pending: true };
+  const entry: ChatMessage = { id: Protocol.newPhotoId(), text, replyTo, isSent: true, timestamp: Date.now(), pending: true };
   sending.add(entry.id);
   try {
     // A durable visible bubble precedes the journal. A crash in that gap never
@@ -533,14 +578,16 @@ export async function sendText(peer: string, text: string): Promise<void> {
     await editMessages(peer, messages => { messages.push(entry); });
     checkAccount(generation);
     await (await upsertContact(peer, { lastMessage: text, updatedAt: entry.timestamp })).saved;
-    await exclusive(() => stageText(peer, entry), generation);
+    await exclusive(async () => {
+      // A local delete may have won the queue while the preview was being saved.
+      if ((await committed<ChatMessage[]>(K.chat(peer), [])).some(m => m.id === entry.id)) await stageText(peer, entry);
+    }, generation);
   } finally {
     sending.delete(entry.id);
   }
 }
 
-/** Retry allocated texts only from the journal. A denied prekey lookup has no envelope. Re-read inside the queue
- * because a poll or a second UI action may already have finished it. */
+/** Only a failed bundle lookup permits fresh allocation. All other retries require the exact journal entry. */
 export async function retryMessage(peer: string, id: string): Promise<void> {
   const generation = accountGeneration;
   const message = (await committed<ChatMessage[]>(K.chat(peer), [])).find(m => m.id === id);
@@ -548,13 +595,13 @@ export async function retryMessage(peer: string, id: string): Promise<void> {
   if (message?.photo) return retryPhoto(peer, id);
   if (message?.isSent) await exclusive(async () => {
     const row = (await committed<ChatMessage[]>(K.chat(peer), [])).find(m => m.id === id);
-    if (row?.held || row?.cancelled) return;
-    if (row?.prekeyDenied) {
+    if (!row || row.held || row.cancelled) return;
+    if (needsBundle(row)) {
       await showText(peer, id, { pending: true }); // claim before allocating any bytes
       return stageText(peer, row);
     }
     await texts.retry(await selfId(), peer, id);
-  });
+  }, generation);
 }
 
 function showText(peer: string, id: string, status: Partial<ChatMessage>) {
@@ -586,15 +633,104 @@ const texts = textOutbox({
       if (!row?.retryExact) await showText(peer, id, { textOutcome: 'delivery uncertain', retryExact: true });
       return;
     }
-    if (outcome === 'denied') {
+    if (outcome === 'denied' || outcome === 'inbox full') {
+      const failureReason = outcome === 'denied' ? 'deliveryDenied' : 'inboxFull';
       const row = (await committed<ChatMessage[]>(K.chat(peer), [])).find(m => m.id === id);
-      if (row?.failureReason !== 'deliveryDenied' || !row.failed) await showText(peer, id, { failed: true, failureReason: 'deliveryDenied' });
+      if (row?.failureReason !== failureReason || !row.failed) await showText(peer, id, { failed: true, failureReason });
       return;
     }
     await showText(peer, id, outcome === 'held' ? { held: true } : outcome === 'retryable' ? { failed: true } :
       { textOutcome: outcome === 'sent' ? undefined : outcome });
   },
 });
+
+async function discardTexts(self: string, peer: string, id?: string) {
+  await texts.discard(self, peer, id);
+  const legacy = await Local.read<HeldText[]>(K.outbox, []);
+  const kept = legacy.filter(o => o.peer !== peer || (id !== undefined && o.id !== id));
+  if (kept.length !== legacy.length) await Local.write(K.outbox, kept);
+}
+
+async function wipeChatData(peer: string): Promise<void> {
+  const self = await selfId();
+  await discardTexts(self, peer);
+  const existing = await committed<ChatMessage[]>(K.chat(peer), []);
+  for (const m of existing) {
+    if (m.photo) await writeMedia(mediaKey(self, peer, m.id), null);
+  }
+  await cancelPhotos(self, peer);
+  await editMessages(peer, (messages) => {
+    messages.length = 0;
+  });
+}
+
+/** Removes a single message (and its local media / pending jobs) and updates the contact preview. */
+export function deleteMessage(peer: string, id: string): Promise<void> {
+  return exclusive(async () => {
+    const existing = await committed<ChatMessage[]>(K.chat(peer), []);
+    const target = existing.find((m) => m.id === id);
+    if (!target) return;
+    if (target.photo) {
+      const self = await selfId();
+      await writeMedia(mediaKey(self, peer, id), null);
+      const index = await jobs(self);
+      const droppedOut = index.out.filter((j) => j.peer === peer && j.descriptor.id === id);
+      for (const job of droppedOut) await Local.write(uploadKey(self, job.descriptor.transfer), null);
+      const droppedTransfers = new Set(
+        droppedOut.flatMap((j) => [j.descriptor.transfer, ...j.previous.map((p) => p.transfer)]),
+      );
+      await editJobs(self, (old) => ({
+        out: old.out.filter((j) => j.peer !== peer || j.descriptor.id !== id),
+        incoming: old.incoming.filter((j) => j.peer !== peer || j.localId !== id),
+        pendingPosts: old.pendingPosts.filter((p) => !droppedTransfers.has(p.transfer)),
+      }));
+    }
+    if (target.isSent && !target.photo) await discardTexts(await selfId(), peer, id);
+    await editMessages(peer, (messages) => {
+      const index = messages.findIndex((m) => m.id === id);
+      if (index >= 0) messages.splice(index, 1);
+    });
+    const remaining = await committed<ChatMessage[]>(K.chat(peer), []);
+    const latest = [...remaining].reverse().find((m) => m.kind !== 'identity-changed');
+    await (await editContacts((contacts) => {
+      const c = contacts.find((x) => x.userId === peer);
+      if (!c) return { result: undefined, changed: false };
+      c.lastMessage = latest ? (latest.photo ? 'Photo' : latest.text) : '';
+      if (latest) c.updatedAt = latest.timestamp;
+      return { result: undefined, changed: true };
+    })).saved;
+  });
+}
+
+/** Clears all messages and local media for a chat while keeping the contact and Signal session. */
+export function clearChat(peer: string): Promise<void> {
+  return exclusive(async () => {
+    await wipeChatData(peer);
+    await (await editContacts((contacts) => {
+      const c = contacts.find((x) => x.userId === peer);
+      if (!c) return { result: undefined, changed: false };
+      c.lastMessage = '';
+      c.unread = 0;
+      return { result: undefined, changed: true };
+    })).saved;
+  });
+}
+
+/** Deletes a chat, its messages, local media, and contact entry while preserving Signal sessions. */
+export function deleteChat(peer: string): Promise<void> {
+  return exclusive(async () => {
+    await wipeChatData(peer);
+    // Keep only what the retained ratchet and eventual account erasure need.
+    await (await editContacts((contacts) => {
+      const index = contacts.findIndex((x) => x.userId === peer);
+      if (index < 0) return { result: undefined, changed: false };
+      const { fingerprint, rejectedFingerprint, trustRequired, trustRevision } = contacts[index];
+      contacts[index] = { userId: peer, sessionOnly: true, name: '', lastMessage: '', updatedAt: 0, unread: 0,
+        fingerprint, rejectedFingerprint, trustRequired, trustRevision: (trustRevision ?? 0) + 1 };
+      return { result: undefined, changed: true };
+    })).saved;
+  });
+}
 
 async function stageText(peer: string, entry: ChatMessage, matchedFingerprint?: string) {
   const self = await selfId();
@@ -604,9 +740,13 @@ async function stageText(peer: string, entry: ChatMessage, matchedFingerprint?: 
   const relay = getApiUrl();
   const sender = identityTag(await getIdentity());
   const existing = await loadSession(peer);
-  let out: Awaited<ReturnType<typeof encryptFor>>;
+  const wire = entry.replyTo ? Reply.encodeReply(entry.text, entry.replyTo) : Reply.escapeReplyText(entry.text);
+  const text = Protocol.escapePhotoText(wire);
+  let out;
   try {
-    out = await encryptFor(await authToken(), peer, Protocol.escapePhotoText(entry.text));
+    out = existing ? await call('encrypt', { session: existing, text }) : await call('initiate', {
+      identity: await getIdentity(), bundle: await api.fetchBundle(await authToken(), peer, DEVICE_ID), text,
+    });
     if (existing && contact?.fingerprint && contact.fingerprint !== out.fingerprint) {
       await invalidateRejectedIdentity(peer, out.fingerprint);
       await hold(); await refreshIdentity(peer).catch(() => undefined);
@@ -614,17 +754,19 @@ async function stageText(peer: string, entry: ChatMessage, matchedFingerprint?: 
     }
     if (await recordIdentity(peer, out.fingerprint)) return hold();
   } catch (error) {
-    if (error instanceof api.ApiError && error.status === 403) {
+    if (!existing && error instanceof api.ApiError && error.status === 403) {
       await showText(peer, entry.id, { prekeyDenied: true, failed: true, failureReason: 'deliveryDenied' });
       throw new DeliveryDeniedError();
+    }
+    if (!existing && error instanceof api.ApiError && ([0, 408, 423, 429].includes(error.status) || error.status >= 500)) {
+      await showText(peer, entry.id, { failed: true, failureReason: 'prekeyUnavailable' });
+      throw error;
     }
     await showText(peer, entry.id, { textOutcome: 'not sent' });
     throw error;
   }
-  // A reviewed, definitely unsent draft is a new operation, not a replay of
-  // the rejected ciphertext. Keep the chat ID stable and use a fresh wire ID.
-  const metadata = matchedFingerprint ? { id: entry.id, operationId: Protocol.newPhotoId(), createdAt: Date.now() } :
-    { id: entry.id, createdAt: entry.timestamp };
+  // Approval may take days. The replay deadline belongs to the allocated envelope, not the bubble.
+  const metadata = { id: entry.id, createdAt: Date.now(), operationId: matchedFingerprint ? Protocol.newPhotoId() : undefined };
   await texts.stage(self, metadata, { relay, sender, fingerprint: out.fingerprint,
     envelope: { recipientUserId: peer, recipientDeviceId: DEVICE_ID, type: out.type,
       content: out.content, recipientIdentityKey: out.remoteIdentityKey } }, out.session, !!matchedFingerprint);
@@ -801,7 +943,7 @@ async function advanceOutgoing(self: string, token: string, job: Outgoing, recip
   }
   if (job.phase === 'commit') job = await commitOut(self, job);
   if (job.phase === 'post') {
-    await api.sendEnvelope(token, job.envelope!);
+    await api.sendEnvelope(token, job.envelope!, { photoTransferId: transfer });
     await photoView(peer, id, { state: 'queued', transfer, expiresAt: job.descriptor.expiresAt });
     await putOut(self, { ...job, phase: 'status', envelope: undefined });
     defer(transfer);
@@ -945,22 +1087,16 @@ export function retryPhoto(peer: string, id: string): Promise<void> {
   });
 }
 
-async function encryptFor(token: string, peer: string, text: string) {
-  const session = await loadSession(peer);
-  return session ? call('encrypt', { session, text }) : call('initiate', {
-    identity: await getIdentity(), bundle: await api.fetchBundle(token, peer, DEVICE_ID), text,
-  });
-}
-
 type Received = {
   session: string; text: string; fingerprint: string; usedOneTimePreKeyId?: number; usedOneTimeKemPreKeyId?: number;
   secondary?: boolean; archive?: string; archived?: string[]; previousFingerprint?: string;
 };
 
-async function receive(self: string, identity: string, e: Envelope): Promise<Received | null> {
+async function receive(self: string, identity: string, e: Envelope): Promise<Received | null | 'check-sender' | 'superseded'> {
   const { senderUserId: peer, content } = e;
   const session = await loadSession(peer);
-  const known = (await loadContacts()).find(c => c.userId === peer)?.fingerprint;
+  const contact = (await loadContacts()).find(c => c.userId === peer);
+  const known = contact?.fingerprint;
   // Successful decryption authenticates a branch, not its continued ownership
   // of this account. An archived branch cannot announce a phone change.
   const decryptPinned = async (branch: string) => {
@@ -998,7 +1134,12 @@ async function receive(self: string, identity: string, e: Envelope): Promise<Rec
     // or write the receive journal for a stale/temporarily unverifiable peer.
     const { identityKey } = await api.pendingSenderIdentity(await authToken(), e.id);
     const current = await call('bundlePeer', { identityKey });
-    if (current.fingerprint !== result.fingerprint) throw new Error('Stale peer identity');
+    if (current.fingerprint !== result.fingerprint) {
+      // A mismatch alone is not discard authority. Require both a fresh relay lookup
+      // and an independent comparison of the current phone before offering review.
+      return known && known === current.fingerprint && contact.verifiedFingerprint === known &&
+        !contact.trustRequired && !contact.rejectedFingerprint ? 'superseded' : 'check-sender';
+    }
     return { ...result, previousFingerprint: previous?.fingerprint };
   }
   if (!session) return result;
@@ -1029,7 +1170,9 @@ async function finishReceive(self: string, record: InboxRecord) {
   else await saveSession(peer, result.session);
   if (result.usedOneTimePreKeyId !== undefined) await Store.deleteValue(K.otk(result.usedOneTimePreKeyId));
   if (result.usedOneTimeKemPreKeyId !== undefined) await Store.deleteValue(K.kem(result.usedOneTimeKemPreKeyId));
-  const text = descriptor ? 'Photo' : Protocol.unescapePhotoText(result.text);
+  const decoded = descriptor ? null : Reply.decodeReply(Protocol.unescapePhotoText(result.text));
+  const text = descriptor ? 'Photo' : decoded!.text;
+  const replyTo = decoded?.replyTo;
   const photo: PhotoView | undefined = descriptor ? { state: 'waiting', transfer: descriptor.transfer, expiresAt: descriptor.expiresAt } : undefined;
   // A replacement may arrive before the old download job has run after a
   // restart. Rescue any already validated/stored attempt before replacing it.
@@ -1045,7 +1188,7 @@ async function finishReceive(self: string, record: InboxRecord) {
   const stale = descriptor && prior?.expiresAt && prior.expiresAt > descriptor.expiresAt;
   await editMessages(peer, msgs => {
     const i = msgs.findIndex(m => m.id === localId);
-    if (i < 0) msgs.push({ id: localId, isSent: false, timestamp, text, ...(photo && { photo }) });
+    if (i < 0) msgs.push({ id: localId, isSent: false, timestamp, text, ...(replyTo && { replyTo }), ...(photo && { photo }) });
     else if (!stale && photo && msgs[i].photo?.state !== 'delivered') msgs[i] = { ...msgs[i], photo };
   });
   if (descriptor) {
@@ -1062,11 +1205,15 @@ async function finishReceive(self: string, record: InboxRecord) {
   }
   if (!duplicate) {
     await (await editContacts(contacts => {
-      type SavedContact = Contact & { lastInboxId?: number };
+      type SavedContact = StoredContact & { lastInboxId?: number };
       let c = contacts.find(x => x.userId === peer) as SavedContact | undefined;
       if (!c) {
         c = { userId: peer, name: record.username ?? peer.slice(0, 8), updatedAt: timestamp, lastMessage: '', unread: 0 };
         contacts.push(c);
+      }
+      if (c.sessionOnly) {
+        delete c.sessionOnly;
+        c.name = record.username ?? peer.slice(0, 8);
       }
       if (record.username) c.username = record.username;
       if (c.lastInboxId !== envelopeId) { c.unread++; c.lastInboxId = envelopeId; }
@@ -1088,16 +1235,17 @@ async function recoverInbox(self: string) {
 }
 
 type Envelope = Awaited<ReturnType<typeof api.pendingEnvelopes>>[number];
-type InboxOutcome = 'received' | 'duplicate' | 'retry' | 'unreadable';
+type InboxOutcome = 'received' | 'duplicate' | 'retry' | 'unreadable' | 'check-sender' | 'superseded';
 async function acceptEnvelope(self: string, identity: string, e: Envelope): Promise<InboxOutcome> {
   if (!Number.isSafeInteger(e.id) || e.id <= 0) throw new Error('Cannot safely identify this envelope ID.');
   const peer = e.senderUserId;
   if ((await Local.read<number[]>(K.processed, [])).includes(e.id)) return 'duplicate';
   const known = await Local.read<{ peer: string; content: string }[]>(`photo_replays_${scope(self)}`, []);
   if (known.some(r => r.peer === peer && r.content === e.content)) return 'duplicate';
-  let result: Received | null;
+  let result: Awaited<ReturnType<typeof receive>>;
   try { result = await receive(self, identity, e); }
   catch { return 'retry'; } // No discard authority from a failed lookup, local read or stopped engine.
+  if (typeof result === 'string') return result;
   if (!result) return 'unreadable';
   const descriptor = Protocol.decodePhoto(result.text);
   const messages = await getMessages(peer);
@@ -1197,7 +1345,7 @@ export async function pollMessages(): Promise<number> {
     let ackFailed = false;
     for (const envelope of envelopes) {
       const accepted = await acceptEnvelope(self, identity, envelope);
-      if (accepted === 'retry' || accepted === 'unreadable') continue;
+      if (accepted !== 'received' && accepted !== 'duplicate') continue;
       if (accepted === 'received') received++;
       try { await api.acknowledge(token, envelope.id); }
       catch { ackFailed = true; } // Redelivery uses the durable processed marker.
@@ -1224,7 +1372,7 @@ export async function pollMessages(): Promise<number> {
     for (const post of (await jobs(self)).pendingPosts) {
       if (!due(post.transfer) || !(await jobs(self)).pendingPosts.includes(post)) continue;
       try {
-        await api.sendEnvelope(token, post.envelope);
+        await api.sendEnvelope(token, post.envelope, { photoTransferId: post.transfer });
         await editJobs(self, old => ({ ...old, pendingPosts: old.pendingPosts.filter(p => p.transfer !== post.transfer) }));
         nextCheck.delete(post.transfer);
       } catch (error) {
@@ -1247,13 +1395,16 @@ let replenishing: Promise<void> | null = null;
 // Key generation runs in the crypto engine and must not block chat edits or ratchet operations.
 export function replenishPreKeys(): Promise<void> {
   if (replenishing) return replenishing;
-  replenishing = replenish().finally(() => { replenishing = null; });
+  const run = replenish().finally(() => { if (replenishing === run) replenishing = null; });
+  replenishing = run;
   return replenishing;
 }
 
 async function replenish(): Promise<void> {
+  const generation = accountGeneration;
   const token = await authToken();
   const counts = await api.keyCount(token);
+  checkAccount(generation);
   const ecMissing = counts.oneTimePreKeys < ONE_TIME_LOW_WATERMARK
     ? Math.min(ONE_TIME_TARGET - counts.oneTimePreKeys, 100)
     : 0;
@@ -1272,9 +1423,14 @@ async function replenish(): Promise<void> {
     kemStart: counters.kem,
     kemCount: kemMissing,
   });
-  await saveKeys(keys.oneTimePreKeys, K.otk);
-  await saveKeys(keys.oneTimeKemPreKeys, K.kem);
-  await Local.write(K.counters, { ec: counters.ec + ecMissing, kem: counters.kem + kemMissing });
+  await enqueue(async () => {
+    checkAccount(generation);
+    // Reserve the IDs first so even a partial key write remains discoverable on erasure.
+    await Local.write(K.counters, { ec: counters.ec + ecMissing, kem: counters.kem + kemMissing });
+    await saveKeys(keys.oneTimePreKeys, K.otk);
+    await saveKeys(keys.oneTimeKemPreKeys, K.kem);
+  });
+  checkAccount(generation);
   await api.uploadOneTimes(token, keys.upload);
 }
 // --- moving the account to a new phone ---------------------------------------------------------
@@ -1314,7 +1470,7 @@ export async function describeTransferKey(identityKey: string): Promise<{ safety
 
 /** New phone: creates (or resumes) the keys it will take the account over with. */
 export async function startReceivingTransfer(): Promise<TransferOffer> {
-  if (erasingAccount || await getAccount()) throw new Error('This phone already has an account.');
+  if (await erasurePending() || await getAccount()) throw new Error('This phone already has an account.');
   let pending = await Local.read<PendingTransfer | null>(K.pendingTransfer, null);
   if (!pending) {
     const keys = await createKeys();
@@ -1327,7 +1483,7 @@ export async function startReceivingTransfer(): Promise<TransferOffer> {
 
 /** New phone: takes over the account once the old phone approved it; null while still waiting. */
 export async function completeReceivingTransfer(): Promise<Account | null> {
-  if (erasingAccount) throw new Error('Erasing local account');
+  if (await erasurePending()) throw new Error('Erasing local account');
   const pending = await Local.read<PendingTransfer | null>(K.pendingTransfer, null);
   if (!pending) throw new Error('No transfer in progress.');
   let moved: { userId: string; username: string };
@@ -1356,7 +1512,7 @@ export type TransferStep = 'locking' | 'fetching' | 'approving';
 
 /** Review only this page of IDs. No discard permission is persisted across attempts. */
 export class UnreadableEnvelopes extends Error {
-  constructor(public readonly ids: readonly number[]) {
+  constructor(public readonly ids: readonly number[], public readonly previousPhoneIds: readonly number[] = []) {
     super('Some waiting messages could not be read.');
   }
 }
@@ -1370,6 +1526,7 @@ export async function approveTransfer(
   newIdentityKey: string,
   onStep: (step: TransferStep) => void = () => {},
   discardIds: readonly number[] = [],
+  previousPhoneIds: readonly number[] = [],
 ): Promise<{ expiresAt: number }> {
   const account = await getAccount();
   if (!account) throw new Error('Not registered');
@@ -1379,7 +1536,7 @@ export async function approveTransfer(
   const challenge = await api.transferChallenge(token);
   try {
     onStep('fetching');
-    await drainInbox(account.userId, token, discardIds, generation);
+    await drainInbox(account.userId, token, discardIds, previousPhoneIds, generation);
     onStep('approving');
     const payload = [TRANSFER_CONTEXT, account.userId, challenge.transferId, challenge.nonce, newIdentityKey].join('\n');
     const signature = await call('signTransfer', { identity: await getIdentity(), payload });
@@ -1391,26 +1548,36 @@ export async function approveTransfer(
   return { expiresAt: challenge.expiresAt };
 }
 
-async function drainInbox(self: string, token: string, discardIds: readonly number[], generation: number) {
+async function drainInbox(self: string, token: string, discardIds: readonly number[], previousPhoneIds: readonly number[], generation: number) {
   const identity = await getIdentity();
   let reviewed = discardIds;
+  const same = (a: readonly number[], b: readonly number[]) => a.length === b.length && a.every((id, i) => id === b[i]);
   // Fetch and classify each page inside the same ratchet queue as decryption.
   const drainPage = async () => {
     const page = (await api.pendingEnvelopes(token)).sort((a, b) => a.id - b.id);
     const unreadable: number[] = [];
+    const previousPhones: number[] = [];
+    let checkSender: string | undefined;
     let deferred = 0;
     for (const e of page) {
       const accepted = await acceptEnvelope(self, identity, e);
-      if (accepted === 'retry') deferred++;
-      else if (accepted === 'unreadable') unreadable.push(e.id);
-      else await api.acknowledge(token, e.id);
+      if (accepted === 'received' || accepted === 'duplicate') await api.acknowledge(token, e.id);
+      else if (accepted === 'unreadable' || accepted === 'superseded') {
+        unreadable.push(e.id);
+        if (accepted === 'superseded') previousPhones.push(e.id);
+      } else {
+        deferred++;
+        if (accepted === 'check-sender') checkSender ??= e.senderUsername ? `@${e.senderUsername}` : 'the sender';
+      }
     }
     await scheduleDownloads(self, token);
-    if (deferred && deferred + unreadable.length === page.length) throw new Error('Could not verify or open all waiting messages. Please retry.');
+    if (deferred && deferred + unreadable.length === page.length) {
+      if (checkSender) throw new Error(`Ask ${checkSender} to message you from their current phone. Compare security codes in the chat, then retry the move.`);
+      throw new Error('Could not verify or open all waiting messages. Please retry.');
+    }
     if (unreadable.length && unreadable.length === page.length) {
-      // No progress. Even a same-sized replacement page requires another review.
-      if (reviewed.length !== unreadable.length || !unreadable.every((id, i) => id === reviewed[i])) {
-        throw new UnreadableEnvelopes(unreadable);
+      if (!same(unreadable, reviewed) || !same(previousPhones, previousPhoneIds)) {
+        throw new UnreadableEnvelopes(unreadable, previousPhones);
       }
       reviewed = []; // Consent is single-use, never a flag applying to subsequent pages.
       for (const id of unreadable) await api.acknowledge(token, id);
@@ -1441,33 +1608,46 @@ export async function transferState(expiresAt: number): Promise<'waiting' | 'mov
   return Date.now() > expiresAt ? 'expired' : 'waiting';
 }
 
-/** Old phone, after the move: deletes the account, its keys, sessions, chats and contacts. */
-export async function forgetMovedAccount(): Promise<void> {
-  // Reject old callbacks even if their network result arrives after the next login.
+/** Finish an interrupted move before the app reads profile data or starts polling. */
+export async function resumeAccountErasure(): Promise<void> {
+  if (await erasurePending()) await forgetMovedAccount();
+}
+
+/** Old phone: keep the encrypted key index until every indexed secret is gone. */
+export function forgetMovedAccount(): Promise<void> {
+  if (erasure) return erasure;
   erasingAccount = true;
-  await enqueue(async () => {
-    const contacts = await loadContacts().catch((): Contact[] => []);
-    const counters = await Local.read<Counters>(K.counters, { ec: 2 + ONE_TIME_TARGET, kem: 2 + ONE_TIME_TARGET })
-      .catch(() => ({ ec: 2 + ONE_TIME_TARGET, kem: 2 + ONE_TIME_TARGET }));
-    const secrets = [K.identity, K.signed(1), K.kem(1)];
-    for (let id = 2; id < counters.ec; id++) secrets.push(K.otk(id));
-    for (let id = 2; id < counters.kem; id++) secrets.push(K.kem(id));
-    for (const { userId } of contacts) {
-      secrets.push(K.session(userId), K.crossed(userId));
-      for (let i = 0; i < ARCHIVED_SESSIONS; i++) secrets.push(K.archived(userId, i));
+  erasure = enqueue(async () => {
+    const phase = await erasurePhase();
+    if (phase !== 'files') {
+      if (phase === null) await Store.saveValue(K.erasure, 'keys');
+      const contacts = await loadContacts();
+      const counters = await Local.read<Counters>(K.counters, { ec: 2 + ONE_TIME_TARGET, kem: 2 + ONE_TIME_TARGET });
+      await Store.deleteValue(K.identity);
+      await Store.deleteValue(K.signed(1));
+      await Store.deleteValue(K.kem(1));
+      for (let id = 2; id < counters.ec; id++) await Store.deleteValue(K.otk(id));
+      for (let id = 2; id < counters.kem; id++) await Store.deleteValue(K.kem(id));
+      for (const { userId } of contacts) await forgetPeerSessions(userId);
+      // A partial directory deletion can make contacts/counters unreadable.
+      await Store.saveValue(K.erasure, 'files');
     }
-    for (const key of secrets) await Store.deleteValue(key);
     await wipeChatFiles();
     await Store.deleteValue(K.account);
+    await Store.deleteValue(K.erasure);
     accountCache = null;
     tokenCache = null;
     identityCache = null;
+    replenishing = null;
+    capability = undefined;
+    grantWrites.clear();
     sessionCache.clear();
     recovered.clear();
     sending.clear();
     journal.clear();
     accountGeneration++;
     erasingAccount = false;
-  });
-  notify();
+    notify();
+  }).finally(() => { erasure = undefined; });
+  return erasure;
 }

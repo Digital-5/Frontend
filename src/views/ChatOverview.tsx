@@ -1,8 +1,11 @@
 import { useState } from 'react';
 import {
+  Alert,
   View,
   Text,
   FlatList,
+  Platform,
+  Pressable,
   TouchableOpacity,
   Image,
   TextInput,
@@ -55,9 +58,21 @@ type ChatOverviewProps = {
   onAddChat: (_username: string) => Promise<void>;
   onOpenSettings: () => void;
   onOpenProfile: () => void;
+  ownUsername?: string;
+  onClearChat?: (_chat: Chat) => Promise<void>;
+  onDeleteChat?: (_chat: Chat) => Promise<void>;
 };
 
-export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSettings, onOpenProfile }: ChatOverviewProps) {
+export default function ChatOverview({
+  chats,
+  onChatPress,
+  onAddChat,
+  onOpenSettings,
+  onOpenProfile,
+  ownUsername,
+  onClearChat,
+  onDeleteChat,
+}: ChatOverviewProps) {
   const mode = useTheme();
   const LucidColors = palettes[mode];
   const styles = useStyles();
@@ -66,6 +81,7 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
 
   const [searchText, setSearchText] = useState('');
   const [showAddChat, setShowAddChat] = useState(false);
+  const [actionChat, setActionChat] = useState<Chat | null>(null);
 
   const query = searchText.trim().toLowerCase();
   const filteredChats = chats.filter((chat) =>
@@ -80,6 +96,42 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
 
   const handleChatPress = (chat: Chat) => {
     onChatPress?.(chat);
+  };
+
+  const confirmAction = (
+    title: string,
+    message: string,
+    confirmLabel: string,
+    onConfirm: () => void,
+  ) => {
+    if (Platform.OS === 'web') {
+      if (window.confirm(`${title}\n\n${message}`)) onConfirm();
+      return;
+    }
+    Alert.alert(title, message, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: confirmLabel, style: 'destructive', onPress: onConfirm },
+    ]);
+  };
+
+  const handleClearChat = (chat: Chat) => {
+    setActionChat(null);
+    confirmAction(
+      'Clear chat history',
+      `Remove all messages in your chat with ${chat.name} on this device?`,
+      'Clear',
+      () => { void onClearChat?.(chat); },
+    );
+  };
+
+  const handleDeleteChat = (chat: Chat) => {
+    setActionChat(null);
+    confirmAction(
+      'Delete chat',
+      `Delete your chat with ${chat.name} and its local history from this device?`,
+      'Delete',
+      () => { void onDeleteChat?.(chat); },
+    );
   };
 
   const renderListHeader = () => (
@@ -135,6 +187,7 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
     <TouchableOpacity
       style={[styles.chatItem, item.unreadCount > 0 && styles.chatItemUnread]}
       onPress={() => handleChatPress(item)}
+      onLongPress={() => setActionChat(item)}
       activeOpacity={0.7}
     >
       <View style={styles.avatarContainer}>
@@ -203,10 +256,18 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
         keyExtractor={(item) => item.uuid}
         ListHeaderComponent={renderListHeader()}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+        alwaysBounceVertical
+        bounces
+        overScrollMode="always"
+        decelerationRate="normal"
+        contentInsetAdjustmentBehavior="never"
+        scrollEventThrottle={16}
         ListEmptyComponent={renderEmptyList}
         contentContainerStyle={{
           paddingTop: HEADER_HEIGHT + 12,
           paddingBottom: insets.bottom + 92,
+          flexGrow: 1,
         }}
         showsVerticalScrollIndicator={false}
       />
@@ -272,7 +333,54 @@ export default function ChatOverview({ chats, onChatPress, onAddChat, onOpenSett
         presentationStyle="pageSheet"
         onRequestClose={() => setShowAddChat(false)}
       >
-        <AddChatView onClose={() => setShowAddChat(false)} onAdd={onAddChat} />
+        <AddChatView onClose={() => setShowAddChat(false)} onAdd={onAddChat} ownUsername={ownUsername} />
+      </Modal>
+
+      {/* ── Chat Management Modal ─────────────────────────────────────────── */}
+      <Modal
+        visible={actionChat !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setActionChat(null)}
+      >
+        <View style={[styles.actionOverlay, { paddingBottom: Math.max(16, insets.bottom + 8) }]}>
+          <Pressable
+            style={styles.actionBackdrop}
+            accessibilityLabel="Close chat actions"
+            onPress={() => setActionChat(null)}
+          />
+          {actionChat && (
+            <View style={styles.actionSheet} accessibilityViewIsModal>
+              <Text style={styles.actionTitle} numberOfLines={1}>{actionChat.name}</Text>
+              <View style={styles.actionDivider} />
+              <TouchableOpacity
+                accessibilityRole="button"
+                style={styles.actionItem}
+                onPress={() => handleClearChat(actionChat)}
+              >
+                <Ionicons name="trash-bin-outline" size={20} color={LucidColors.onSurface} />
+                <Text style={styles.actionText}>Clear chat history</Text>
+              </TouchableOpacity>
+              <View style={styles.actionDivider} />
+              <TouchableOpacity
+                accessibilityRole="button"
+                style={styles.actionItem}
+                onPress={() => handleDeleteChat(actionChat)}
+              >
+                <Ionicons name="trash-outline" size={20} color={LucidColors.errorText} />
+                <Text style={[styles.actionText, styles.actionDestructive]}>Delete chat</Text>
+              </TouchableOpacity>
+              <View style={styles.actionDivider} />
+              <TouchableOpacity
+                accessibilityRole="button"
+                style={styles.actionCancelItem}
+                onPress={() => setActionChat(null)}
+              >
+                <Text style={styles.actionCancelText}>Cancel</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+        </View>
       </Modal>
     </View>
   );
@@ -528,5 +636,62 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     shadowOpacity: 0.45,
     shadowRadius: 12,
     elevation: 10,
+  },
+
+  // ── Chat Management Action Sheet ──────────────────────────────────────────
+  actionOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
+    justifyContent: 'flex-end',
+    padding: 16,
+  },
+  actionBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+  },
+  actionSheet: {
+    width: '100%',
+    maxWidth: 440,
+    alignSelf: 'center',
+    borderRadius: 20,
+    backgroundColor: LucidColors.surfaceContainerLow,
+    overflow: 'hidden',
+  },
+  actionTitle: {
+    fontSize: 14,
+    fontFamily: LucidFonts.interSemiBold,
+    color: LucidColors.onSurfaceVariant,
+    paddingHorizontal: 20,
+    paddingVertical: 14,
+    textAlign: 'center',
+  },
+  actionItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    minHeight: 52,
+    paddingHorizontal: 20,
+  },
+  actionText: {
+    fontSize: 16,
+    fontFamily: LucidFonts.interMedium,
+    color: LucidColors.onSurface,
+  },
+  actionDestructive: {
+    color: LucidColors.errorText,
+  },
+  actionDivider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: LucidColors.outlineVariant,
+  },
+  actionCancelItem: {
+    minHeight: 52,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 20,
+  },
+  actionCancelText: {
+    fontSize: 16,
+    fontFamily: LucidFonts.interSemiBold,
+    color: LucidColors.onSurfaceVariant,
   },
 }));

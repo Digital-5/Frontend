@@ -32,6 +32,7 @@ function modules(adapters = {}) {
   return path => load(join(root, 'src', path + '.ts'));
 }
 export const { ops } = modules()('crypto/core');
+export const { CHUNK_SIZE } = modules()('service/ChunkedValue');
 export const { decodePhoto, openPhoto } = modules()('service/PhotoProtocol');
 
 export function device(userId, publicKeys, relay, photos) {
@@ -68,18 +69,19 @@ export function device(userId, publicKeys, relay, photos) {
         return { identityKey, signedPreKey, oneTimePreKey: oneTimePreKeys.shift(),
           kemPreKey: { ...oneTimeKemPreKeys.shift(), lastResort: false } };
       },
-      sendEnvelope: async (_token, msg, retry) => {
-        const request = JSON.stringify([msg, retry]);
+      sendEnvelope: async (_token, msg, metadata) => {
+        const request = JSON.stringify([msg, metadata]);
+        const keyed = typeof metadata?.id === 'string' && Number.isSafeInteger(metadata.createdAt);
         relay.attempts?.push(request);
         if (relay.reject) throw new ApiError(...relay.reject);
         if (publicKeys.get(msg.recipientUserId).identityKey !== msg.recipientIdentityKey) {
           throw new ApiError(409, 'Moved', { code: IDENTITY_CHANGED });
         }
-        if (retry && relay.accepted?.has(request)) return relay.accepted.get(request);
+        if (keyed && relay.accepted?.has(request)) return relay.accepted.get(request);
         const envelope = { ...msg, id: ++relay.sequence, senderUserId: userId, senderDeviceId: 1 };
         relay.inboxes.get(msg.recipientUserId).push(envelope);
         sent.push(envelope);
-        if (retry) relay.accepted?.set(request, envelope);
+        if (keyed) relay.accepted?.set(request, envelope);
         if (relay.drop) { relay.drop = false; throw new Error('lost response'); }
         return envelope;
       },

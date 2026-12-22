@@ -3,7 +3,7 @@ import process from 'node:process';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
-import { join, resolve, dirname } from 'node:path';
+import { join, resolve, dirname, sep } from 'node:path';
 import { URL } from 'node:url';
 import { compileFunction } from 'node:vm';
 import { readFileSync, realpathSync } from 'node:fs';
@@ -43,7 +43,7 @@ function appModules(root, adapters) {
   const cache = new Map();
   function load(file) {
     file = resolve(file + '.ts');
-    assert(file.startsWith(root + '/src/'));
+    assert(file.startsWith(join(root, 'src') + sep));
     if (cache.has(file)) return cache.get(file);
     const exports = {}; cache.set(file, exports);
     const { outputText } = ts.transpileModule(readFileSync(file, 'utf8'), {

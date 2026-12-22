@@ -1,5 +1,4 @@
-// WARNING: On web platform, expo-secure-store falls back to unencrypted localStorage.
-// Do not store private keys when running on web without additional encryption.
+// SecureStore is native-only. Never fall back to browser storage for private keys.
 import * as SecureStore from 'expo-secure-store';
 import { CHUNK_SIZE } from './ChunkedValue';
 

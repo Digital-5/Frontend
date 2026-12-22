@@ -33,6 +33,8 @@ jest.mock('../src/service/api', () => {
     cancelTransfer: jest.fn(),
     completeTransfer: jest.fn(),
     accountStatus: jest.fn(),
+    keyCount: jest.fn(),
+    uploadOneTimes: jest.fn(),
     register: jest.fn(),
   };
 });
@@ -254,6 +256,32 @@ describe('two accounts on the same phone without restarting', () => {
   });
 
   afterEach(() => Messenger.forgetMovedAccount());
+
+  test('a failed erasure marker leaves all data intact, locks access and permits a single shared retry', async () => {
+    jest.mocked(Store.saveValue).mockRejectedValueOnce(new Error('storage unavailable'));
+    await expect(Messenger.forgetMovedAccount()).rejects.toThrow('storage unavailable');
+    expect(Store.deleteValue).not.toHaveBeenCalled();
+    expect(Local.wipe).not.toHaveBeenCalled();
+    await expect(Messenger.getAccount()).resolves.toBeNull();
+    await expect(Messenger.register('second')).rejects.toThrow(/erasing/i);
+    await Promise.all([Messenger.forgetMovedAccount(), Messenger.forgetMovedAccount()]);
+    expect(Local.wipe).toHaveBeenCalledTimes(1);
+    await expect(Messenger.register('second')).resolves.toMatchObject({ userId: 'account-b' });
+  });
+
+  test('a late prekey refill cannot write the previous account’s keys after a move', async () => {
+    let finish!: (result: Awaited<ReturnType<typeof api.keyCount>>) => void;
+    let fetching!: () => void;
+    const started = new Promise<void>(resolve => { fetching = resolve; });
+    jest.mocked(api.keyCount).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; fetching(); }));
+    const refill = Messenger.replenishPreKeys();
+    await started;
+    await Messenger.forgetMovedAccount();
+    await Messenger.register('second');
+    finish({ oneTimePreKeys: 0, oneTimeKemPreKeys: 0 });
+    await expect(refill).rejects.toThrow('Account no longer active');
+    expect(api.uploadOneTimes).not.toHaveBeenCalled();
+  });
 
   test('the next account reads and recovers its own history for the same peer', async () => {
     const row = { id: 'a', isSent: true, text: 'first account', timestamp: 1 };

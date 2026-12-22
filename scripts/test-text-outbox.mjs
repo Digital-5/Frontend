@@ -1,7 +1,7 @@
 // Run offline: node --test scripts/test-text-outbox.mjs
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { device, ops } from './ratchet-fixture.mjs';
+import { CHUNK_SIZE, device, ops } from './ratchet-fixture.mjs';
 
 async function textFixture() {
   const keys = new Map(), relay = { inboxes: new Map(), sequence: 0, attempts: [], accepted: new Map() };
@@ -82,10 +82,17 @@ test('crash during legacy POST completion does not enable replay on a later capa
 test('commit barrier repairs a torn ratchet before an interleaved send, then replays only bytes', async () => {
   const { alice, bob, relay } = await textFixture();
   await alice.messenger.sendText('bob', 'initial');
-  const before = alice.secure.get('session_bob');
+  // The pending prekey normally fills an unchanged first chunk. Store an
+  // equivalent JSON field order so the next write changes both chunks.
+  const { type, ...session } = JSON.parse(alice.secure.get('session_bob'));
+  const before = JSON.stringify({ type, ...session });
+  alice.secure.set('session_bob', before);
+  alice.messenger = alice.restart();
   alice.faults.beforeSave = (key, next) => {
     if (key !== 'session_bob') return;
-    alice.secure.set(key, next.slice(0, 1800) + before.slice(1800));
+    const mixed = next.slice(0, CHUNK_SIZE) + before.slice(CHUNK_SIZE);
+    assert.ok(mixed !== before && mixed !== next, 'fixture must leave a genuinely mixed session');
+    alice.secure.set(key, mixed);
     throw Error('native save interrupted');
   };
   await assert.rejects(alice.messenger.sendText('bob', 'torn'), /save interrupted/);
@@ -150,10 +157,18 @@ test('RATCHET response loss interleaved with an incoming reply does not rewind t
   await assert.rejects(alice.messenger.sendText('bob', 'ratcheted'), /lost response/);
   const lost = relay.attempts.at(-1); assert.equal(JSON.parse(lost)[0].type, 'RATCHET');
   await bob.messenger.pollMessages(); await bob.messenger.sendText('alice', 'arrived');
-  relay.probe = () => { throw Error('capability unavailable'); }; await alice.messenger.pollMessages();
+  const attempts = relay.attempts.length;
+  let probes = 0;
+  relay.probe = () => { probes++; throw Error('capability unavailable'); };
+  await alice.messenger.pollMessages();
+  assert.equal(probes, 1);
+  assert.equal(relay.attempts.length, attempts, 'failed probe must not allow a POST');
   assert.equal((await alice.messenger.getMessages('bob')).at(-1).text, 'arrived');
   const state = alice.secure.get('session_bob');
-  delete relay.probe; alice.messenger = alice.restart(); await alice.messenger.pollMessages();
+  relay.probe = () => { probes++; return true; };
+  alice.messenger = alice.restart(); await alice.messenger.pollMessages();
+  assert.equal(probes, 2);
+  assert.equal(relay.attempts.length, attempts + 1, 'restart must replay exactly once');
   assert.equal(relay.attempts.at(-1), lost); assert.equal(alice.secure.get('session_bob') === state, true);
   assert.deepEqual(alice.encryptions, ['initiate', 'encrypt']);
   await alice.messenger.sendText('bob', 'next'); await bob.messenger.pollMessages();
@@ -165,10 +180,11 @@ test('revoke while an accepted text awaits replay: no recreation after regrant o
   await assert.rejects(alice.messenger.sendText('bob', 'already accepted'), /lost response/);
   await bob.messenger.pollMessages();
   relay.reject = [403, 'Forbidden']; alice.messenger = alice.restart(); await alice.messenger.pollMessages();
+  assert.equal(relay.attempts.length, 2); assert.ok(relay.attempts[0] === relay.attempts[1]);
   const [row] = await alice.messenger.getMessages('bob');
   assert.equal(row.textOutcome, 'delivery uncertain'); assert.ok(!row.held);
   delete relay.reject; await alice.messenger.retryMessage('bob', row.id); await alice.messenger.pollMessages();
-  assert.equal(relay.attempts.length, 2); assert.ok(relay.attempts[0] === relay.attempts[1]);
+  assert.equal(relay.attempts.length, 2, 'regrant must not revive a rejected replay');
   assert.deepEqual(alice.encryptions, ['initiate']); assert.equal(bob.inbox.length, 0);
   assert.deepEqual((await bob.messenger.getMessages('alice')).map(m => m.text), ['already accepted']);
 });

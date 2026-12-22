@@ -37,10 +37,12 @@ test('revoked after upload: only an explicit retry delivers the original INITIAL
   alice = phone.restart();
   await alice.pollMessages(); await bob.pollMessages();
   assert.equal(relay.attempts.length, 1);
+  assert.deepEqual(JSON.parse(relay.attempts[0])[1], { photoTransferId: upload.id });
   assert.deepEqual(await bob.getMessages(sender), []);
   assert.deepEqual(receipts, []);
 
   await assert.rejects(alice.retryPhoto(recipient, original.id), /allow delivery/i);
+  assert.equal(relay.attempts.length, 2);
   delete relay.reject; // regrant alone must not resume the paused job
   await alice.pollMessages();
   assert.equal(relay.attempts.length, 2);

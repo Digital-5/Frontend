@@ -1,9 +1,17 @@
 """Safety and UI selector contracts; no emulator or service required."""
 import unittest
+from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
 
-from journey import bubble, denial, one, APP, Fail
+from journey import bubble, denial, denied_node, message_node, one, watch_denied, APP, Fail
 from run import transports, owned_command, reverse_matches
+
+
+def chat(*descriptions):
+    root = ET.Element('hierarchy')
+    for desc in descriptions:
+        ET.SubElement(root, 'node', {'package': APP, 'content-desc': desc, 'bounds': '[0,0][10,10]'})
+    return root
 
 
 class Guards(unittest.TestCase):
@@ -11,7 +19,8 @@ class Guards(unittest.TestCase):
         pair = ['emulator-5624', 'emulator-5626']
         rows = ['List of devices attached', *(f'{s} device product:sdk transport_id:{i}' for i,s in enumerate(pair, 1))]
         self.assertEqual(transports('\n'.join(rows), pair), ['1', '2'])
-        for bad in (rows[:-1], rows + ['usb device transport_id:3'], rows + rows[-1:],
+        for bad in (rows[:-1], rows + ['usb device transport_id:3'],
+                    [*rows[:-1], rows[-1].replace(pair[1], pair[0])],
                     [*rows[:-1], rows[-1].replace('id:2','id:1')],
                     [*rows[:-1], rows[-1].replace(' device ', ' offline ')]):
             with self.assertRaises(Fail): transports('\n'.join(bad), pair)
@@ -46,6 +55,24 @@ class Guards(unittest.TestCase):
         self.assertTrue(bubble('note', 'received')('note, 03:14'))
         for s in ['note', 'note, 03:14, Sent to server', 'note late, 03:14']:
             self.assertFalse(bubble('note','received')(s))
+
+    def test_sent_copy_cannot_hide_the_original_denial(self):
+        root = chat('note, 12:30, failed, Ask this contact to allow delivery', 'note, 12:31, Sent to server')
+        with self.assertRaises(Fail): denied_node(root, 'note')
+        with self.assertRaises(Fail): message_node(root, 'note', 'sent')
+
+    @patch('journey.time.sleep')
+    def test_denial_and_absence_must_persist_until_retry(self, _sleep):
+        a, b = Mock(), Mock()
+        denied = chat('note, 12:30, failed, Ask this contact to allow delivery')
+        empty = chat('View profile for alice', 'No messages yet')
+        a.tree.return_value, b.tree.return_value = denied, empty
+        self.assertIs(watch_denied(a, b, 'alice', 'note', seconds=0), denied[0])
+        for sender, recipient in ((chat('note, 12:30, sending'), empty),
+                                  (denied, chat('View profile for alice', 'No messages yet', 'note, 12:30'))):
+            a.tree.side_effect = [denied, sender, denied]
+            b.tree.side_effect = [empty, recipient, empty]
+            with self.assertRaises(Fail): watch_denied(a, b, 'alice', 'note', seconds=0)
 
     def test_ambiguous_or_wrong_package_is_not_actionable(self):
         root=ET.fromstring('<hierarchy/>')

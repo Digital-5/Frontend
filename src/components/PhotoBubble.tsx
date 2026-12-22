@@ -11,14 +11,17 @@ type PhotoBubbleProps = {
   peer: string;
   onLoad: (_peer: string, _id: string) => Promise<string | null>;
   onRetry: (_peer: string, _id: string) => Promise<unknown>;
+  onOpen?: (_photo: { base64: string; label: string; timestamp: number }) => void;
+  onLongPress?: () => void;
 };
 
-export function PhotoBubble({ message, peer, onLoad, onRetry }: PhotoBubbleProps) {
+export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPress }: PhotoBubbleProps) {
   const { id, isSent } = message;
   const state = message.photo?.state;
   const styles = useStyles();
   const textStyle = isSent ? styles.sentText : styles.receivedText;
-  const [uri, setUri] = useState<string | null>(null);
+  const [rawBase64, setRawBase64] = useState<string | null>(null);
+  const uri = rawBase64 ? `data:image/jpeg;base64,${rawBase64}` : null;
   const retrying = useRef(false);
   const mounted = useRef(false);
   useEffect(() => {
@@ -28,13 +31,14 @@ export function PhotoBubble({ message, peer, onLoad, onRetry }: PhotoBubbleProps
   useEffect(() => {
     let active = true;
     onLoad(peer, id).then(data => {
-      if (active) setUri(data ? `data:image/jpeg;base64,${data}` : null);
-    }).catch(() => { if (active) setUri(null); });
+      if (active) setRawBase64(data ?? null);
+    }).catch(() => { if (active) setRawBase64(null); });
     return () => { active = false; };
   }, [id, peer, state, onLoad]);
 
   const status = sendStatus(message);
   const retryable = canRetry(message);
+  const canOpen = !retryable && Boolean(rawBase64 && onOpen);
   const hint = failureHint(message);
   // Lock immediately, including two taps before the pending state renders.
   const retry = async () => {
@@ -52,20 +56,29 @@ export function PhotoBubble({ message, peer, onLoad, onRetry }: PhotoBubbleProps
       retrying.current = false;
     }
   };
+  const label = isSent ? 'Sent photo' : 'Received photo';
+  const handlePress = () => {
+    if (retryable) {
+      void retry();
+    } else if (rawBase64 && onOpen) {
+      onOpen({ base64: rawBase64, label, timestamp: message.timestamp });
+    }
+  };
   // Without an image there is nothing else to see, so say why.
   const placeholder = isSent
     ? (state === 'delivered' ? 'Photo unavailable' : 'Photo')
     : (state === 'waiting' ? 'Waiting for photo' : 'Photo unavailable');
   return (
-    <Pressable disabled={!retryable} onPress={retry} accessible
-      accessibilityRole={retryable ? 'button' : undefined}
+    <Pressable disabled={!retryable && !canOpen && !onLongPress} onPress={retryable || canOpen ? handlePress : undefined} onLongPress={onLongPress} accessible
+      accessibilityRole={retryable || canOpen ? 'button' : undefined}
       accessibilityLabel={messageAccessibilityLabel(message)}
-      accessibilityHint={state === 'permissionRequired' ? DELIVERY_DENIED_HINT : retryable ? 'Double tap to retry sending' : undefined}
+      accessibilityHint={state === 'permissionRequired' ? DELIVERY_DENIED_HINT :
+        retryable ? 'Double tap to retry sending' : canOpen ? 'Double tap to view photo' : undefined}
       needsOffscreenAlphaCompositing={status === 'sending'}
       style={[styles.bubble, isSent ? styles.sent : styles.received,
         status === 'failed' && styles.failed, status === 'sending' && styles.pending]}>
-      {uri ? <Image accessible accessibilityLabel={isSent ? 'Sent photo' : 'Received photo'}
-        style={styles.image} source={{ uri }} resizeMode="contain" onError={() => setUri(null)} />
+      {uri ? <Image accessible accessibilityLabel={label}
+        style={styles.image} source={{ uri }} resizeMode="contain" onError={() => setRawBase64(null)} />
         : <Text style={textStyle} accessibilityLiveRegion="polite">{placeholder}</Text>}
       {state === 'permissionRequired' && <Text style={textStyle}>{DELIVERY_DENIED_HINT}</Text>}
       {hint ? <Text style={textStyle} accessibilityLiveRegion="polite">{hint}</Text> : null}

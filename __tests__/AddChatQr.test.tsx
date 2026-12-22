@@ -1,0 +1,162 @@
+import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import AddChatView from '../src/views/AddChatView';
+import { CameraView, useCameraPermissions } from 'expo-camera';
+
+jest.mock('react-native', () => ({
+  View: 'View',
+  Text: 'Text',
+  TextInput: 'TextInput',
+  TouchableOpacity: 'TouchableOpacity',
+  StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s, absoluteFill: {} },
+  useColorScheme: () => 'dark',
+}));
+
+jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
+jest.mock('react-native-safe-area-context', () => ({
+  useSafeAreaInsets: () => ({ top: 0, bottom: 0 }),
+}));
+
+let latestOnBarcodeScanned: ((_event: { data: string }) => void) | undefined;
+let modernScanListener: ((_event: { data: string }) => void) | undefined;
+
+jest.mock('expo-camera', () => {
+  const React = require('react');
+  const MockCameraView = Object.assign(
+    (props: any) => {
+      latestOnBarcodeScanned = props.onBarcodeScanned;
+      return React.createElement('CameraView', props);
+    },
+    {
+      isModernBarcodeScannerAvailable: false,
+      onModernBarcodeScanned: jest.fn((cb: (_event: { data: string }) => void) => {
+        modernScanListener = cb;
+        return { remove: jest.fn() };
+      }),
+      launchScanner: jest.fn(async () => {}),
+      dismissScanner: jest.fn(async () => {}),
+    },
+  );
+  return {
+    CameraView: MockCameraView,
+    useCameraPermissions: jest.fn(),
+  };
+});
+
+Object.assign(globalThis, { IS_REACT_NATIVE_TEST_ENVIRONMENT: true });
+
+describe('AddChatView QR scanning', () => {
+  const requestPermission = jest.fn();
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    latestOnBarcodeScanned = undefined;
+    modernScanListener = undefined;
+    (CameraView as any).isModernBarcodeScannerAvailable = false;
+    requestPermission.mockResolvedValue({ granted: true });
+    jest.mocked(useCameraPermissions).mockReturnValue([
+      { granted: true, canAskAgain: true, expires: 'never', status: 'granted' as any },
+      requestPermission,
+      jest.fn(),
+    ]);
+  });
+
+  test('valid QR code calls onAdd with parsed username', async () => {
+    const onAdd = jest.fn(async () => {});
+    render(<AddChatView onClose={jest.fn()} onAdd={onAdd} ownUsername="myname" />);
+
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-scan-qr'));
+    });
+    expect(latestOnBarcodeScanned).toBeDefined();
+
+    await act(async () => {
+      latestOnBarcodeScanned?.({ data: 'd5:contact:v1?u=alice99' });
+    });
+
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(onAdd).toHaveBeenCalledWith('alice99');
+  });
+
+  test('valid QR code via modern barcode scanner calls onAdd', async () => {
+    (CameraView as any).isModernBarcodeScannerAvailable = true;
+    const onAdd = jest.fn(async () => {});
+    render(<AddChatView onClose={jest.fn()} onAdd={onAdd} ownUsername="myname" />);
+
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-scan-qr'));
+    });
+    expect(CameraView.launchScanner).toHaveBeenCalledWith({ barcodeTypes: ['qr'] });
+
+    await act(async () => {
+      modernScanListener?.({ data: 'd5:contact:v1?u=bob123' });
+    });
+
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(onAdd).toHaveBeenCalledWith('bob123');
+  });
+
+  test('scanning own QR code shows error and does not call onAdd', async () => {
+    const onAdd = jest.fn(async () => {});
+    render(<AddChatView onClose={jest.fn()} onAdd={onAdd} ownUsername="MyName" />);
+
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-scan-qr'));
+    });
+
+    await act(async () => {
+      latestOnBarcodeScanned?.({ data: 'd5:contact:v1?u=myname' });
+    });
+
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(screen.getByText('You cannot start a chat with yourself.')).toBeTruthy();
+  });
+
+  test('scanning invalid QR code shows error and does not call onAdd', async () => {
+    const onAdd = jest.fn(async () => {});
+    render(<AddChatView onClose={jest.fn()} onAdd={onAdd} ownUsername="myname" />);
+
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-scan-qr'));
+    });
+
+    await act(async () => {
+      latestOnBarcodeScanned?.({ data: 'd5-transfer:v1:abcdef' });
+    });
+
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(screen.getByText('That QR code is not a D5 contact code.')).toBeTruthy();
+  });
+
+  test('camera permission denied shows fallback error', async () => {
+    requestPermission.mockResolvedValue({ granted: false });
+    jest.mocked(useCameraPermissions).mockReturnValue([
+      { granted: false, canAskAgain: true, expires: 'never', status: 'denied' as any },
+      requestPermission,
+      jest.fn(),
+    ]);
+    const onAdd = jest.fn(async () => {});
+    render(<AddChatView onClose={jest.fn()} onAdd={onAdd} />);
+
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-scan-qr'));
+    });
+
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(
+      screen.getByText('Camera access was denied. Allow camera access in device settings or enter the username manually.'),
+    ).toBeTruthy();
+  });
+
+  test('manual username entry still works', async () => {
+    const onAdd = jest.fn(async () => {});
+    render(<AddChatView onClose={jest.fn()} onAdd={onAdd} />);
+
+    fireEvent.changeText(screen.getByTestId('add-chat-username'), '  Charlie42 ');
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-submit'));
+    });
+
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(onAdd).toHaveBeenCalledWith('charlie42');
+  });
+});

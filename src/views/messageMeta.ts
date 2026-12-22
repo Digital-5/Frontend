@@ -29,12 +29,14 @@ export function sendStatus(message: ChatMessage): SendStatus | undefined {
 
 /** Photos stopped by a contact's phone change cannot be resent. */
 export function canRetry(message: ChatMessage): boolean {
-  return sendStatus(message) === 'failed' && message.photo?.state !== 'cancelled';
+  return (sendStatus(message) === 'failed' && message.photo?.state !== 'cancelled') ||
+    (message.textOutcome === 'delivery uncertain' && !!message.retryExact);
 }
 
 export function failureHint(message: ChatMessage): string {
   if (sendStatus(message) !== 'failed') return '';
   if (message.photo?.state === 'expired') return '(delivery unconfirmed – tap to retry)';
+  if (message.failureReason === 'inboxFull') return '(inbox full – tap to retry later)';
   return canRetry(message) ? '(not sent – tap to retry)' : '(not sent)';
 }
 
@@ -54,6 +56,6 @@ export function messageAccessibilityLabel(message: ChatMessage): string {
       : state === 'cancelled' ? 'Transfer stopped' : state === 'queued' ? 'Sent to server' : sendStatus(message);
     return [message.isSent ? 'Sent photo' : 'Received photo', formatMessageTime(message.timestamp), photoStatus].filter(Boolean).join(', ');
   }
-  const status = textStatusLabel(message);
+  const status = message.failureReason === 'inboxFull' ? 'Inbox full, retry later' : textStatusLabel(message);
   return [message.text, formatMessageTime(message.timestamp), status].filter(Boolean).join(', ');
 }

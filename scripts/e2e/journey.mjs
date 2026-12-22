@@ -16,7 +16,11 @@ try {
   const aid = alice.userId, bid = bob.userId;
   await sender.call('startChat', bob.username);
   await recipient.call('enableInboxProtection');
-  await recipient.call('setDeliveryGrant', aid, true);
+  await sender.call('requestDelivery', bid);
+  const request = only(await recipient.call('getDeliveryRequests'));
+  assert.equal(request.senderId, aid);
+  await recipient.call('acceptDeliveryRequest', aid, request.requestId);
+  assert.deepEqual(await recipient.call('getDeliveryRequests'), []);
 
   await assert.rejects(sender.call('sendText', bid, text), { status: 0 });
   const original = only((await sender.call('$trace')).posts);
@@ -39,7 +43,7 @@ try {
   assert.equal(recovered.textOutcome, 'delivery uncertain');
   await sender.call('retryMessage', bid, recovered.id);
   const replay = only((await sender.call('$trace')).posts);
-  assert([200, 201].includes(replay.status));
+  assert.equal(replay.status, 201);
   assert(replay.body === original.body && replay.key === original.key && replay.created === original.created,
     'retry must reuse the serialized body, idempotency key and creation header');
   assert.equal(replay.id, original.id);
@@ -47,8 +51,11 @@ try {
   assert.equal(sent.id, bubble.id);
   assert(!sent.pending && !sent.failed && !sent.textOutcome);
 
+  const beforePoll = (await recipient.call('$trace')).inboxes;
+  assert.deepEqual(beforePoll, [[original.id]]);
   assert.equal(await recipient.call('pollMessages'), 0);
-  assert.deepEqual((await recipient.call('$trace')).inboxes, [[original.id], []]);
+  assert.deepEqual((await recipient.call('$trace')).inboxes.slice(beforePoll.length), [[]],
+    'poll after retry must issue a fresh GET returning an empty inbox');
   assert.deepEqual(await history(recipient, aid), [[text, false]]);
   // Replaying stored ciphertext alone wouldn't prove the restarted ratchet still works.
   await recipient.call('sendText', aid, reply);

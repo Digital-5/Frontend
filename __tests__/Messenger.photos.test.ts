@@ -86,7 +86,8 @@ test('queues one E2EE descriptor with server expiry; media is local, scoped, and
   const d = mockProtocol.decodePhoto(mockCrypto.mock.calls.find(([op]) => op === 'encrypt')![1].text);
   expect(d).toMatchObject({ id: m.id, expiresAt, key: 'key-' + d.transfer, proof: 'proof-' + d.transfer });
   expect(mockApi.uploadPhoto).toHaveBeenCalledWith('auth', 'peer', d.transfer, new Uint8Array([42, 2]), 'hash-' + d.transfer, 'peer-key');
-  expect(mockRelay.sendEnvelope).toHaveBeenCalledWith('auth', expect.objectContaining({ content: 'ct-start', recipientIdentityKey: 'peer-key' }));
+  expect(mockRelay.sendEnvelope).toHaveBeenCalledWith('auth', expect.objectContaining({ content: 'ct-start', recipientIdentityKey: 'peer-key' }),
+    { photoTransferId: d.transfer });
   for (const value of [m, await messenger.getContacts()]) {
     for (const privateValue of [jpeg, d.key, d.proof, 'control:']) expect(JSON.stringify(value)).not.toContain(privateValue);
   }
@@ -255,7 +256,7 @@ test('manual retry of an uncertain POST allocates a fresh transfer even when the
   expect(mockProtocol.sealPhoto).toHaveBeenCalledTimes(2);
   expect((await messenger.getMessages('peer'))[0].photo?.state).toBe('queued');
   mockRelay.sendEnvelope.mockResolvedValue(undefined); messenger = launch(); await messenger.pollMessages();
-  expect(mockRelay.sendEnvelope).toHaveBeenLastCalledWith('auth', old);
+  expect(mockRelay.sendEnvelope).toHaveBeenLastCalledWith('auth', old, { photoTransferId: m.photo!.transfer });
   expect(mockSecure.get('session_peer')).toBe('start++');
 });
 
@@ -610,7 +611,7 @@ test('temporary transfer lock on a descriptor keeps the exact pinned POST for a 
   const request = mockRelay.sendEnvelope.mock.calls[0][1];
   expect(request.recipientIdentityKey).toBe('peer-key');
   messenger = launch(); await messenger.pollMessages();
-  expect(mockRelay.sendEnvelope).toHaveBeenLastCalledWith('auth', request);
+  expect(mockRelay.sendEnvelope).toHaveBeenLastCalledWith('auth', request, { photoTransferId: mockApi.uploadPhoto.mock.calls[0][2] });
   expect(mockApi.uploadPhoto).toHaveBeenCalledTimes(1);
   expect((await messenger.getMessages('peer')).map(m => m.photo?.state)).toEqual(['queued']);
 });
@@ -660,7 +661,7 @@ describe('photo delivery denied', () => {
     messenger = launch(); await messenger.sendText('peer', 'after regrant');
     expect(mockSecure.get('session_peer')).toBe('start++');
     await messenger.retryPhoto('peer', photo.id);
-    expect(mockRelay.sendEnvelope).toHaveBeenNthCalledWith(3, 'auth', envelope);
+    expect(mockRelay.sendEnvelope).toHaveBeenNthCalledWith(3, 'auth', envelope, { photoTransferId: photo.photo!.transfer });
     expect(mockCrypto.mock.calls.filter(([op]) => op === 'encrypt' || op === 'initiate')).toHaveLength(2);
     expect(mockApi.uploadPhoto).toHaveBeenCalledTimes(1);
     expect(mockSecure.get('session_peer')).toBe('start++');

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, AppState, BackHandler, View } from 'react-native';
+import { ActivityIndicator, Alert, AppState, BackHandler, Platform, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as SystemUI from 'expo-system-ui';
 import ChatOverview from './ChatOverview';
@@ -8,7 +8,7 @@ import ChatView from './ChatView';
 import { pickChatPhoto } from './photoPicker';
 import SettingsView from './SettingsView';
 import ProfileView from './ProfileView';
-import TransferSendView from './TransferSendView';
+import TransferSendView, { PrimaryButton } from './TransferSendView';
 import TransferReceiveView from './TransferReceiveView';
 import { palettes, type ThemePreference } from '../theme/lucidColors';
 import { ThemeContext, useTheme, useThemeMode } from '../theme/useTheme';
@@ -25,7 +25,7 @@ const inboxActions = {
   onReadProtection: Messenger.getInboxProtection,
   onEnableProtection: Messenger.enableInboxProtection,
   onReadRequests: Messenger.getDeliveryRequests,
-  onAccept: (senderId: string) => Messenger.setDeliveryGrant(senderId, true),
+  onAccept: Messenger.acceptDeliveryRequest,
   onDecline: Messenger.declineDeliveryRequest,
   onBlock: Messenger.blockDeliveryRequest,
 };
@@ -82,7 +82,10 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   onChangeTheme: (preference: ThemePreference) => Promise<void>;
 }) {
   const LucidColors = palettes[useTheme()];
-  const [ready, setReady] = useState(false);
+  // The web preview has neither a native account nor a SecureStore cleanup marker.
+  const [startup, setStartup] = useState<'loading' | 'ready' | 'cleanupFailed' | 'loadFailed'>(
+    Platform.OS === 'web' ? 'ready' : 'loading',
+  );
   const [currentView, setCurrentView] = useState<ViewName>('chats');
   const [selectedChat, setSelectedChat] = useState<Contact | null>(null);
   const [account, setAccount] = useState<Account | null>(null);
@@ -120,23 +123,39 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
     setError(`${operation}\n${errorDetails(e)}`);
   }, []);
 
-  const refresh = async () => {
-    const [savedAccount, savedContacts, savedProfile] = await Promise.all([
-      Messenger.getAccount(),
-      Messenger.getContacts(),
-      Messenger.getProfile(),
-    ]);
+  const refresh = useCallback(async (isCurrent: () => boolean = () => true) => {
+    const savedAccount = await Messenger.getAccount();
+    if (!savedAccount || !isCurrent()) return;
+    const [savedContacts, savedProfile] = await Promise.all([Messenger.getContacts(), Messenger.getProfile()]);
+    if (!isCurrent()) return;
     setAccount(savedAccount);
     setContacts(savedContacts);
     setProfile(savedProfile);
-  };
+  }, []);
 
   useEffect(() => {
-    loadApiUrl()
-      .then(refresh)
-      .catch((e: unknown) => recordError('Load app data', e))
-      .finally(() => setReady(true));
-  }, [recordError]);
+    if (startup !== 'loading') return;
+    let active = true;
+    const load = async () => {
+      await Messenger.resumeAccountErasure();
+      if (!active) return;
+      try {
+        await loadApiUrl();
+        await refresh(() => active);
+        if (active) setStartup('ready');
+      } catch (e) {
+        if (!active) return;
+        recordError('Load app data', e);
+        setStartup('loadFailed');
+      }
+    };
+    void load().catch((e: unknown) => {
+      if (!active) return;
+      recordError('Check local account cleanup', e);
+      setStartup('cleanupFailed');
+    });
+    return () => { active = false; };
+  }, [startup, refresh, recordError]);
 
   useEffect(() => {
     setSafetyNumber(undefined);
@@ -212,7 +231,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
     }
     const unsubscribe = Messenger.subscribe(() => {
       if (!active) return;
-      void refresh().catch((e: unknown) => { if (active) recordError('Refresh app data', e); });
+      void refresh(() => active).catch((e: unknown) => { if (active) recordError('Refresh app data', e); });
       const peer = selectedChatRef.current?.userId;
       if (peer) void loadChatMessages(peer).catch((e: unknown) => { if (active) recordError('Load messages', e); });
     });
@@ -224,7 +243,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
       unsubscribe();
       selectedChatRef.current = null;
     };
-  }, [accountUserId, loadChatMessages, recordError]);
+  }, [accountUserId, loadChatMessages, recordError, refresh]);
 
   const openChat = async (contact: Contact) => {
     chatSession.current++;
@@ -237,7 +256,29 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
     if (selectedChatRef.current?.userId === contact.userId) await Messenger.markRead(contact.userId);
   };
 
-  if (!ready) return <LoadingView />;
+  const onMoved = useCallback(() => {
+    setAccount(null);
+    setContacts([]);
+    setMessages([]);
+    setSelectedChat(null);
+    setProfile({ displayName: '', status: '' });
+    setCurrentView('chats');
+    Alert.alert('Account moved', 'Your account now lives on your new phone. This phone has been signed out.');
+  }, []);
+
+  if (startup === 'loading') return <LoadingView />;
+  if (startup !== 'ready') {
+    const cleanup = startup === 'cleanupFailed';
+    return (
+      <View style={{ flex: 1, backgroundColor: LucidColors.surface, justifyContent: 'center', padding: 24, gap: 16 }}>
+        <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={{ color: LucidColors.errorText }}>
+          {cleanup ? 'Could not check or finish account cleanup. Local data stays locked until this succeeds.'
+            : 'Could not load local account data. Try opening it again.'}
+        </Text>
+        <PrimaryButton icon="refresh" label={cleanup ? 'Retry cleanup' : 'Retry loading'} onPress={() => setStartup('loading')} />
+      </View>
+    );
+  }
 
   if (currentView === 'settings') {
     return (
@@ -307,15 +348,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
       <TransferSendView
         account={account}
         onBack={() => setCurrentView('profile')}
-        onMoved={() => {
-          setAccount(null);
-          setContacts([]);
-          setMessages([]);
-          setSelectedChat(null);
-          setProfile({ displayName: '', status: '' });
-          setCurrentView('chats');
-          Alert.alert('Account moved', 'Your account now lives on your new phone. This phone has been signed out.');
-        }}
+        onMoved={onMoved}
       />
     );
   }
@@ -377,8 +410,16 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
               await Messenger.sendPhoto(selectedChat.userId, jpeg);
             }
           }}
-          onSend={(text) => {
-            void Messenger.sendText(selectedChat.userId, text).catch((e: unknown) => recordError('Send message', e));
+          onSend={(text, replyTo) => {
+            void Messenger.sendText(selectedChat.userId, text, replyTo).catch((e: unknown) => recordError('Send message', e));
+          }}
+          onDeleteMessage={async (peer, id) => {
+            try {
+              await Messenger.deleteMessage(peer, id);
+            } catch (e) {
+              recordError('Delete message', e);
+              throw e;
+            }
           }}
           onRename={async (name) => {
             try {
@@ -424,6 +465,32 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
           }}
           onOpenSettings={() => setCurrentView('settings')}
           onOpenProfile={() => setCurrentView('profile')}
+          ownUsername={account?.username}
+          onClearChat={async (chat) => {
+            try {
+              await Messenger.clearChat(chat.uuid);
+            } catch (e) {
+              recordError('Clear chat', e);
+              const msg = 'Could not clear chat history on this device. Please try again.';
+              if (Platform.OS === 'web') window.alert(msg);
+              else Alert.alert('Could not clear chat', msg);
+            }
+          }}
+          onDeleteChat={async (chat) => {
+            try {
+              await Messenger.deleteChat(chat.uuid);
+              if (selectedChatRef.current?.userId === chat.uuid || selectedChat?.userId === chat.uuid) {
+                setSelectedChat(null);
+                setMessages([]);
+                setCurrentView('chats');
+              }
+            } catch (e) {
+              recordError('Delete chat', e);
+              const msg = 'Could not delete this chat on this device. Please try again.';
+              if (Platform.OS === 'web') window.alert(msg);
+              else Alert.alert('Could not delete chat', msg);
+            }
+          }}
         />
       )}
     </View>

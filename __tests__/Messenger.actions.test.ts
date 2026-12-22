@@ -1,0 +1,263 @@
+import * as api from '../src/service/api';
+import * as Messenger from '../src/service/Messenger';
+import * as Store from '../src/service/StoreKeys';
+import * as Local from '../src/service/LocalStore';
+import { writeMedia } from '../src/service/ChatFiles';
+import { editJobs, mediaKey, scope, uploadKey } from '../src/service/PhotoJobs';
+import { encodeReply, REPLY_PREFIX } from '../src/service/ReplyProtocol';
+import { call } from '../src/crypto/engine';
+
+jest.mock('../src/service/PhotoApi', () => ({ enablePhotos: jest.fn() }));
+jest.mock('../src/service/PhotoProtocol', () => ({
+  newPhotoId: () => require('node:crypto').randomUUID(),
+  decodePhoto: () => null,
+  escapePhotoText: (text: string) => text,
+  unescapePhotoText: (text: string) => text,
+}));
+jest.mock('../src/service/ChatFiles', () => {
+  const actual = jest.requireActual('../src/service/ChatFiles');
+  return {
+    ...actual,
+    writeMedia: jest.fn(actual.writeMedia),
+  };
+});
+jest.mock('../src/crypto/engine', () => ({ call: jest.fn() }));
+jest.mock('../src/service/LocalStore', () => {
+  const values = new Map<string, unknown>();
+  return {
+    read: jest.fn(async (name: string, fallback: unknown) => (values.has(name) ? values.get(name) : fallback)),
+    peek: jest.fn((name: string) => values.get(name)),
+    write: jest.fn(async (name: string, value: unknown) => {
+      if (value === null) values.delete(name);
+      else values.set(name, value);
+    }),
+    __values: values,
+  };
+});
+jest.mock('../src/service/api', () => {
+  const actual = jest.requireActual('../src/service/api');
+  return {
+    ApiError: actual.ApiError,
+    hasCode: actual.hasCode,
+    IDENTITY_CHANGED: actual.IDENTITY_CHANGED,
+    TRANSFER_IN_PROGRESS: actual.TRANSFER_IN_PROGRESS,
+    textReplaySupported: async () => true, RETRY_WINDOW_SECONDS: actual.RETRY_WINDOW_SECONDS,
+    fetchBundle: jest.fn(),
+    lookupUsername: jest.fn(),
+    pendingEnvelopes: jest.fn(),
+    acknowledge: jest.fn(),
+    sendEnvelope: jest.fn(),
+  };
+});
+jest.mock('../src/service/StoreKeys', () => ({ getValue: jest.fn(), saveValue: jest.fn(), deleteValue: jest.fn() }));
+jest.mock('../src/service/config', () => ({ DEVICE_ID: 1, getApiUrl: () => 'fixture' }));
+
+const localValues = (Local as unknown as { __values: Map<string, unknown> }).__values;
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+let storeValues: Map<string, string>;
+let encryptedTexts: string[];
+let nextEnvelopeId = 100;
+
+const resetChatsAndJobs = async (peer: string) => {
+  await Messenger.clearChat(peer);
+  localValues.delete(`photo_jobs_${scope('self')}`);
+};
+
+beforeEach(() => {
+  encryptedTexts = [];
+  jest.mocked(writeMedia).mockClear();
+  const values = new Map([
+    ['account', JSON.stringify({ userId: 'self', username: 'alice' })],
+    ['identity', 'identity'],
+    ['session_peer', 'session-main'],
+    ['sessionold_peer_0', 'session-old-0'],
+    ['crossed_peer', 'session-crossed'],
+  ]);
+  storeValues = values;
+  jest.mocked(Store.getValue).mockImplementation(async (key) => values.get(key) ?? null);
+  jest.mocked(Store.saveValue).mockImplementation(async (key, value) => { values.set(key, value); });
+  jest.mocked(Store.deleteValue).mockImplementation(async (key) => { values.delete(key); });
+  jest.mocked(api.lookupUsername).mockResolvedValue({ userId: 'peer', username: 'bob123' });
+  jest.mocked(api.sendEnvelope).mockResolvedValue({} as never);
+  jest.mocked(api.acknowledge).mockResolvedValue({} as never);
+  jest.mocked(call).mockImplementation((async (op: string, args: { text?: string }) => {
+    if (op === 'authToken') return 'auth';
+    if (op === 'sessionPeer') return { remoteIdentityKey: 'peer-key', fingerprint: 'fp' };
+    if (op === 'inspect') return { initial: false };
+    if (op === 'decrypt') return { session: 'session-main', text: 'hello', fingerprint: 'fp' };
+    if (op === 'encrypt') {
+      if (args.text !== undefined) encryptedTexts.push(args.text);
+      return { session: 'session-main', content: 'ct', type: 'RATCHET', fingerprint: 'fp', remoteIdentityKey: 'peer-key' };
+    }
+    throw new Error(`unexpected op ${op}`);
+  }) as typeof call);
+});
+
+test('sendText encodes replyTo onto E2EE wire payload and escapes literal reply prefixes', async () => {
+  await resetChatsAndJobs('peer');
+  await Messenger.startChat('bob123');
+  const replyTo = { id: 'orig-1', author: 'Bob', snippet: 'See you soon' };
+  await Messenger.sendText('peer', 'On my way!', replyTo);
+
+  expect(encryptedTexts[0]).toBe(encodeReply('On my way!', replyTo));
+  const messages = await Messenger.getMessages('peer');
+  expect(messages.at(-1)).toMatchObject({
+    text: 'On my way!',
+    isSent: true,
+    replyTo,
+  });
+
+  const literal = `${REPLY_PREFIX}{"v":1,"t":"not-a-reply","r":{"a":"Mallory","s":"x"}}`;
+  await Messenger.sendText('peer', literal);
+  expect(encryptedTexts[1]).toBe(`D5:rtext:${literal}`);
+});
+
+test('pollMessages decodes inbound reply and populates empty contact preview even if timestamp ties', async () => {
+  await resetChatsAndJobs('peer');
+  await Messenger.startChat('bob123');
+  // Force empty lastMessage with a future updatedAt to test the 1ms contact-preview race fix.
+  const future = Date.now() + 60_000;
+  await Local.write('contacts', [
+    { userId: 'peer', name: 'Bob', username: 'bob123', lastMessage: '', updatedAt: future, unread: 0 },
+  ]);
+
+  const replyWire = encodeReply('Decoded reply text', {
+    id: 'sent-1',
+    author: 'Alice',
+    snippet: 'Original question',
+  });
+  const baseImpl = jest.mocked(call).getMockImplementation()!;
+  jest.mocked(call).mockImplementation((async (op: string, args: { text?: string }) => {
+    if (op === 'decrypt') return { session: 'session-main', text: replyWire, fingerprint: 'fp' };
+    return baseImpl(op as never, args as never);
+  }) as typeof call);
+
+  const envelopeId = nextEnvelopeId++;
+  jest.mocked(api.pendingEnvelopes).mockResolvedValueOnce([
+    {
+      id: envelopeId,
+      senderUserId: 'peer',
+      senderUsername: 'bob123',
+      senderDeviceId: 1,
+      recipientUserId: 'self',
+      recipientDeviceId: 1,
+      type: 'RATCHET',
+      content: 'enc-reply',
+    },
+  ]);
+
+  await expect(Messenger.pollMessages()).resolves.toBe(1);
+  const messages = await Messenger.getMessages('peer');
+  expect(messages.at(-1)).toMatchObject({
+    text: 'Decoded reply text',
+    isSent: false,
+    replyTo: { id: 'sent-1', author: 'Alice', snippet: 'Original question' },
+  });
+  const contact = (await Messenger.getContacts()).find((c) => c.userId === 'peer');
+  expect(contact?.lastMessage).toBe('Decoded reply text');
+  expect(contact?.updatedAt).toBe(future);
+});
+
+test('deleteMessage removes a text message and recomputes contact lastMessage', async () => {
+  await resetChatsAndJobs('peer');
+  await Messenger.startChat('bob123');
+  await Messenger.sendText('peer', 'First');
+  await flush();
+  await Messenger.sendText('peer', 'Second');
+  await flush();
+
+  const before = await Messenger.getMessages('peer');
+  const first = before[0];
+  const second = before[1];
+  await Messenger.deleteMessage('peer', second.id);
+  expect((await Messenger.getMessages('peer')).map((m) => m.id)).toEqual([first.id]);
+  expect((await Messenger.getContacts()).find((c) => c.userId === 'peer')?.lastMessage).toBe('First');
+
+  await Messenger.deleteMessage('peer', first.id);
+  expect(await Messenger.getMessages('peer')).toEqual([]);
+  expect((await Messenger.getContacts()).find((c) => c.userId === 'peer')?.lastMessage).toBe('');
+});
+
+test('deleteMessage on a photo message deletes its media and drops pending photo jobs', async () => {
+  const photoId = 'photo-msg-1';
+  const transfer = 'transfer-1';
+  const incomingId = 'photo-in-1';
+  const incomingTransfer = 'transfer-in-1';
+  const peer = 'photoPeer';
+  const jobKey = `photo_jobs_${scope('self')}`;
+  await Local.write(`chat_${peer}`, [
+    { id: photoId, text: 'Photo', isSent: true, timestamp: 1000, photo: { state: 'uploading', transfer } },
+    { id: incomingId, text: 'Photo', isSent: false, timestamp: 2000, photo: { state: 'waiting', transfer: incomingTransfer } },
+  ]);
+  await Local.write('contacts', [
+    { userId: peer, name: 'Photo Peer', lastMessage: 'Photo', updatedAt: 2000, unread: 0 },
+  ]);
+  await Local.write(uploadKey('self', transfer), 'encrypted-upload-blob');
+  await editJobs('self', () => ({
+    out: [
+      {
+        peer,
+        timestamp: 1000,
+        receiptHash: 'rh',
+        previous: [],
+        phase: 'post',
+        recipientIdentityKey: 'pk',
+        envelope: { recipientUserId: peer, recipientDeviceId: 1, type: 'RATCHET', content: 'x', recipientIdentityKey: 'pk' },
+        descriptor: { v: 1, kind: 'photo', id: photoId, transfer, key: 'k', proof: 'p', expiresAt: 9999 },
+      },
+    ],
+    incoming: [
+      {
+        peer,
+        localId: incomingId,
+        saved: false,
+        descriptor: { v: 1, kind: 'photo', id: incomingId, transfer: incomingTransfer, key: 'k2', proof: 'p2', expiresAt: 9999 },
+      },
+    ],
+    pendingPosts: [{ transfer, envelope: { recipientUserId: peer, recipientDeviceId: 1, type: 'RATCHET', content: 'x', recipientIdentityKey: 'pk' } }],
+  }));
+
+  await Messenger.deleteMessage(peer, photoId);
+  expect(writeMedia).toHaveBeenCalledWith(mediaKey('self', peer, photoId), null);
+  expect(localValues.has(uploadKey('self', transfer))).toBe(false);
+  expect((await Messenger.getMessages(peer)).map((m) => m.id)).toEqual([incomingId]);
+  expect((await Messenger.getContacts()).find((c) => c.userId === peer)?.lastMessage).toBe('Photo');
+  expect(localValues.get(jobKey)).toEqual({
+    out: [],
+    incoming: [expect.objectContaining({ peer, localId: incomingId })],
+    pendingPosts: [],
+  });
+});
+
+test('clearChat wipes messages, media, and jobs, resets preview/unread, and preserves contact and session', async () => {
+  await resetChatsAndJobs('peer');
+  await Messenger.startChat('bob123');
+  await Messenger.sendText('peer', 'Hello');
+  await flush();
+  await Local.write('contacts', [
+    { userId: 'peer', name: 'Bob', username: 'bob123', lastMessage: 'Hello', updatedAt: Date.now(), unread: 3 },
+  ]);
+
+  await Messenger.clearChat('peer');
+  expect(await Messenger.getMessages('peer')).toEqual([]);
+  const contact = (await Messenger.getContacts()).find((c) => c.userId === 'peer');
+  expect(contact).toMatchObject({ userId: 'peer', lastMessage: '', unread: 0 });
+  expect(storeValues.get('session_peer')).toBe('session-main');
+  expect(storeValues.get('sessionold_peer_0')).toBe('session-old-0');
+  expect(storeValues.get('crossed_peer')).toBe('session-crossed');
+});
+
+test('deleteChat removes contact and messages while preserving Signal sessions', async () => {
+  await resetChatsAndJobs('peer');
+  await Messenger.startChat('bob123');
+  await Messenger.sendText('peer', 'Goodbye');
+  await flush();
+
+  await Messenger.deleteChat('peer');
+  expect(await Messenger.getMessages('peer')).toEqual([]);
+  expect((await Messenger.getContacts()).find((c) => c.userId === 'peer')).toBeUndefined();
+  expect(storeValues.get('session_peer')).toBe('session-main');
+  expect(storeValues.get('sessionold_peer_0')).toBe('session-old-0');
+  expect(storeValues.get('crossed_peer')).toBe('session-crossed');
+});

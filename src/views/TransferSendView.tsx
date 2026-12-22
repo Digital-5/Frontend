@@ -22,9 +22,10 @@ type Phase =
   | { name: 'intro' }
   | { name: 'scan' }
   | { name: 'confirm'; identityKey: string; safetyCode: string }
-  | { name: 'review'; identityKey: string; ids: readonly number[] }
+  | { name: 'review'; identityKey: string; review: Messenger.UnreadableEnvelopes }
   | { name: 'working'; step: TransferStep }
   | { name: 'waiting'; expiresAt: number }
+  | { name: 'cleaning' | 'cleanupFailed' }
   | { name: 'expired' }
   | { name: 'error'; message: string };
 
@@ -46,7 +47,8 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
   const scanned = useRef(false);
   const approving = useRef(false);
 
-  const busy = phase.name === 'working' || phase.name === 'waiting';
+  const busy = phase.name === 'working' || phase.name === 'waiting' ||
+    phase.name === 'cleaning' || phase.name === 'cleanupFailed';
 
   // Leaving now would stop watching for the new phone; use "Cancel move" instead.
   useEffect(() => {
@@ -59,20 +61,20 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
   useEffect(() => {
     if (phase.name !== 'waiting') return;
     let active = true;
+    let checking = false;
     const check = async () => {
+      if (checking) return;
+      checking = true;
       setNow(Date.now());
       try {
         const state = await Messenger.transferState(phase.expiresAt);
         if (!active) return;
-        if (state === 'moved') {
-          active = false;
-          await Messenger.forgetMovedAccount();
-          onMoved();
-        } else if (state === 'expired') {
-          setPhase({ name: 'expired' });
-        }
+        if (state === 'moved') setPhase({ name: 'cleaning' });
+        else if (state === 'expired') setPhase({ name: 'expired' });
       } catch {
         // Offline for a moment: keep waiting, the next check decides.
+      } finally {
+        checking = false;
       }
     };
     const timer = setInterval(() => void check(), POLL_MS);
@@ -81,7 +83,17 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
       active = false;
       clearInterval(timer);
     };
-  }, [phase, onMoved]);
+  }, [phase]);
+
+  useEffect(() => {
+    if (phase.name !== 'cleaning') return;
+    let active = true;
+    void Messenger.forgetMovedAccount().then(
+      () => { if (active) onMoved(); },
+      () => { if (active) setPhase({ name: 'cleanupFailed' }); },
+    );
+    return () => { active = false; };
+  }, [phase.name, onMoved]);
 
   // Prefer Google's scanner (Play services): native UI, no camera permission. Our own camera
   // view is only the fallback for phones without it.
@@ -134,16 +146,17 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
     }
   };
 
-  const approve = async (identityKey: string, discardIds?: readonly number[]) => {
+  const approve = async (identityKey: string, review?: Messenger.UnreadableEnvelopes) => {
     if (approving.current) return;
     approving.current = true;
     setPhase({ name: 'working', step: 'locking' });
     try {
-      const { expiresAt } = await Messenger.approveTransfer(identityKey, (step) => setPhase({ name: 'working', step }), discardIds);
+      const { expiresAt } = await Messenger.approveTransfer(identityKey, (step) => setPhase({ name: 'working', step }),
+        review?.ids, review?.previousPhoneIds);
       setPhase({ name: 'waiting', expiresAt });
     } catch (e) {
       setPhase(e instanceof Messenger.UnreadableEnvelopes
-        ? { name: 'review', identityKey, ids: e.ids }
+        ? { name: 'review', identityKey, review: e }
         : { name: 'error', message: errorText(e) });
     } finally {
       approving.current = false;
@@ -153,9 +166,9 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
   const cancelWaiting = async () => {
     try {
       await Messenger.cancelTransfer();
-      setPhase({ name: 'intro' });
+      setPhase(current => current.name === 'waiting' ? { name: 'intro' } : current);
     } catch (e) {
-      setPhase({ name: 'error', message: errorText(e) });
+      setPhase(current => current.name === 'waiting' ? { name: 'error', message: errorText(e) } : current);
     }
   };
 
@@ -236,11 +249,17 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
               This phone couldn't read the messages listed below. Retry or cancel to keep them in your inbox.
               Discarding permanently removes these messages, even if the move doesn't finish.
             </Hero>
-            <Text style={styles.body}>Envelope IDs: {phase.ids.join(', ')}</Text>
+            <Text style={styles.body}>Envelope IDs: {phase.review.ids.join(', ')}</Text>
+            {phase.review.previousPhoneIds.length > 0 && (
+              <Text style={styles.warningText}>
+                These messages came from a different phone than the one you verified: {phase.review.previousPhoneIds.join(', ')}.
+                Ask the sender to resend anything you need before discarding.
+              </Text>
+            )}
             <PrimaryButton icon="refresh" label="Retry without discarding" onPress={() => void approve(phase.identityKey)} />
             <SecondaryButton label="Cancel move" onPress={() => setPhase({ name: 'intro' })} />
-            <SecondaryButton label={`Discard ${phase.ids.length === 1 ? 'this message' : `these ${phase.ids.length} messages`} and continue`}
-              onPress={() => void approve(phase.identityKey, phase.ids)} />
+            <SecondaryButton label={`Discard ${phase.review.ids.length === 1 ? 'this message' : `these ${phase.review.ids.length} messages`} and continue`}
+              onPress={() => void approve(phase.identityKey, phase.review)} />
           </>
         )}
 
@@ -255,6 +274,16 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
               nothing changes.
             </Text>
             <SecondaryButton label="Cancel move" onPress={() => void cancelWaiting()} />
+          </>
+        )}
+
+        {phase.name === 'cleaning' && <Progress text="Removing this account from this phone…" />}
+        {phase.name === 'cleanupFailed' && (
+          <>
+            <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.warningText}>
+              Your account has moved. This phone could not finish removing its local chats and keys.
+            </Text>
+            <PrimaryButton icon="refresh" label="Retry cleanup" onPress={() => setPhase({ name: 'cleaning' })} />
           </>
         )}
 

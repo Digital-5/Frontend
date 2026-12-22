@@ -4,6 +4,7 @@ import os
 import re
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as ET
@@ -28,6 +29,9 @@ def require_pass(stage, method):
 
 def run(args):
     backend = args.backend.resolve()
+    mvn = shutil.which('mvn')
+    if not mvn:
+        raise SystemExit('FAIL: Maven 3.9 is required on PATH')
     qa = runpy.run_path(str(backend / 'scripts/run-delivery-smoke.py'))
     with TemporaryDirectory(dir=HERE, prefix='.run-') as tmp:
         stage = Path(tmp)
@@ -38,13 +42,13 @@ def run(args):
                             '<mirrorOf>*</mirrorOf><url>https://repo.maven.apache.org/maven2</url>'
                             '</mirror></mirrors></settings>' if args.maven_mirror_id else '<settings/>')
         frontend = args.frontend.resolve(strict=True)
-        env = {k: os.environ[k] for k in ('PATH', 'JAVA_HOME') if k in os.environ}
-        env.update(HOME=tmp, TMPDIR=tmp, MAVEN_SKIP_RC='1', APP_FRONTEND=str(frontend),
+        env = {k: os.environ[k] for k in ('PATH', 'JAVA_HOME', 'SystemRoot', 'ComSpec', 'PATHEXT') if k in os.environ}
+        env.update(HOME=tmp, USERPROFILE=tmp, TMPDIR=tmp, TMP=tmp, TEMP=tmp, MAVEN_SKIP_RC='1', APP_FRONTEND=str(frontend),
                    SIGNAL_LIB_DIR=str((frontend / 'node_modules/signal-protocol-react-lib').resolve(strict=True)),
                    JAVA_TOOL_OPTIONS=f'-Duser.home="{tmp}" -Djava.io.tmpdir="{tmp}"')
         # Maven writes only to the fresh local repo; the primed test cache is a read-only tail.
         method = qa['METHOD']
-        proc = subprocess.run(['mvn', '-B', '-o', '-ntp', '-s', settings, '-gs', settings,
+        proc = subprocess.run([mvn, '-B', '-o', '-ntp', '-s', settings, '-gs', settings,
                                f'-Dmaven.repo.local={stage}/m2', f'-Dmaven.repo.local.tail={args.maven_repo.resolve(strict=True)}',
                                '-Dsurefire.exitTimeout=90', f'-Dtest=ProtocolInteropTest#{method}', 'test'],
                               cwd=stage, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

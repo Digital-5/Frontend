@@ -41,17 +41,25 @@ def bubble(body, status):
     suffix = {'received':'', 'sent':', Sent to server', 'failed':', failed'}[status]
     return re.compile(re.escape(body) + r', [0-2]\d:[0-5]\d' + re.escape(suffix)).fullmatch
 
+def message_node(root, body, status=None):
+    # Count the unique journey body before filtering by status. A sent copy
+    # alongside the original denied bubble is not a successful retry.
+    prefix = re.compile(re.escape(body) + r', [0-2]\d:[0-5]\d(?:, |$)')
+    n = one(root, lambda n: prefix.match(n.get('content-desc', '')))
+    if n is not None and (status is None or bubble(body, status)(n.get('content-desc', ''))):
+        return n
+
 def denial(desc, body):
     return bool(re.fullmatch(re.escape(body) + r', [0-2]\d:[0-5]\d, (?:failed|not sent)[.,\s]+' + re.escape(HINT) + r'.*', desc, re.I | re.S))
 
 def denied_node(root, body):
     # RN Android may append accessibilityHint to content-desc or expose a child Text.
-    for n in nodes(root):
-        d=n.get('content-desc','')
-        if denial(d, body): return n
-        if re.fullmatch(re.escape(body)+r', [0-2]\d:[0-5]\d, (?:failed|not sent)', d, re.I) and any(
-                HINT in v for item in n.iter() for v in item.attrib.values()): return n
-    return None
+    n = message_node(root, body)
+    if n is None: return None
+    d = n.get('content-desc', '')
+    if denial(d, body): return n
+    if re.fullmatch(re.escape(body)+r', [0-2]\d:[0-5]\d, (?:failed|not sent)', d, re.I) and any(
+            HINT in v for item in n.iter() for v in item.attrib.values()): return n
 
 class UI:
     def __init__(self, device, role): self.dev, self.role = device, role
@@ -111,8 +119,7 @@ class UI:
     def send(self,body): self.fill('Type a message...',body); self.click('Send message')
 
     def message(self,body,status):
-        match=bubble(body,status)
-        return self.until(lambda r:one(r,lambda n:match(n.get('content-desc',''))),status+' message bubble')
+        return self.until(lambda r:message_node(r,body,status),status+' message bubble')
 
 
 def rect(n):
@@ -120,16 +127,24 @@ def rect(n):
     if x2<=x1 or y2<=y1: raise Fail('empty UI bounds')
     return x1,y1,x2,y2
 
-def watch(b,peer,positive,forbidden,seconds=15):
-    end=time.monotonic()+seconds; samples=0
-    while samples<3 or time.monotonic()<end:
-        root=b.tree()
-        if one(root,label('View profile for '+peer)) is None or one(root,lambda n:bubble(positive,'received')(n.get('content-desc',''))) is None:
+def watch_denied(a, b, peer, body, positive=None, seconds=9):
+    # Foreground polling runs every three seconds. Sample both chats through
+    # multiple opportunities, then tap only the last observed denied row.
+    samples, end = 0, None
+    while True:
+        started = time.monotonic()
+        root = b.tree()
+        known = one(root, label('No messages yet')) if positive is None else message_node(root, positive, 'received')
+        if one(root, label('View profile for '+peer)) is None or known is None:
             raise Fail('Bob is not displaying the known live conversation')
-        for n in nodes(root):
-            if any(s in v for s in forbidden for v in (n.get('content-desc',''),n.get('text',''))):
-                raise Fail('forbidden body appeared on Bob')
-        samples+=1; time.sleep(.4)
+        if any(body in v for n in nodes(root) for v in (n.get('content-desc',''), n.get('text',''))):
+            raise Fail('forbidden body appeared on Bob')
+        denied = denied_node(a.tree(), body)
+        if denied is None: raise Fail('Alice lost the original permission denial')
+        if end is None: end = time.monotonic() + seconds
+        samples += 1
+        if samples >= 3 and started >= end: return denied
+        time.sleep(.4)
 
 def journey(alice,bob,mark):
     a,b=UI(alice,'Alice'),UI(bob,'Bob'); tag=secrets.token_hex(4); an,bn='alice'+tag,'bob'+tag
@@ -137,17 +152,19 @@ def journey(alice,bob,mark):
     b.signup(bn); a.signup(an); mark('two-registrations')
     b.click('Settings'); b.see('Inbox protection is off',True); b.click('Enable inbox protection',True); b.see('Inbox protection is on'); b.click('Back')
     # Pre-open by username to bind the contact name even before a first inbound envelope.
-    b.open_chat(an); b.see('No messages yet'); b.click('Back to chats')
+    b.open_chat(an); b.see('No messages yet')
     a.open_chat(bn); a.see('Unverified contact · comparison is optional'); a.click('View profile for '+bn)
     a.click('Request permission to send',True); a.see('Request submitted. This does not mean you can send yet.',True); a.click('Close',True)
-    a.send(before); a.until(lambda r:denied_node(r,before),'permission-specific denial before consent'); mark('request-does-not-authorize')
-    b.click('Settings'); b.click('Accept request from '+an,True); b.see('No pending requests',True); b.click('Back'); b.open_chat(an)
-    b.see('No messages yet'); mark('explicit-approval')
-    a.tap(a.until(lambda r:denied_node(r,before),'original denied bubble for manual retry')); a.message(before,'sent'); b.message(before,'received'); mark('explicit-retry-after-approval')
+    a.send(before); a.until(lambda r:denied_node(r,before),'permission-specific denial before consent')
+    watch_denied(a,b,an,before); mark('request-does-not-authorize')
+    b.click('Back to chats'); b.click('Settings'); b.click('Accept request from '+an,True); b.see('No pending requests',True); b.click('Back'); b.open_chat(an)
+    b.see('No messages yet'); original = watch_denied(a,b,an,before); mark('explicit-approval')
+    a.tap(original); a.message(before,'sent'); b.message(before,'received'); mark('explicit-retry-after-approval')
     a.send(good); a.message(good,'sent'); b.message(good,'received'); b.send(reply); b.message(reply,'sent'); a.message(reply,'received'); mark('two-way-delivery')
     b.click('View profile for '+an); b.see('Delivery allowed',True); b.click('Revoke delivery',True); b.see('Delivery not allowed',True); b.click('Close',True)
     # Reopen reads relay state, rather than relying on the optimistic local toggle.
     b.click('View profile for '+an); b.see('Delivery not allowed',True); b.click('Close',True)
-    a.send(after); a.until(lambda r:denied_node(r,after),'permission-specific denial after revoke'); mark('revoked-send-denied')
-    watch(b,an,good,[after]); b.send(live); a.message(live,'received'); b.message(live,'sent'); watch(b,an,good,[after],3)
+    a.send(after); a.until(lambda r:denied_node(r,after),'permission-specific denial after revoke')
+    watch_denied(a,b,an,after,good,15); mark('revoked-send-denied')
+    b.send(live); a.message(live,'received'); b.message(live,'sent'); watch_denied(a,b,an,after,good,3)
     mark('recipient-absence-and-reverse-liveness')

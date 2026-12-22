@@ -143,7 +143,7 @@ export const setDeliveryGrant = (token: string, senderId: string, allowed: boole
 
 const settingsPath = '/delivery-grants/settings';
 const requestPath = (id: string) => `/delivery-requests/${encodeURIComponent(id)}`;
-export type DeliveryRequest = { senderId: string; username: string };
+export type DeliveryRequest = { senderId: string; username: string; requestId: string };
 
 export async function getInboxProtection(token: string): Promise<boolean> {
   const value = await request<{ protectedInbox?: unknown }>('GET', settingsPath, token);
@@ -164,10 +164,13 @@ export async function getDeliveryRequests(token: string): Promise<DeliveryReques
   const rows = await request<unknown>('GET', '/delivery-requests', token);
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   if (!Array.isArray(rows) || !rows.every(row => typeof row?.senderId === 'string' && uuid.test(row.senderId)
+    && typeof row.requestId === 'string' && uuid.test(row.requestId)
     && typeof row.username === 'string' && row.username.trim().length > 0)) throw new Error('Invalid delivery requests.');
-  return rows.map(({ senderId, username }) => ({ senderId, username }));
+  return rows.map(({ senderId, username, requestId }) => ({ senderId, username, requestId }));
 }
 
+export const acceptDeliveryRequest = (token: string, senderId: string, requestId: string) =>
+  request<void>('PUT', `${requestPath(senderId)}/accept/${encodeURIComponent(requestId)}`, token, undefined, 204);
 export const declineDeliveryRequest = (token: string, senderId: string) =>
   request<void>('DELETE', requestPath(senderId), token, undefined, 204);
 export const blockDeliveryRequest = (token: string, senderId: string) =>
@@ -190,10 +193,25 @@ export const fetchBundle = (token: string, userId: string, deviceId: number) =>
 export type TextRetry = { id: string; createdAt: number };
 // recipientIdentityKey is the key the message was encrypted for; the server rejects it with
 // IDENTITY_CHANGED if the recipient has since moved to a new phone.
-export const sendEnvelope = (token: string, envelope: SendEnvelope & { recipientIdentityKey: string }, retry?: TextRetry) =>
-  request<Envelope>('POST', '/messages', token, envelope, undefined, retry && {
-    'Idempotency-Key': retry.id, 'X-Message-Created-At': String(retry.createdAt),
-  });
+export async function sendEnvelope(
+  token: string, envelope: SendEnvelope & { recipientIdentityKey: string }, operation?: TextRetry | { photoTransferId: string },
+): Promise<Envelope> {
+  const headers: Record<string, string> = {};
+  if (operation && 'photoTransferId' in operation) {
+    headers['X-Photo-Transfer-Id'] = operation.photoTransferId;
+  } else if (operation) {
+    headers['Idempotency-Key'] = operation.id;
+    headers['X-Message-Created-At'] = String(operation.createdAt);
+  }
+  const accepted = await request<Envelope>('POST', '/messages', token, envelope, 201, headers);
+  if (!accepted || !Number.isSafeInteger(accepted.id) || accepted.id <= 0 ||
+      typeof accepted.senderUserId !== 'string' || !accepted.senderUserId || !Number.isSafeInteger(accepted.senderDeviceId) ||
+      accepted.senderDeviceId <= 0 || accepted.recipientUserId !== envelope.recipientUserId ||
+      accepted.recipientDeviceId !== envelope.recipientDeviceId || accepted.type !== envelope.type || accepted.content !== envelope.content) {
+    throw new Error('Relay did not confirm this message.');
+  }
+  return accepted;
+}
 
 export const RETRY_WINDOW_SECONDS = 86400;
 export async function textReplaySupported(token: string): Promise<boolean> {

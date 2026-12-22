@@ -23,7 +23,7 @@ async function eventually(check, message) {
 test('expired INITIAL photo is retried once in chat history; later ratchet texts still decrypt', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 0, 1) });
   const publicKeys = new Map(), transfers = new Map(), receipts = [];
-  const relay = { inboxes: new Map(), sequence: 0 };
+  const relay = { inboxes: new Map(), sequence: 0, attempts: [] };
   const photos = {
     enablePhotos: async () => {},
     uploadPhoto: async (_token, _peer, transfer, bytes, receiptHash) => {
@@ -64,6 +64,7 @@ test('expired INITIAL photo is retried once in chat history; later ratchet texts
   await alice.messenger.sendPhoto(bob.id, jpeg);
   const original = await photoRow(alice);
   assert.equal(envelopeType(alice.sent[0]), 'INITIAL');
+  assert.deepEqual(JSON.parse(relay.attempts[0])[1], { photoTransferId: original.photo.transfer });
   const caption = 'This text was queued before the photo expired.';
   await alice.messenger.sendText(bob.id, caption); // Bob has not replied yet: may still carry prekeys
   t.mock.timers.tick(ttl + 1);
@@ -96,6 +97,7 @@ test('expired INITIAL photo is retried once in chat history; later ratchet texts
   assert.ok(second.status.expiresAt > Date.now());
   const retryEnvelope = alice.sent.at(-1);
   assert.equal(envelopeType(retryEnvelope), 'RATCHET');
+  assert.deepEqual(JSON.parse(relay.attempts.at(-1))[1], { photoTransferId: retried.photo.transfer });
   assert.notEqual(retryEnvelope.content, alice.sent[0].content);
   await bob.messenger.pollMessages();
   await eventually(() => receipts.length === 1, 'Bob did not submit the photo receipt');
@@ -147,6 +149,7 @@ test('an old photo cannot follow a peer to a replacement device; a fresh session
   await assert.rejects(alice.messenger.retryPhoto(bob.id, original.id));
   await alice.messenger.sendText(bob.id, 'new phone only');
   assert.equal(bob.inbox.length, 0, 'replacement received held text before comparison');
+  const sentBeforeCompare = alice.sent.length;
   const a = await alice.messenger.compareIdentity(bob.id), b = await bob.messenger.compareIdentity(alice.id);
   assert.match(a.fingerprint, /^[a-f0-9]{5}( [a-f0-9]{5}){11}$/i);
   assert.notEqual(a.fingerprint, a.ownFingerprint);
@@ -154,6 +157,8 @@ test('an old photo cannot follow a peer to a replacement device; a fresh session
   assert.equal(b.fingerprint, await alice.messenger.getOwnSafetyNumber());
   assert.equal(a.fingerprint, b.ownFingerprint);
   assert.equal(b.fingerprint, a.ownFingerprint);
+  assert.equal(alice.sent.length, sentBeforeCompare, 'comparison alone must not release held text');
+  assert.equal(bob.inbox.length, 0);
   await alice.messenger.confirmIdentity(a); await bob.messenger.pollMessages();
   assert.deepEqual((await bob.messenger.getMessages(alice.id)).filter(m => !m.isSent).map(m => m.text), ['new phone only']);
   assert.equal(bob.receivedPhotos.length, 0);

@@ -1,3 +1,4 @@
+import '../test/chatHost';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import { Alert } from 'react-native';
 import { ApiError } from '../src/service/api';
@@ -6,44 +7,20 @@ import { pickChatPhoto } from '../src/views/photoPicker';
 import AppShell from '../src/views/AppShell';
 import * as Messenger from '../src/service/Messenger';
 
-// This project runs Jest in Node: replace native host views, not chat UI or hooks.
-jest.mock('react-native', () => {
-  const React = require('react');
-  return {
-    Pressable: 'Pressable', View: 'View', Text: 'Text', Image: 'Image', TextInput: 'TextInput', ActivityIndicator: 'ActivityIndicator',
-    KeyboardAvoidingView: 'View', ScrollView: 'View', Modal: ({ visible, children }: any) => visible ? children : null, TouchableOpacity: 'TouchableOpacity',
-    FlatList: ({ data, renderItem }: any) => React.createElement('View', {}, data.map((item: any) =>
-      React.createElement(React.Fragment, { key: item.id ?? item.uuid }, renderItem({ item })))),
-    StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s }, Platform: { OS: 'android', select: (options: { android: string }) => options.android },
-    Keyboard: { addListener: () => ({ remove() {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) },
-    useColorScheme: () => 'dark', AppState: { addEventListener: () => ({ remove() {} }) }, Alert: { alert: jest.fn() },
-  };
-});
-jest.mock('expo-system-ui', () => ({ setBackgroundColorAsync: async () => {} }));
-jest.mock('expo-status-bar', () => ({ StatusBar: () => null }));
-jest.mock('expo-blur', () => ({ BlurView: 'View' }));
-jest.mock('react-native-svg', () => ({ __esModule: true, default: 'Svg', Path: 'Path' }));
-jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
-jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
-jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0 }) }));
 jest.mock('../src/components', () => ({ Icon: 'Icon', SafetyNumber: jest.requireActual('../src/components/SafetyNumber').default, ChatHeader: jest.requireActual('../src/components/ChatHeader').default }));
-jest.mock('../assets/profile.jpeg', () => 1);
-jest.mock('../src/views/SignupView', () => () => null);
-jest.mock('../src/views/TransferSendView', () => () => null);
-jest.mock('../src/views/TransferReceiveView', () => () => null);
 jest.mock('../src/service/AppStats', () => ({ getAppStats: () => ({}) }));
 jest.mock('../src/service/crashLog', () => ({ loadCrashReport: async () => '' }));
 jest.mock('../src/service/api', () => ({ ...jest.requireActual('../src/service/api'), checkServer: async () => ({ state: 'Online', checkedAt: 1, durationMs: 1 }) }));
-jest.mock('../src/views/photoPicker', () => ({ pickChatPhoto: jest.fn(), PhotoAccessError: class extends Error {} }));
 jest.mock('../src/service/config', () => ({ getApiUrl: () => 'https://example.test', loadApiUrl: async () => {}, loadThemePreference: async () => 'light', POLL_INTERVAL_MS: 60000 }));
-jest.mock('../src/service/Notifications', () => ({ pushAvailable: false }));
 jest.mock('../src/service/Messenger', () => ({
+  resumeAccountErasure: async () => {},
   confirmIdentity: jest.fn(), getOwnSafetyNumber: async () => 'own-code', getAccount: async () => ({ userId: 'me' }), getContacts: async () => [], getProfile: async () => ({ displayName: '', status: '' }),
   getMessages: jest.fn(), getPhotoData: async () => null, sendPhoto: jest.fn(), retryMessage: jest.fn(), sendText: jest.fn(), subscribe: () => () => {}, markRead: async () => {},
   pollMessages: async () => 0, replenishPreKeys: async () => {},
-  getInboxProtection: jest.fn(), enableInboxProtection: jest.fn(), getDeliveryRequests: jest.fn(), requestDelivery: jest.fn(), declineDeliveryRequest: jest.fn(), blockDeliveryRequest: jest.fn(), startChat: jest.fn(), getDeliveryGrant: jest.fn(), setDeliveryGrant: jest.fn(),
+  getInboxProtection: jest.fn(), enableInboxProtection: jest.fn(), getDeliveryRequests: jest.fn(), requestDelivery: jest.fn(),
+  acceptDeliveryRequest: jest.fn(), declineDeliveryRequest: jest.fn(), blockDeliveryRequest: jest.fn(),
+  startChat: jest.fn(), getDeliveryGrant: jest.fn(), setDeliveryGrant: jest.fn(),
 }));
-Object.assign(globalThis, { IS_REACT_NATIVE_TEST_ENVIRONMENT: true, __DEV__: false });
 const tap = (node: ReturnType<typeof screen.getByText>) => act(async () => { fireEvent.press(node); });
 async function openProfile(name: string) {
   await tap(await screen.findByLabelText('New chat'));
@@ -143,12 +120,14 @@ test('a lost enable response requires a read, not another write or an unprotecte
   expect(Messenger.enableInboxProtection).toHaveBeenCalledTimes(1);
 });
 
+const pending = { senderId: 's1', username: 'reader', requestId: 'request-1' };
 test.each(['Accept', 'Decline', 'Block'] as const)('%s acts only on the listed sender and refreshes pending requests', async action => {
-  jest.mocked(Messenger.getDeliveryRequests).mockResolvedValueOnce([{ senderId: 's1', username: 'reader' }]);
+  jest.mocked(Messenger.getDeliveryRequests).mockResolvedValueOnce([pending]);
   await settings();
   expect(screen.getByText('@reader')).toBeTruthy();
   await tap(screen.getByLabelText(`${action} request from reader`));
-  expect(save.mock.calls).toEqual(action === 'Accept' ? [['s1', true]] : []);
+  expect(save).not.toHaveBeenCalled();
+  expect(jest.mocked(Messenger.acceptDeliveryRequest).mock.calls).toEqual(action === 'Accept' ? [['s1', 'request-1']] : []);
   expect(jest.mocked(Messenger.declineDeliveryRequest).mock.calls).toEqual(action === 'Decline' ? [['s1']] : []);
   expect(jest.mocked(Messenger.blockDeliveryRequest).mock.calls).toEqual(action === 'Block' ? [['s1']] : []);
   expect(screen.queryByText('@reader')).toBeNull();
@@ -187,14 +166,26 @@ test('rate-limited requests do not claim approval, send content or grant the rev
 });
 
 test('an unsuccessful decision cannot show an empty inbox or automatically repeat a grant', async () => {
-  jest.mocked(Messenger.getDeliveryRequests).mockResolvedValue([{ senderId: 's1', username: 'reader' }]);
-  save.mockRejectedValueOnce(new Error('lost response'));
+  jest.mocked(Messenger.getDeliveryRequests).mockResolvedValue([pending]);
+  jest.mocked(Messenger.acceptDeliveryRequest).mockRejectedValueOnce(new Error('lost response'));
   await settings(); await tap(screen.getByLabelText('Accept request from reader'));
   expect(screen.queryByText('No pending requests')).toBeNull();
   expect(screen.queryByLabelText('Accept request from reader')).toBeNull();
   await tap(screen.getByText('Check inbox again'));
   expect(screen.getByLabelText('Accept request from reader')).toBeTruthy();
-  expect(save).toHaveBeenCalledTimes(1);
+  expect(Messenger.acceptDeliveryRequest).toHaveBeenCalledTimes(1);
+});
+
+test('a stale approval requires a new decision on the refreshed request', async () => {
+  jest.mocked(Messenger.getDeliveryRequests).mockResolvedValueOnce([pending]).mockResolvedValueOnce([{ ...pending, requestId: 'new' }]);
+  jest.mocked(Messenger.acceptDeliveryRequest).mockRejectedValueOnce(new ApiError(409, 'stale', { code: 'STALE_DELIVERY_REQUEST' }));
+  await settings(); await tap(screen.getByText('Accept'));
+  expect(screen.getByText(/no longer current/i)).toBeTruthy();
+  await tap(screen.getByText('Check inbox again'));
+  expect(Messenger.acceptDeliveryRequest).toHaveBeenCalledTimes(1);
+  await tap(screen.getByText('Accept'));
+  expect(Messenger.acceptDeliveryRequest).toHaveBeenLastCalledWith('s1', 'new');
+  expect(save).not.toHaveBeenCalled();
 });
 
 test('without opt-in, a missing explicit grant is not described as a closed inbox', async () => {

@@ -83,21 +83,35 @@ test('server error codes are exposed so the app can react to them', async () => 
   expect(hasCode(error, IDENTITY_CHANGED)).toBe(true);
 });
 
+const body = { recipientUserId: 'peer', recipientDeviceId: 1, type: 'INITIAL' as const, content: 'ct', recipientIdentityKey: 'key' };
+const accepted = { id: 92, senderUserId: 'self', senderDeviceId: 1, recipientUserId: 'peer', recipientDeviceId: 1, type: 'INITIAL', content: 'ct' };
+
 test('negotiates authenticated text replay and attaches the pair only to a keyed envelope', async () => {
   const { textReplaySupported } = jest.requireActual('../src/service/api');
-  const body = { recipientUserId: 'peer', recipientDeviceId: 1, type: 'INITIAL' as const, content: 'ct', recipientIdentityKey: 'key' };
   const retry = { id: '42cd44ec-9871-4fc9-8104-506f6fc2c0ec', createdAt: 1788000000000 };
   global.fetch = jest.fn().mockResolvedValueOnce({ ok: true, text: async () => '{"idempotentText":true,"retryWindowSeconds":86400}' })
-    .mockResolvedValue({ ok: true, text: async () => '{"id":92}' });
+    .mockResolvedValue({ ok: true, status: 201, text: async () => JSON.stringify(accepted) });
   expect(await textReplaySupported('token')).toBe(true);
   expect(fetch).toHaveBeenNthCalledWith(1, 'https://example.test/api/v1/messages/capabilities', expect.objectContaining({
     method: 'GET', headers: { Accept: 'application/json', Authorization: 'Bearer token' },
   }));
-  expect(await sendEnvelope('token', body, retry)).toEqual({ id: 92 });
+  expect(await sendEnvelope('token', body, retry)).toEqual(accepted);
   expect(fetch).toHaveBeenNthCalledWith(2, 'https://example.test/api/v1/messages', expect.objectContaining({ body: JSON.stringify(body),
     headers: expect.objectContaining({ 'Idempotency-Key': retry.id, 'X-Message-Created-At': String(retry.createdAt) }) }));
   await sendEnvelope('token', body);
   expect(jest.mocked(fetch).mock.calls[2][1]?.headers).not.toHaveProperty('Idempotency-Key');
+  await sendEnvelope('token', body, { photoTransferId: 'transfer' });
+  const photoHeaders = jest.mocked(fetch).mock.calls[3][1]?.headers;
+  expect(photoHeaders).toHaveProperty('X-Photo-Transfer-Id', 'transfer');
+  expect(photoHeaders).not.toHaveProperty('Idempotency-Key');
+});
+
+test.each([
+  [204, null], [201, null], [200, accepted], [201, { ...accepted, content: 'different' }],
+  [201, { ...accepted, id: 0 }], [201, { ...accepted, recipientUserId: 'other' }],
+] as const)('does not confirm an empty or mismatching response (%s, %j)', async (status, result) => {
+  jest.mocked(fetch).mockResolvedValueOnce(new Response(result && JSON.stringify(result), { status }));
+  await expect(sendEnvelope('token', body)).rejects.toThrow(/relay/i);
 });
 
 test.each([404, 405, 401, 403, 500, 200])('only capability 404/405 means legacy (%i)', async status => {
