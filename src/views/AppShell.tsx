@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, AppState, BackHandler, Platform, View } from 'react-native';
+import { ActivityIndicator, Alert, AppState, BackHandler, Platform, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as SystemUI from 'expo-system-ui';
 import ChatOverview from './ChatOverview';
@@ -8,7 +8,7 @@ import ChatView from './ChatView';
 import { pickChatPhoto } from './photoPicker';
 import SettingsView from './SettingsView';
 import ProfileView from './ProfileView';
-import TransferSendView from './TransferSendView';
+import TransferSendView, { PrimaryButton } from './TransferSendView';
 import TransferReceiveView from './TransferReceiveView';
 import { palettes, type ThemePreference } from '../theme/lucidColors';
 import { ThemeContext, useTheme, useThemeMode } from '../theme/useTheme';
@@ -21,7 +21,16 @@ import type { Chat } from './ChatOverview';
 
 type ViewName = 'chats' | 'chat' | 'settings' | 'profile' | 'transfer';
 
-// How long the chat list marks a contact who moved to a new phone.
+const inboxActions = {
+  onReadProtection: Messenger.getInboxProtection,
+  onEnableProtection: Messenger.enableInboxProtection,
+  onReadRequests: Messenger.getDeliveryRequests,
+  onAccept: Messenger.acceptDeliveryRequest,
+  onDecline: Messenger.declineDeliveryRequest,
+  onBlock: Messenger.blockDeliveryRequest,
+};
+
+// How long the chat list highlights a changed identity.
 const MOVED_CHIP_MS = 3 * 24 * 60 * 60 * 1000;
 
 function LoadingView() {
@@ -73,7 +82,10 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   onChangeTheme: (preference: ThemePreference) => Promise<void>;
 }) {
   const LucidColors = palettes[useTheme()];
-  const [ready, setReady] = useState(false);
+  // The web preview has neither a native account nor a SecureStore cleanup marker.
+  const [startup, setStartup] = useState<'loading' | 'ready' | 'cleanupFailed' | 'loadFailed'>(
+    Platform.OS === 'web' ? 'ready' : 'loading',
+  );
   const [currentView, setCurrentView] = useState<ViewName>('chats');
   const [selectedChat, setSelectedChat] = useState<Contact | null>(null);
   const [account, setAccount] = useState<Account | null>(null);
@@ -111,23 +123,39 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
     setError(`${operation}\n${errorDetails(e)}`);
   }, []);
 
-  const refresh = async () => {
-    const [savedAccount, savedContacts, savedProfile] = await Promise.all([
-      Messenger.getAccount(),
-      Messenger.getContacts(),
-      Messenger.getProfile(),
-    ]);
+  const refresh = useCallback(async (isCurrent: () => boolean = () => true) => {
+    const savedAccount = await Messenger.getAccount();
+    if (!savedAccount || !isCurrent()) return;
+    const [savedContacts, savedProfile] = await Promise.all([Messenger.getContacts(), Messenger.getProfile()]);
+    if (!isCurrent()) return;
     setAccount(savedAccount);
     setContacts(savedContacts);
     setProfile(savedProfile);
-  };
+  }, []);
 
   useEffect(() => {
-    loadApiUrl()
-      .then(refresh)
-      .catch((e: unknown) => recordError('Load app data', e))
-      .finally(() => setReady(true));
-  }, [recordError]);
+    if (startup !== 'loading') return;
+    let active = true;
+    const load = async () => {
+      await Messenger.resumeAccountErasure();
+      if (!active) return;
+      try {
+        await loadApiUrl();
+        await refresh(() => active);
+        if (active) setStartup('ready');
+      } catch (e) {
+        if (!active) return;
+        recordError('Load app data', e);
+        setStartup('loadFailed');
+      }
+    };
+    void load().catch((e: unknown) => {
+      if (!active) return;
+      recordError('Check local account cleanup', e);
+      setStartup('cleanupFailed');
+    });
+    return () => { active = false; };
+  }, [startup, refresh, recordError]);
 
   useEffect(() => {
     setSafetyNumber(undefined);
@@ -203,7 +231,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
     }
     const unsubscribe = Messenger.subscribe(() => {
       if (!active) return;
-      void refresh().catch((e: unknown) => { if (active) recordError('Refresh app data', e); });
+      void refresh(() => active).catch((e: unknown) => { if (active) recordError('Refresh app data', e); });
       const peer = selectedChatRef.current?.userId;
       if (peer) void loadChatMessages(peer).catch((e: unknown) => { if (active) recordError('Load messages', e); });
     });
@@ -215,7 +243,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
       unsubscribe();
       selectedChatRef.current = null;
     };
-  }, [accountUserId, loadChatMessages, recordError]);
+  }, [accountUserId, loadChatMessages, recordError, refresh]);
 
   const openChat = async (contact: Contact) => {
     chatSession.current++;
@@ -228,11 +256,34 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
     if (selectedChatRef.current?.userId === contact.userId) await Messenger.markRead(contact.userId);
   };
 
-  if (!ready) return <LoadingView />;
+  const onMoved = useCallback(() => {
+    setAccount(null);
+    setContacts([]);
+    setMessages([]);
+    setSelectedChat(null);
+    setProfile({ displayName: '', status: '' });
+    setCurrentView('chats');
+    Alert.alert('Account moved', 'Your account now lives on your new phone. This phone has been signed out.');
+  }, []);
+
+  if (startup === 'loading') return <LoadingView />;
+  if (startup !== 'ready') {
+    const cleanup = startup === 'cleanupFailed';
+    return (
+      <View style={{ flex: 1, backgroundColor: LucidColors.surface, justifyContent: 'center', padding: 24, gap: 16 }}>
+        <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={{ color: LucidColors.errorText }}>
+          {cleanup ? 'Could not check or finish account cleanup. Local data stays locked until this succeeds.'
+            : 'Could not load local account data. Try opening it again.'}
+        </Text>
+        <PrimaryButton icon="refresh" label={cleanup ? 'Retry cleanup' : 'Retry loading'} onPress={() => setStartup('loading')} />
+      </View>
+    );
+  }
 
   if (currentView === 'settings') {
     return (
       <SettingsView
+        inboxActions={inboxActions}
         account={account}
         lastError={error}
         onClearError={() => setError('')}
@@ -297,15 +348,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
       <TransferSendView
         account={account}
         onBack={() => setCurrentView('profile')}
-        onMoved={() => {
-          setAccount(null);
-          setContacts([]);
-          setMessages([]);
-          setSelectedChat(null);
-          setProfile({ displayName: '', status: '' });
-          setCurrentView('chats');
-          Alert.alert('Account moved', 'Your account now lives on your new phone. This phone has been signed out.');
-        }}
+        onMoved={onMoved}
       />
     );
   }
@@ -331,19 +374,33 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
     );
   }
 
+  const contact = contacts.find(c => c.userId === selectedChat?.userId) ?? selectedChat;
   return (
     <View style={{ flex: 1, backgroundColor: LucidColors.surface }}>
       {currentView === 'chat' && selectedChat && (
         <ChatView
           key={selectedChat.userId}
-          safetyNumber={contacts.find((c) => c.userId === selectedChat.userId)?.fingerprint ?? selectedChat.fingerprint}
+          safetyNumber={contact?.fingerprint === contact?.rejectedFingerprint ? undefined : contact?.fingerprint}
           chatPartnerName={selectedChat.name}
           username={selectedChat.username}
           profilePicture={require('../../assets/profile.jpeg')}
+          trust={{
+            isRequired: !!contact?.trustRequired,
+            isVerified: !!contact?.verifiedFingerprint && contact.verifiedFingerprint === contact.fingerprint,
+            hasHeld: messages.some(m => m.held),
+            onCompare: () => Messenger.compareIdentity(selectedChat.userId),
+            onMatch: Messenger.confirmIdentity,
+            onMismatch: Messenger.cancelIdentity,
+            onCancelHeld: () => Messenger.cancelHeldTexts(selectedChat.userId, messages.filter(m => m.held).map(m => m.id)),
+          }}
           messages={messages}
           loadingMessages={loadingMessages}
           onBack={() => setCurrentView('chats')}
           peer={selectedChat.userId}
+          onReadProtection={Messenger.getInboxProtection}
+          onRequestDelivery={Messenger.requestDelivery}
+          onReadGrant={Messenger.getDeliveryGrant}
+          onSetGrant={Messenger.setDeliveryGrant}
           onLoadPhoto={Messenger.getPhotoData}
           onRetry={Messenger.retryMessage}
           onChoosePhoto={async () => {

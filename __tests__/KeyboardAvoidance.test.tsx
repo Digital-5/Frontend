@@ -1,6 +1,7 @@
-import { act, render, screen } from '@testing-library/react-native';
+import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import ChatView from '../src/views/ChatView';
 import SignupView from '../src/views/SignupView';
+import { chatProps } from '../test/chatProps';
 
 const keyboardListeners: Record<string, Set<() => void>> = {};
 let lastFlatListProps: any = null;
@@ -21,7 +22,7 @@ jest.mock('react-native', () => {
       create: (s: unknown) => s,
       flatten: (s: unknown) => (Array.isArray(s) ? Object.assign({}, ...s.filter(Boolean)) : s),
     },
-    Platform: { OS: 'android' },
+    Platform: { OS: 'android', select: (options: { android: string }) => options.android },
     Keyboard: {
       addListener: (event: string, listener: () => void) => {
         (keyboardListeners[event] ??= new Set()).add(listener);
@@ -50,6 +51,7 @@ jest.mock('../src/components/PhotoBubble', () => ({ PhotoBubble: () => null }));
 jest.mock('../src/components/PhotoViewerModal', () => ({ PhotoViewerModal: () => null }));
 jest.mock('../src/components/MessageMeta', () => ({ MessageMeta: () => null }));
 jest.mock('../src/views/photoPicker', () => ({ PhotoAccessError: class extends Error {} }));
+jest.mock('../src/service/config', () => ({ getApiUrl: () => 'fixture' }));
 jest.mock('../assets/profile.jpeg', () => 1);
 jest.mock('../assets/D5_icon.png', () => 1);
 
@@ -59,12 +61,7 @@ const emit = (event: string) => act(() => keyboardListeners[event]?.forEach((lis
 const avoidingView = () => screen.UNSAFE_getByType('KeyboardAvoidingView' as any);
 
 const views = {
-  ChatView: () => (
-    <ChatView
-      onBack={() => {}} messages={[]} loadingMessages={false} onSend={() => {}} peer="peer"
-      onChoosePhoto={async () => {}} onLoadPhoto={async () => null} onRetry={async () => {}} onRename={async () => {}}
-    />
-  ),
+  ChatView: () => <ChatView {...chatProps} />,
   SignupView: () => <SignupView />,
 };
 
@@ -82,20 +79,8 @@ describe.each(Object.entries(views))('%s on Android', (_name, View) => {
 });
 
 describe('ChatView input bar sizing and scroll behavior', () => {
-  const baseProps = {
-    onBack: () => {},
-    messages: [],
-    loadingMessages: false,
-    onSend: () => {},
-    peer: 'peer',
-    onChoosePhoto: async () => {},
-    onLoadPhoto: async () => null,
-    onRetry: async () => {},
-    onRename: async () => {},
-  };
-
   it('uses minHeight without a fixed height on the input bar BlurView', () => {
-    render(<ChatView {...baseProps} />);
+    render(<ChatView {...chatProps} />);
     const inputBar = screen.UNSAFE_getByType('BlurView' as any);
     const flatStyle = Object.assign({}, ...[inputBar.props.style].flat().filter(Boolean));
     expect(flatStyle.minHeight).toBe(48 + 68);
@@ -104,7 +89,7 @@ describe('ChatView input bar sizing and scroll behavior', () => {
 
   it('updates FlatList contentContainerStyle paddingTop when the input bar resizes via onLayout without clipping messagesArea', () => {
     lastFlatListProps = null;
-    render(<ChatView {...baseProps} />);
+    render(<ChatView {...chatProps} />);
     const inputBar = screen.UNSAFE_getByType('BlurView' as any);
     const messagesArea = screen.getByTestId('chat-messages-area');
     const chatBody = avoidingView().props.children[0];
@@ -133,7 +118,7 @@ describe('ChatView input bar sizing and scroll behavior', () => {
       { id: 'first', text: 'First message', timestamp: 1000, isSent: false },
       { id: 'second', text: 'Second message', timestamp: 2000, isSent: true },
     ];
-    render(<ChatView {...baseProps} messages={messages} />);
+    render(<ChatView {...chatProps} messages={messages} />);
 
     expect(lastFlatListProps).not.toBeNull();
     expect(lastFlatListProps.inverted).toBe(true);
@@ -145,9 +130,20 @@ describe('ChatView input bar sizing and scroll behavior', () => {
     expect(lastFlatListProps.data.map((item: { id: string }) => item.id)).toEqual(['second', 'first']);
   });
 
+  it('keeps the oldest message below the identity review as it expands and collapses', () => {
+    render(<ChatView {...chatProps} />);
+    const original = lastFlatListProps.contentContainerStyle;
+    const review = screen.getByText('Compare security codes');
+    fireEvent(review, 'layout', { nativeEvent: { layout: { height: 211.5 } } });
+    expect(lastFlatListProps.contentContainerStyle.paddingBottom).toBe(original.paddingBottom + 212);
+    fireEvent(review, 'layout', { nativeEvent: { layout: { height: 64 } } });
+    expect(lastFlatListProps.contentContainerStyle.paddingBottom).toBe(original.paddingBottom + 64);
+    expect(lastFlatListProps.contentContainerStyle.paddingTop).toBe(original.paddingTop);
+  });
+
   it('shows the scroll-to-bottom button only when scrolled up past the threshold', () => {
     lastFlatListProps = null;
-    render(<ChatView {...baseProps} />);
+    render(<ChatView {...chatProps} />);
 
     expect(screen.queryByTestId('chat-scroll-to-bottom')).toBeNull();
 

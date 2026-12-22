@@ -10,7 +10,7 @@ const mockWrite = jest.fn(async (name: string, value: unknown) => {
 const mockSave = jest.fn(async (name: string, value: string) => { mockSecure.set(name, value); });
 const mockDelete = jest.fn(async (name: string) => { mockSecure.delete(name); });
 const mockApi = { enablePhotos: jest.fn(), uploadPhoto: jest.fn(), photoStatus: jest.fn(), downloadPhoto: jest.fn(), ackPhoto: jest.fn() };
-const mockRelay = { ...jest.requireActual<typeof import('../src/service/api')>('../src/service/api'), pendingEnvelopes: jest.fn(), sendEnvelope: jest.fn(), acknowledge: jest.fn(), fetchBundle: jest.fn() };
+const mockRelay = { ...jest.requireActual<typeof import('../src/service/api')>('../src/service/api'), textReplaySupported: jest.fn(async () => false), pendingEnvelopes: jest.fn(), sendEnvelope: jest.fn(), acknowledge: jest.fn(), fetchBundle: jest.fn(), pendingSenderIdentity: jest.fn() };
 const mockCrypto = jest.fn();
 let mockSeq = 0;
 const mockProtocol = {
@@ -24,7 +24,7 @@ jest.mock('../src/service/PhotoProtocol', () => mockProtocol);
 jest.mock('../src/service/PhotoApi', () => mockApi);
 jest.mock('../src/crypto/engine', () => ({ call: mockCrypto }));
 jest.mock('../src/service/api', () => mockRelay);
-jest.mock('../src/service/config', () => ({ DEVICE_ID: 1 }));
+jest.mock('../src/service/config', () => ({ DEVICE_ID: 1, getApiUrl: () => 'fixture' }));
 jest.mock('../src/service/StoreKeys', () => ({
   getValue: async (name: string) => mockSecure.get(name) ?? null, saveValue: mockSave, deleteValue: mockDelete,
 }));
@@ -46,6 +46,8 @@ beforeEach(() => {
   jest.clearAllMocks(); Object.values(mockApi).forEach(fn => fn.mockReset());
   mockRelay.sendEnvelope.mockReset(); mockRelay.acknowledge.mockReset(); mockDisk.clear(); mockSecure.clear(); mockSeq = 0;
   mockSecure.set('account', JSON.stringify({ userId: 'self', username: 'self' }));
+  mockRelay.pendingSenderIdentity.mockReset().mockResolvedValue({ identityKey: 'peer-key' });
+  for (const k of ['spk_1', 'kem_3', 'opk_2']) mockSecure.set(k, 'fixture-key');
   mockRelay.fetchBundle.mockReset().mockResolvedValue({ identityKey: 'peer-key' });
   mockSecure.set('identity', 'fixture identity'); mockSecure.set('session_peer', 'start');
   mockApi.enablePhotos.mockResolvedValue(undefined); mockRelay.pendingEnvelopes.mockResolvedValue([]);
@@ -56,6 +58,7 @@ beforeEach(() => {
   }));
   mockCrypto.mockImplementation(async (op, args) => {
     if (op === 'authToken') return 'auth';
+    if (op === 'ownFingerprint') return 'self-fp';
     if (op === 'bundlePeer') return { remoteIdentityKey: args.identityKey, fingerprint: args.identityKey === 'peer-key' ? 'fp' : 'new-fp' };
     if (op === 'sessionPeer') {
       if (args.session.startsWith('{')) {
@@ -83,7 +86,8 @@ test('queues one E2EE descriptor with server expiry; media is local, scoped, and
   const d = mockProtocol.decodePhoto(mockCrypto.mock.calls.find(([op]) => op === 'encrypt')![1].text);
   expect(d).toMatchObject({ id: m.id, expiresAt, key: 'key-' + d.transfer, proof: 'proof-' + d.transfer });
   expect(mockApi.uploadPhoto).toHaveBeenCalledWith('auth', 'peer', d.transfer, new Uint8Array([42, 2]), 'hash-' + d.transfer, 'peer-key');
-  expect(mockRelay.sendEnvelope).toHaveBeenCalledWith('auth', expect.objectContaining({ content: 'ct-start', recipientIdentityKey: 'peer-key' }));
+  expect(mockRelay.sendEnvelope).toHaveBeenCalledWith('auth', expect.objectContaining({ content: 'ct-start', recipientIdentityKey: 'peer-key' }),
+    { photoTransferId: d.transfer });
   for (const value of [m, await messenger.getContacts()]) {
     for (const privateValue of [jpeg, d.key, d.proof, 'control:']) expect(JSON.stringify(value)).not.toContain(privateValue);
   }
@@ -157,7 +161,7 @@ test('a suspended download does not block the next inbox poll; proof follows val
 
 test('decryption result survives failed initial-session commit: no consumed prekey, duplicate bubble or second decrypt', async () => {
   mockSecure.delete('session_peer');
-  const text = 'handshake text'; mockRelay.pendingEnvelopes.mockResolvedValueOnce([envelope(3, text)]);
+  const text = 'handshake text'; mockRelay.pendingEnvelopes.mockResolvedValueOnce([{ ...envelope(3, text), type: 'INITIAL' }]);
   mockSave.mockRejectedValueOnce(Error('disk full'));
   await expect(messenger.pollMessages()).rejects.toThrow();
   expect(mockDelete).not.toHaveBeenCalled(); expect(mockRelay.acknowledge).not.toHaveBeenCalled();
@@ -252,7 +256,7 @@ test('manual retry of an uncertain POST allocates a fresh transfer even when the
   expect(mockProtocol.sealPhoto).toHaveBeenCalledTimes(2);
   expect((await messenger.getMessages('peer'))[0].photo?.state).toBe('queued');
   mockRelay.sendEnvelope.mockResolvedValue(undefined); messenger = launch(); await messenger.pollMessages();
-  expect(mockRelay.sendEnvelope).toHaveBeenLastCalledWith('auth', old);
+  expect(mockRelay.sendEnvelope).toHaveBeenLastCalledWith('auth', old, { photoTransferId: m.photo!.transfer });
   expect(mockSecure.get('session_peer')).toBe('start++');
 });
 
@@ -370,7 +374,7 @@ test.each(['alpha', 'zulu'])('crossed authenticated INITIAL from %s preserves bo
   mockCrypto.mockImplementation(async (op, args) => {
     if (op === 'decrypt') {
       const { tag } = JSON.parse(args.session);
-      if (args.content !== 'on-' + tag) throw Error('cannot decrypt on this branch');
+      if (args.content !== 'on-' + tag) return null;
       return { session: branch(tag), text: tag, fingerprint: 'fp' };
     }
     if (op === 'respond') return { session: inbound, text: 'crossed', fingerprint: 'fp', usedOneTimePreKeyId: 2 };
@@ -390,7 +394,7 @@ test('crossed INITIAL authenticated by a different identity neither replaces a s
   mockSecure.set('session_peer', primary);
   const base = mockCrypto.getMockImplementation()!;
   mockCrypto.mockImplementation(async (op, args) => {
-    if (op === 'decrypt') throw Error('wrong session');
+    if (op === 'decrypt') return null;
     if (op === 'respond') return { session: JSON.stringify({ v: 1, type: 'session', remoteIdentityKey: 'different' }),
       fingerprint: 'untrusted', usedOneTimePreKeyId: 2, text: 'untrusted' };
     return base(op, args);
@@ -417,6 +421,57 @@ test('a newer descriptor on cold launch does not discard the durable, unacknowle
   expect(mockApi.ackPhoto.mock.calls).toEqual([['auth', d.transfer, d.proof]]);
   expect(await messenger.getPhotoData('peer', d.id)).toBe(jpeg);
   expect((await messenger.getMessages('peer'))[0].photo?.state).toBe('delivered');
+});
+
+// Stop immediately after persisting the mismatch, before cancellation can touch the jobs.
+async function restartAfterMismatch() {
+  const comparison = await messenger.compareIdentity('peer');
+  const persist = mockWrite.getMockImplementation()!;
+  mockWrite.mockImplementationOnce(async (name, value) => {
+    expect(name).toBe('contacts');
+    expect(value).toEqual([expect.objectContaining({ fingerprint: 'fp', trustRequired: true })]);
+    await persist(name, value);
+    throw Error('process stopped');
+  });
+  await expect(messenger.cancelIdentity(comparison)).rejects.toThrow('process stopped');
+  messenger = launch(); // the session and relay still agree on peer-key
+  mockApi.uploadPhoto.mockClear(); mockRelay.sendEnvelope.mockClear(); mockProtocol.sealPhoto.mockClear();
+}
+
+test.each([
+  ['upload', 'poll'], ['post', 'poll'], ['upload', 'manual retry'], ['post', 'manual retry'],
+])('recorded mismatch stops a cold %s on %s', async (phase, action) => {
+  const endpoint = phase === 'upload' ? mockApi.uploadPhoto : mockRelay.sendEnvelope;
+  endpoint.mockRejectedValueOnce(action === 'poll' ? Error('offline') : new mockRelay.ApiError(403, 'denied'));
+  await expect(messenger.sendPhoto('peer', jpeg)).rejects.toThrow();
+  const [row] = await messenger.getMessages('peer');
+  await restartAfterMismatch();
+
+  if (action === 'poll') await messenger.pollMessages();
+  else await expect(messenger.retryMessage('peer', row.id)).rejects.toThrow(/retry/i);
+  expect(mockApi.uploadPhoto).not.toHaveBeenCalled();
+  expect(mockRelay.sendEnvelope).not.toHaveBeenCalled();
+  expect(mockProtocol.sealPhoto).not.toHaveBeenCalled();
+  expect((await messenger.getMessages('peer'))[0]).toMatchObject({ id: row.id, photo: { state: 'cancelled' } });
+});
+
+test('recorded mismatch stops a cold superseded POST even with no outgoing job', async () => {
+  mockRelay.sendEnvelope.mockRejectedValueOnce(Error('offline'));
+  await expect(messenger.sendPhoto('peer', jpeg)).rejects.toThrow();
+  const [row] = await messenger.getMessages('peer');
+  await messenger.retryPhoto('peer', row.id);
+  const transfer = (await messenger.getMessages('peer'))[0].photo!.transfer;
+  mockApi.photoStatus.mockImplementation(async (_token, id) => id === transfer
+    ? { ...queued, state: 'DELIVERED', receipt: 'proof-' + transfer } : queued);
+  mockRelay.sendEnvelope.mockRejectedValueOnce(Error('offline'));
+  messenger = launch(); await messenger.pollMessages();
+  expect(mockDisk.get('photo_jobs_4_self')).toMatchObject({ out: [], pendingPosts: [{ transfer: row.photo!.transfer }] });
+
+  await restartAfterMismatch();
+  await messenger.pollMessages();
+  expect(mockRelay.sendEnvelope).not.toHaveBeenCalled();
+  expect(mockApi.uploadPhoto).not.toHaveBeenCalled();
+  expect(mockDisk.get('photo_jobs_4_self')).toMatchObject({ pendingPosts: [] });
 });
 
 test.each(['upload', 'post'] as const)('a restarted %s job stops on identity change; no stale automatic or manual resend', async phase => {
@@ -461,7 +516,7 @@ test.each(['upload', 'commit', 'post', 'superseded'] as const)('legacy %s work w
   expect(mockDisk.get(key)).toEqual({ incoming: [], out: [], pendingPosts: [] });
 });
 
-test('held literal text survives restart and rebuild; an old uncertain photo POST does not follow it', async () => {
+test('held literal text survives restart; neither old text nor uncertain photo POST follows a new key', async () => {
   mockRelay.sendEnvelope.mockRejectedValueOnce(Error('offline'));
   await expect(messenger.sendPhoto('peer', jpeg)).rejects.toThrow();
   mockRelay.sendEnvelope.mockRejectedValueOnce(new mockRelay.ApiError(423, 'moving', { code: mockRelay.TRANSFER_IN_PROGRESS }));
@@ -469,19 +524,23 @@ test('held literal text survives restart and rebuild; an old uncertain photo POS
   expect((await messenger.getMessages('peer')).at(-1)).toMatchObject({ pending: true });
   messenger = launch();
   const base = mockCrypto.getMockImplementation()!;
-  mockCrypto.mockImplementation((op, args) => op === 'initiate' ? { type: 'INITIAL', content: 'fresh text',
+  mockCrypto.mockImplementation((op, args) => op === 'sessionPeer' && args.session === 'fresh session'
+    ? { remoteIdentityKey: 'new-key', fingerprint: 'new-fp' } : op === 'ownFingerprint' ? 'self-fp' : op === 'initiate' ? { type: 'INITIAL', content: 'fresh text',
     session: 'fresh session', fingerprint: 'new-fp', remoteIdentityKey: 'new-key' } : base(op, args));
   mockRelay.fetchBundle.mockResolvedValue({ identityKey: 'new-key' });
   mockRelay.sendEnvelope.mockClear().mockRejectedValueOnce(new mockRelay.ApiError(409, 'moved', { code: mockRelay.IDENTITY_CHANGED }));
   await messenger.pollMessages();
+  expect(mockRelay.sendEnvelope.mock.calls.map(([, e]) => e.recipientIdentityKey)).toEqual(['peer-key']);
+  expect(mockCrypto).not.toHaveBeenCalledWith('initiate', expect.anything());
+  await messenger.confirmIdentity(await messenger.compareIdentity('peer'));
   expect(mockRelay.sendEnvelope.mock.calls.map(([, e]) => [e.recipientIdentityKey, e.content])).toEqual([
-    ['peer-key', 'ct-start++'], ['new-key', 'fresh text'],
+    ['peer-key', 'ct-start+'], ['new-key', 'fresh text'],
   ]);
   expect(mockCrypto).toHaveBeenCalledWith('initiate', expect.objectContaining({ text: 'escaped:control:literal' }));
   const rows = await messenger.getMessages('peer');
   expect(rows.map(m => m.kind ?? m.text)).toEqual(['Photo', 'control:literal', 'identity-changed']);
   expect(rows[0].photo?.state).toBe('cancelled'); expect(rows[1].pending).toBeUndefined();
-  expect(mockDisk.get('outbox')).toEqual([]);
+  expect(mockDisk.get('text_outbox_v1_4_self')).toEqual([]);
 });
 
 test('an authenticated new phone invalidates a suspended download and superseded POSTs, without a second notice on replay', async () => {
@@ -495,10 +554,10 @@ test('an authenticated new phone invalidates a suspended download and superseded
   mockRelay.pendingEnvelopes.mockResolvedValueOnce([envelope(1, mockProtocol.encodePhoto(orig))]);
   await messenger.pollMessages(); await until(() => !!finish);
   mockSecure.set('crossed_peer', 'secondary'); mockSecure.set('sessionold_peer_0', 'archived');
-  mockRelay.fetchBundle.mockResolvedValue({ identityKey: 'new-key' });
+  mockRelay.pendingSenderIdentity.mockResolvedValue({ identityKey: 'new-key' });
   const base = mockCrypto.getMockImplementation()!;
   mockCrypto.mockImplementation((op, args) => {
-    if (op === 'decrypt') throw Error('wrong branch');
+    if (op === 'decrypt') return null;
     if (op === 'respond') return { fingerprint: 'new-fp', session: 'new-session', text: 'new phone' };
     return base(op, args);
   });
@@ -524,9 +583,10 @@ test('flushing held texts leaves the durable queue intact while the first POST i
   let release!: () => void;
   mockRelay.sendEnvelope.mockImplementationOnce(() => new Promise<void>(r => { release = r; }));
   messenger = launch(); const flushing = messenger.pollMessages(); await until(() => !!release);
-  try { expect(mockDisk.get('outbox')).toEqual(['first', 'second'].map(text => expect.objectContaining({ text }))); }
+  try { expect(mockDisk.get('text_outbox_v1_4_self')).toEqual(['ct-start', 'ct-start+'].map(content =>
+    expect.objectContaining({ envelope: expect.objectContaining({ content }) }))); }
   finally { release(); await flushing; }
-  expect(mockDisk.get('outbox')).toEqual([]);
+  expect(mockDisk.get('text_outbox_v1_4_self')).toEqual([]);
 });
 
 test('a stale secondary session cannot roll back a contact pin or resurrect photo jobs', async () => {
@@ -534,7 +594,7 @@ test('a stale secondary session cannot roll back a contact pin or resurrect phot
   mockSecure.set('session_peer', 'new-session'); mockSecure.set('crossed_peer', 'old-session');
   const base = mockCrypto.getMockImplementation()!;
   mockCrypto.mockImplementation((op, args) => {
-    if (op === 'decrypt' && args.session === 'new-session') throw Error('wrong branch');
+    if (op === 'decrypt' && args.session === 'new-session') return null;
     return base(op, args);
   });
   mockRelay.pendingEnvelopes.mockResolvedValueOnce([envelope(1, mockProtocol.encodePhoto(descriptor()))]);
@@ -551,7 +611,7 @@ test('temporary transfer lock on a descriptor keeps the exact pinned POST for a 
   const request = mockRelay.sendEnvelope.mock.calls[0][1];
   expect(request.recipientIdentityKey).toBe('peer-key');
   messenger = launch(); await messenger.pollMessages();
-  expect(mockRelay.sendEnvelope).toHaveBeenLastCalledWith('auth', request);
+  expect(mockRelay.sendEnvelope).toHaveBeenLastCalledWith('auth', request, { photoTransferId: mockApi.uploadPhoto.mock.calls[0][2] });
   expect(mockApi.uploadPhoto).toHaveBeenCalledTimes(1);
   expect((await messenger.getMessages('peer')).map(m => m.photo?.state)).toEqual(['queued']);
 });
@@ -564,4 +624,105 @@ test('if the session is lost between upload and descriptor preparation, do not e
   expect(mockCrypto.mock.calls.filter(([op]) => op === 'initiate')).toHaveLength(0);
   expect(mockRelay.sendEnvelope).not.toHaveBeenCalled();
   expect((await messenger.getMessages('peer')).map(m => m.kind ?? m.photo?.state)).toEqual(['cancelled', 'identity-changed']);
+});
+describe('photo delivery denied', () => {
+  const denied = () => new mockRelay.ApiError(403, 'Forbidden');
+  const guidance = /ask .*allow .*profile/i;
+
+  async function restartAndPoll() {
+    messenger = launch();
+    await messenger.pollMessages();
+  }
+
+  async function rejectDescriptor(error: Error) {
+    mockRelay.sendEnvelope.mockRejectedValueOnce(error);
+    const feedback = error instanceof mockRelay.ApiError ? guidance : /could not send photo/i;
+    await expect(messenger.sendPhoto('peer', jpeg)).rejects.toThrow(feedback);
+    const [photo] = await messenger.getMessages('peer');
+    return photo;
+  }
+
+  test('a denied blob upload spends no chain position and waits for an explicit retry after regrant', async () => {
+    mockSecure.delete('session_peer');
+    mockApi.uploadPhoto.mockRejectedValueOnce(denied());
+    await expect(messenger.sendPhoto('peer', jpeg)).rejects.toThrow(guidance);
+    const [photo] = await messenger.getMessages('peer'); expect(photo.photo?.state).toBe('permissionRequired');
+    await restartAndPoll(); expect(mockApi.uploadPhoto).toHaveBeenCalledTimes(1);
+    expect(mockRelay.sendEnvelope).not.toHaveBeenCalled(); expect(mockSecure.has('session_peer')).toBe(false);
+    await messenger.retryPhoto('peer', photo.id);
+    expect(mockRelay.sendEnvelope.mock.calls[0][1].type).toBe('INITIAL');
+    expect((await messenger.getMessages('peer'))[0].photo?.state).toBe('queued');
+  });
+
+  test('retry reuses the denied RATCHET envelope even after an independent send advances the session', async () => {
+    const photo = await rejectDescriptor(denied());
+    const envelope = mockRelay.sendEnvelope.mock.calls[0][1];
+    expect(envelope).toMatchObject({ type: 'RATCHET', recipientIdentityKey: 'peer-key' });
+    messenger = launch(); await messenger.sendText('peer', 'after regrant');
+    expect(mockSecure.get('session_peer')).toBe('start++');
+    await messenger.retryPhoto('peer', photo.id);
+    expect(mockRelay.sendEnvelope).toHaveBeenNthCalledWith(3, 'auth', envelope, { photoTransferId: photo.photo!.transfer });
+    expect(mockCrypto.mock.calls.filter(([op]) => op === 'encrypt' || op === 'initiate')).toHaveLength(2);
+    expect(mockApi.uploadPhoto).toHaveBeenCalledTimes(1);
+    expect(mockSecure.get('session_peer')).toBe('start++');
+  });
+
+  test('an expired blocked blob is replaced, not posted, on explicit retry after regrant', async () => {
+    const photo = await rejectDescriptor(denied());
+    mockApi.photoStatus.mockResolvedValue({ ...queued, state: 'EXPIRED' });
+    await messenger.sendText('peer', 'after regrant'); await messenger.retryPhoto('peer', photo.id);
+    const [retried] = await messenger.getMessages('peer');
+    expect(retried.id).toBe(photo.id); expect(retried.photo?.transfer).not.toBe(photo.photo?.transfer);
+    expect(mockApi.uploadPhoto).toHaveBeenCalledTimes(2); expect(mockSecure.get('session_peer')).toBe('start+++');
+    await restartAndPoll(); expect(mockRelay.sendEnvelope).toHaveBeenCalledTimes(3);
+  });
+
+  test('403 stops a superseded, uncertain envelope retry without deleting or rewinding the current session', async () => {
+    const photo = await rejectDescriptor(Error('lost response'));
+    await messenger.retryPhoto('peer', photo.id);
+    mockRelay.sendEnvelope.mockRejectedValueOnce(denied());
+    await restartAndPoll();
+    expect(mockRelay.sendEnvelope).toHaveBeenCalledTimes(3);
+    await restartAndPoll(); expect(mockRelay.sendEnvelope).toHaveBeenCalledTimes(3);
+    await messenger.sendText('peer', 'after'); expect(mockSecure.get('session_peer')).toBe('start+++');
+  });
+
+  test('if the failed bubble write is lost, polling restores a retryable bubble without another POST', async () => {
+    const row = await rejectDescriptor(denied());
+    // Cold-launch snapshot between the durable pause and the subsequent chat-file write.
+    mockDisk.set('chat_peer', [{ ...row, photo: { ...row.photo, state: 'uploading' } }]);
+    await restartAndPoll();
+    expect((await messenger.getMessages('peer'))[0].photo?.state).toBe('permissionRequired');
+    expect(mockRelay.sendEnvelope).toHaveBeenCalledTimes(1);
+  });
+
+  test('a paused POST reconciles a late receipt for an earlier uncertain acceptance, never an unverified one', async () => {
+    const row = await rejectDescriptor(Error('response lost'));
+    mockRelay.sendEnvelope.mockRejectedValueOnce(denied());
+    await restartAndPoll();
+    mockApi.photoStatus.mockResolvedValue({ ...queued, state: 'DELIVERED', receipt: 'wrong' });
+    await restartAndPoll();
+    expect((await messenger.getMessages('peer'))[0].photo?.state).toBe('permissionRequired');
+    mockApi.photoStatus.mockResolvedValue({ ...queued, state: 'DELIVERED', receipt: 'proof-' + row.photo!.transfer });
+    await restartAndPoll();
+    expect((await messenger.getMessages('peer'))[0].photo?.state).toBe('delivered');
+    expect(mockRelay.sendEnvelope).toHaveBeenCalledTimes(2);
+  });
+
+  test('a late proof for the superseded photo must not schedule its denied replacement for replay', async () => {
+    const first = await rejectDescriptor(Error('response lost'));
+    mockRelay.sendEnvelope.mockRejectedValueOnce(denied()); await expect(messenger.retryPhoto('peer', first.id)).rejects.toThrow(guidance);
+    mockApi.photoStatus.mockImplementation(async (_token, transfer) => transfer === first.photo?.transfer
+      ? { ...queued, state: 'DELIVERED', receipt: 'proof-' + first.photo!.transfer } : queued);
+    messenger = launch(); await messenger.retryPhoto('peer', first.id);
+    expect((await messenger.getMessages('peer'))[0].photo?.state).toBe('delivered');
+    mockRelay.sendEnvelope.mockClear(); await messenger.pollMessages(); expect(mockRelay.sendEnvelope).not.toHaveBeenCalled();
+  });
+
+  test('a 403 fetching a photo prekey explains how to request delivery without uploading anything', async () => {
+    mockSecure.delete('session_peer');
+    mockRelay.fetchBundle.mockRejectedValueOnce(denied());
+    await expect(messenger.sendPhoto('peer', jpeg)).rejects.toThrow(guidance);
+    expect(mockApi.uploadPhoto).not.toHaveBeenCalled(); expect(mockRelay.sendEnvelope).not.toHaveBeenCalled();
+  });
 });

@@ -9,6 +9,7 @@ import { call } from '../src/crypto/engine';
 
 jest.mock('../src/service/PhotoApi', () => ({ enablePhotos: jest.fn() }));
 jest.mock('../src/service/PhotoProtocol', () => ({
+  newPhotoId: () => require('node:crypto').randomUUID(),
   decodePhoto: () => null,
   escapePhotoText: (text: string) => text,
   unescapePhotoText: (text: string) => text,
@@ -40,6 +41,7 @@ jest.mock('../src/service/api', () => {
     hasCode: actual.hasCode,
     IDENTITY_CHANGED: actual.IDENTITY_CHANGED,
     TRANSFER_IN_PROGRESS: actual.TRANSFER_IN_PROGRESS,
+    textReplaySupported: async () => true, RETRY_WINDOW_SECONDS: actual.RETRY_WINDOW_SECONDS,
     fetchBundle: jest.fn(),
     lookupUsername: jest.fn(),
     pendingEnvelopes: jest.fn(),
@@ -48,7 +50,7 @@ jest.mock('../src/service/api', () => {
   };
 });
 jest.mock('../src/service/StoreKeys', () => ({ getValue: jest.fn(), saveValue: jest.fn(), deleteValue: jest.fn() }));
-jest.mock('../src/service/config', () => ({ DEVICE_ID: 1 }));
+jest.mock('../src/service/config', () => ({ DEVICE_ID: 1, getApiUrl: () => 'fixture' }));
 
 const localValues = (Local as unknown as { __values: Map<string, unknown> }).__values;
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -81,6 +83,7 @@ beforeEach(() => {
   jest.mocked(api.acknowledge).mockResolvedValue({} as never);
   jest.mocked(call).mockImplementation((async (op: string, args: { text?: string }) => {
     if (op === 'authToken') return 'auth';
+    if (op === 'sessionPeer') return { remoteIdentityKey: 'peer-key', fingerprint: 'fp' };
     if (op === 'inspect') return { initial: false };
     if (op === 'decrypt') return { session: 'session-main', text: 'hello', fingerprint: 'fp' };
     if (op === 'encrypt') {
@@ -154,6 +157,13 @@ test('pollMessages decodes inbound reply and populates empty contact preview eve
   const contact = (await Messenger.getContacts()).find((c) => c.userId === 'peer');
   expect(contact?.lastMessage).toBe('Decoded reply text');
   expect(contact?.updatedAt).toBe(future);
+});
+
+test('a rejected contact write cannot report a successful rename', async () => {
+  const original = await Messenger.startChat('bob123');
+  jest.mocked(Local.write).mockRejectedValueOnce(new Error('storage unavailable'));
+  await expect(Messenger.renameContact('peer', 'New alias')).rejects.toThrow('storage unavailable');
+  expect(await Messenger.getContacts()).toContainEqual(original);
 });
 
 test('deleteMessage removes a text message and recomputes contact lastMessage', async () => {

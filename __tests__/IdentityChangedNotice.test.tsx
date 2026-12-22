@@ -36,6 +36,6 @@ it.each<ThemeMode>(['light', 'dark'])('uses the %s palette for its text', (mode)
   );
   fireEvent.press(screen.getByLabelText(/Show safety number/));
 
-  expect(colorOf('Ada moved to a new phone')).toBe(palettes[mode].onSurface);
-  expect(colorOf('Older messages stay on the old phone')).toBe(palettes[mode].tertiaryText);
+  expect(colorOf('Ada’s security code changed')).toBe(palettes[mode].onSurface);
+  expect(colorOf('Viewing this number does not verify the contact')).toBe(palettes[mode].tertiaryText);
 });

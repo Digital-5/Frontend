@@ -1,3 +1,4 @@
+import '../test/chatHost';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import AppShell from '../src/views/AppShell';
 import * as Messenger from '../src/service/Messenger';
@@ -7,57 +8,21 @@ import { loadThemePreference } from '../src/service/config';
 import { palettes } from '../src/theme/lucidColors';
 import { formatMessageTime } from '../src/views/messageMeta';
 
-// This project runs Jest in Node: replace native host views, not chat UI or hooks.
-jest.mock('react-native', () => {
-  const React = require('react');
-  return {
-    View: 'View', Text: 'Text', Image: 'Image', TextInput: 'TextInput', ActivityIndicator: 'ActivityIndicator',
-    KeyboardAvoidingView: 'View', Modal: () => null, TouchableOpacity: 'TouchableOpacity', Pressable: 'Pressable',
-    FlatList: ({ data, renderItem }: any) => React.createElement('View', {}, data.map((item: any) =>
-      React.createElement(React.Fragment, { key: item.id }, renderItem({ item })))),
-    StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s }, Platform: { OS: 'android' },
-    Keyboard: { addListener: () => ({ remove() {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) },
-    AppState: { addEventListener: () => ({ remove() {} }) }, Alert: { alert: jest.fn() }, useColorScheme: () => 'dark',
-    Animated: {
-      View: 'View',
-      Value: class { setValue() {} interpolate() { return 0; } stopAnimation() {} },
-      spring: () => ({ start: () => {}, stop: () => {} }),
-    },
-    PanResponder: { create: () => ({ panHandlers: {} }) },
-  };
-});
-jest.mock('expo-blur', () => ({ BlurView: 'View' }));
-jest.mock('expo-status-bar', () => ({ StatusBar: () => null }));
-jest.mock('expo-system-ui', () => ({ setBackgroundColorAsync: async () => {} }));
-jest.mock('react-native-svg', () => ({ __esModule: true, default: 'Svg', Path: 'Path' }));
-jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
-jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
-jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0 }) }));
 jest.mock('../src/components', () => ({ Icon: 'Icon',
   IdentityChangedNotice: ({ name, fingerprint }: any) => require('react').createElement('Text', {}, `${name}: ${fingerprint}`),
   SafetyNumber: () => null,
   ChatHeader: ({ onBack }: any) =>
   require('react').createElement('Text', { onPress: onBack }, 'Back') }));
-jest.mock('../assets/profile.jpeg', () => 1);
 jest.mock('../src/views/ChatOverview', () => ({ __esModule: true, default: ({ chats, onChatPress }: any) =>
   require('react').createElement('Text', { onPress: () => onChatPress(chats[0]) }, 'Open chat') }));
-jest.mock('../src/views/SignupView', () => () => null);
 jest.mock('../src/views/SettingsView', () => () => null);
-jest.mock('../src/views/ProfileView', () => () => null);
-jest.mock('../src/views/TransferSendView', () => () => null);
-jest.mock('../src/views/TransferReceiveView', () => () => null);
 jest.mock('../src/service/config', () => ({ loadApiUrl: async () => {}, loadThemePreference: jest.fn(), POLL_INTERVAL_MS: 60000 }));
-jest.mock('../src/service/Notifications', () => ({ pushAvailable: false }));
 jest.mock('../src/service/Messenger', () => ({
-  getAccount: async () => ({ userId: 'me' }), getContacts: async () => [{ userId: 'peer', name: 'Friend' }],
+  resumeAccountErasure: jest.fn(), getAccount: jest.fn(), getContacts: jest.fn(),
   getProfile: async () => ({ displayName: '', status: '' }), getOwnSafetyNumber: async () => '11111 22222',
-  pollMessages: async () => 0, replenishPreKeys: async () => {}, markRead: async () => {}, subscribe: jest.fn(),
+  pollMessages: jest.fn(), replenishPreKeys: async () => {}, markRead: async () => {}, subscribe: jest.fn(),
   getMessages: jest.fn(), sendPhoto: jest.fn(), getPhotoData: jest.fn(), retryMessage: jest.fn(), sendText: jest.fn(),
 }));
-jest.mock('../src/views/photoPicker', () => ({ pickChatPhoto: jest.fn(), PhotoAccessError: class extends Error {} }));
-
-// Match the React Native preset while keeping the project’s Node Jest environment.
-Object.assign(globalThis, { IS_REACT_NATIVE_TEST_ENVIRONMENT: true });
 
 let notify: () => void;
 const choose = () => screen.getByLabelText('Choose a photo');
@@ -69,8 +34,43 @@ async function openChat() {
 beforeEach(() => {
   jest.resetAllMocks();
   jest.mocked(loadThemePreference).mockResolvedValue('dark');
+  jest.mocked(Messenger.resumeAccountErasure).mockResolvedValue(undefined);
+  jest.mocked(Messenger.getAccount).mockResolvedValue({ userId: 'me', username: 'self' });
+  jest.mocked(Messenger.getContacts).mockResolvedValue([{ userId: 'peer', name: 'Friend', updatedAt: 0, lastMessage: '', unread: 0 }]);
+  jest.mocked(Messenger.pollMessages).mockResolvedValue(0);
   jest.mocked(Messenger.subscribe).mockImplementation(listener => { notify = listener; return () => {}; });
   jest.mocked(Messenger.getMessages).mockResolvedValue([]);
+});
+
+test('startup does not read chats or poll while account cleanup is incomplete', async () => {
+  jest.mocked(Messenger.resumeAccountErasure).mockRejectedValueOnce(new Error('storage unavailable'));
+  render(<AppShell />);
+  const retry = await screen.findByText('Retry cleanup');
+  expect(Messenger.getAccount).not.toHaveBeenCalled();
+  expect(Messenger.getContacts).not.toHaveBeenCalled();
+  expect(Messenger.pollMessages).not.toHaveBeenCalled();
+  jest.mocked(Messenger.getAccount).mockResolvedValue(null);
+  await tap(retry);
+  expect(Messenger.resumeAccountErasure).toHaveBeenCalledTimes(2);
+  expect(Messenger.getAccount).toHaveBeenCalledTimes(1);
+  expect(Messenger.getContacts).not.toHaveBeenCalled();
+  expect(Messenger.pollMessages).not.toHaveBeenCalled();
+});
+
+test('web startup keeps signed-out settings accessible without trying native key storage', async () => {
+  const original = Platform.OS;
+  Platform.OS = 'web';
+  try {
+    render(<AppShell />);
+    expect(await screen.findByLabelText('Settings')).toBeTruthy();
+    expect(screen.getByText(/use the mobile app/i)).toBeTruthy();
+    expect(screen.getByPlaceholderText('Username')).toBeDisabled();
+    expect(screen.queryByText(/move from my old phone/i)).toBeNull();
+    expect(Messenger.resumeAccountErasure).not.toHaveBeenCalled();
+    expect(Messenger.getAccount).not.toHaveBeenCalled();
+  } finally {
+    Platform.OS = original;
+  }
 });
 
 test('gallery sends the compressed JPEG once to the open peer, without the text draft', async () => {
@@ -135,11 +135,12 @@ test.each(['light', 'dark'] as const)('photo bubbles use the chat bubble colors 
 });
 
 test.each([
-  ['uploading', 'sending', 'time-outline', ''], ['queued', 'sending', 'time-outline', ''],
-  ['delivered', 'sent', 'checkmark', ''],
+  ['uploading', 'sending', 'time-outline', ''], ['queued', 'Sent to server', 'time-outline', ''],
+  ['waiting', 'sending', 'time-outline', ''],
+  ['delivered', 'Saved on recipient’s device', 'checkmark', ''],
   ['failed', 'failed', 'alert-circle', '(not sent – tap to retry)'],
-  ['expired', 'failed', 'alert-circle', '(not sent – tap to retry)'],
-  ['cancelled', 'failed', 'alert-circle', '(not sent)'],
+  ['expired', 'Delivery unconfirmed', 'alert-circle', '(delivery unconfirmed – tap to retry)'],
+  ['cancelled', 'Transfer stopped', 'alert-circle', '(not sent)'],
 ] as const)('a sent %s photo shows the time and the %s icon like a text', async (state, status, iconName, hint) => {
   jest.mocked(Messenger.getMessages).mockResolvedValue([message(state)]);
   jest.mocked(Messenger.getPhotoData).mockResolvedValue('/9j/');
@@ -168,7 +169,7 @@ test('an open recipient chat updates from waiting to image, showing only the tim
   expect(screen.getByLabelText('Received photo').props.source.uri).toBe('data:image/jpeg;base64,/9j/');
   expect(screen.queryByText('Waiting for photo')).toBeNull();
   for (const label of oldLabels) expect(screen.queryByText(label)).toBeNull();
-  expect(screen.getByLabelText(`Received photo, ${time}`)).toBeTruthy();
+  expect(screen.getByLabelText(`Received photo, ${time}, Saved on this device`)).toBeTruthy();
   expect(icon('checkmark')).toBe(false);
   expect(screen.queryByHintText('Double tap to retry sending')).toBeNull();
 });
@@ -183,17 +184,19 @@ test('stale subscription snapshots cannot roll a delivered message back to queue
   await act(async () => finish([message('queued')]));
   expect(icon('checkmark')).toBe(true);
   expect(icon('time-outline')).toBe(false);
+  expect(screen.getByLabelText(`Sent photo, ${time}, Saved on recipient’s device`)).toBeTruthy();
+  expect(screen.queryByLabelText(`Sent photo, ${time}, Sent to server`)).toBeNull();
 });
 
 test('web also reports send errors (React Native Web Alert is a no-op)', async () => {
   const original = Platform.OS;
   const alert = jest.fn();
+  await openChat();
   Platform.OS = 'web';
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { alert } });
   try {
     jest.mocked(pickChatPhoto).mockResolvedValue('/9j/');
     jest.mocked(Messenger.sendPhoto).mockRejectedValue(new Error('private/path.jpg'));
-    await openChat();
     await tap(choose());
     expect(alert).toHaveBeenCalledWith(expect.stringMatching(/could not send/i));
     expect(alert.mock.calls.flat().join(' ')).not.toContain('private/path.jpg');
@@ -213,12 +216,46 @@ test('the safety notice and stopped photo render as distinct rows; the old photo
   expect(screen.getByText('(not sent)')).toBeTruthy();
   expect(screen.queryByHintText('Double tap to retry sending')).toBeNull();
 });
+
+test('reopening a held draft restores the composer without offering send or retry', async () => {
+  jest.mocked(Messenger.getMessages).mockResolvedValue([{ id: 'held', text: 'held draft', isSent: true, timestamp: 1, held: true }]);
+  await openChat();
+  expect(screen.getByDisplayValue('held draft')).toBeTruthy();
+  expect(screen.getByLabelText(`held draft, ${time}, Not sent — awaiting verification`)).toBeTruthy();
+  expect(icon('checkmark')).toBe(false);
+  expect(screen.queryByHintText('Double tap to retry sending')).toBeNull();
+  await tap(screen.getByLabelText('Send message'));
+  expect(Messenger.sendText).not.toHaveBeenCalled();
+});
+
+test('a full inbox shows a specific manual retry action', async () => {
+  jest.mocked(Messenger.getMessages).mockResolvedValue([{ id: 'waiting', text: 'later', isSent: true, timestamp: 1,
+    failed: true, failureReason: 'inboxFull' }]);
+  jest.mocked(Messenger.retryMessage).mockResolvedValue(undefined);
+  await openChat();
+  expect(screen.getByText(/inbox full.*tap to retry later/i)).toBeTruthy();
+  await tap(screen.getByLabelText(`later, ${time}, Inbox full, retry later`));
+  expect(Messenger.retryMessage).toHaveBeenCalledWith('peer', 'waiting');
+});
+
+test.each([
+  [{ cancelled: true }, 'Not sent — cancelled'],
+  [{ textOutcome: 'delivery uncertain' }, 'delivery uncertain'], [{ textOutcome: 'not sent' }, 'not sent'],
+] as const)('an unsent or unconfirmed text never gets a checkmark or ordinary retry: %j', async (flags, label) => {
+  jest.mocked(Messenger.getMessages).mockResolvedValue([{ id: 'draft', text: 'hello', isSent: true, timestamp: 1, ...flags }]);
+  await openChat();
+  expect(screen.getByLabelText(`hello, ${time}, ${label}`)).toBeTruthy();
+  expect(icon('checkmark')).toBe(false);
+  expect(screen.queryByHintText('Double tap to retry sending')).toBeNull();
+  expect(Messenger.retryMessage).not.toHaveBeenCalled();
+});
+
 test('a sent text bubble draws its time once; the space reserved for it has no glyphs', async () => {
   const timestamp = new Date(2026, 0, 1, 12, 34).getTime();
   jest.mocked(Messenger.getMessages).mockResolvedValue([{ id: 'text', text: 'Hi', isSent: true, timestamp }]);
   await openChat();
   // Android paints `color: 'transparent'` spans in the parent color, so any glyph in the spacer shows up.
   expect(screen.getAllByText('12:34')).toHaveLength(1);
-  const spacer = screen.getByText('Hi').props.children[2];
+  const spacer = screen.getByLabelText('Hi, 12:34, Sent to server').findByProps({ importantForAccessibility: 'no' });
   expect(spacer.props.children).toMatch(/^\s+$/);
 });

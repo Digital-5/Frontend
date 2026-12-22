@@ -1,11 +1,11 @@
-import * as Local from './LocalStore';
+import { committed, updateFile } from './ChatFiles';
 import type { PhotoDescriptor } from './PhotoProtocol';
 import type { sendEnvelope } from './api';
 
 type BoundEnvelope = Parameters<typeof sendEnvelope>[1];
 
 export type PhotoView = {
-  state: 'uploading' | 'queued' | 'expired' | 'delivered' | 'failed' | 'waiting' | 'cancelled';
+  state: 'uploading' | 'queued' | 'expired' | 'delivered' | 'failed' | 'waiting' | 'cancelled' | 'permissionRequired';
   transfer: string;
   expiresAt?: number;
 };
@@ -22,28 +22,21 @@ type Receipt = Pick<PhotoDescriptor, 'transfer' | 'proof'>;
 export type Outgoing = {
   peer: string; descriptor: PhotoDescriptor; timestamp: number; receiptHash: string; previous: Receipt[];
   phase: 'upload' | 'encrypt' | 'commit' | 'post' | 'status' | 'expired' | 'idle';
+  // Preserve the exact stage (including a committed envelope), but do not auto-send it.
+  permissionDenied?: boolean;
   recipientIdentityKey: string; session?: string; envelope?: BoundEnvelope;
 };
 export type Incoming = { peer: string; localId: string; descriptor: PhotoDescriptor; saved: boolean };
 export type Jobs = { out: Outgoing[]; incoming: Incoming[]; pendingPosts: { transfer: string; envelope: BoundEnvelope }[] };
 const empty: Jobs = { out: [], incoming: [], pendingPosts: [] };
 const jobKey = (self: string) => `photo_jobs_${scope(self)}`;
-// All updates run inside Messenger.exclusive. LocalStore publishes writes in its
-// cache *before* they reach disk: never treat a rejected index write as committed.
-const confirmed = new Map<string, Jobs>();
-export async function jobs(self: string): Promise<Jobs> {
-  if (!confirmed.has(self)) confirmed.set(self, await Local.read(jobKey(self), empty));
-  return confirmed.get(self)!;
-}
-export async function editJobs(self: string, edit: (old: Jobs) => Jobs) {
-  const next = edit(await jobs(self));
-  await Local.write(jobKey(self), next);
-  confirmed.set(self, next);
-}
+export const jobs = (self: string) => committed(jobKey(self), empty);
+export const editJobs = (self: string, edit: (old: Jobs) => Jobs) => updateFile(jobKey(self), empty, edit);
+
 export async function putOut(self: string, job: Outgoing, superseded?: Outgoing) {
   await editJobs(self, old => ({ ...old,
     out: [...old.out.filter(j => j.peer !== job.peer || j.descriptor.id !== job.descriptor.id), job],
-    pendingPosts: superseded?.phase === 'post' && superseded.envelope ? [...old.pendingPosts,
+    pendingPosts: superseded?.phase === 'post' && !superseded.permissionDenied && superseded.envelope ? [...old.pendingPosts,
       { transfer: superseded.descriptor.transfer, envelope: superseded.envelope }] : old.pendingPosts,
   }));
 }

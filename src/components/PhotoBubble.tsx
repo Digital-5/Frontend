@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Alert, Image, Platform, Pressable, StyleSheet, Text } from 'react-native';
 import type { ChatMessage } from '../service/Messenger';
 import { themedStyles } from '../theme/useTheme';
+import { DeliveryDeniedError, DELIVERY_DENIED_HINT } from '../service/DeliveryDenied';
 import { canRetry, failureHint, messageAccessibilityLabel, sendStatus } from '../views/messageMeta';
 import { MessageMeta } from './MessageMeta';
 
@@ -45,9 +46,9 @@ export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPres
     retrying.current = true;
     try {
       await onRetry(peer, id);
-    } catch {
+    } catch (error) {
       if (mounted.current) {
-        const text = 'Could not retry this photo. Try again or choose another photo.';
+        const text = error instanceof DeliveryDeniedError ? DELIVERY_DENIED_HINT : 'Could not retry this photo. Try again or choose another photo.';
         if (Platform.OS === 'web') window.alert(text);
         else Alert.alert('Photo', text);
       }
@@ -71,13 +72,15 @@ export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPres
     <Pressable disabled={!retryable && !canOpen && !onLongPress} onPress={retryable || canOpen ? handlePress : undefined} onLongPress={onLongPress} accessible
       accessibilityRole={retryable || canOpen ? 'button' : undefined}
       accessibilityLabel={messageAccessibilityLabel(message)}
-      accessibilityHint={retryable ? 'Double tap to retry sending' : (canOpen ? 'Double tap to view photo' : undefined)}
+      accessibilityHint={state === 'permissionRequired' ? DELIVERY_DENIED_HINT :
+        retryable ? 'Double tap to retry sending' : canOpen ? 'Double tap to view photo' : undefined}
       needsOffscreenAlphaCompositing={status === 'sending'}
       style={[styles.bubble, isSent ? styles.sent : styles.received,
         status === 'failed' && styles.failed, status === 'sending' && styles.pending]}>
       {uri ? <Image accessible accessibilityLabel={label}
         style={styles.image} source={{ uri }} resizeMode="contain" onError={() => setRawBase64(null)} />
         : <Text style={textStyle} accessibilityLiveRegion="polite">{placeholder}</Text>}
+      {state === 'permissionRequired' && <Text style={textStyle}>{DELIVERY_DENIED_HINT}</Text>}
       {hint ? <Text style={textStyle} accessibilityLiveRegion="polite">{hint}</Text> : null}
       <MessageMeta timestamp={message.timestamp} status={status} color={textStyle.color}
         style={isSent ? styles.sentMeta : styles.receivedMeta} />

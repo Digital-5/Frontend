@@ -16,6 +16,7 @@ import {
 import { palettes, type ThemeMode } from '../src/theme/lucidColors';
 import { ThemeContext } from '../src/theme/useTheme';
 import type { ChatMessage } from '../src/service/Messenger';
+import { chatProps } from '../test/chatProps';
 
 const mockScrollToIndex = jest.fn();
 const mockScrollToOffset = jest.fn();
@@ -73,7 +74,10 @@ jest.mock('react-native', () => {
       absoluteFillObject: {},
       hairlineWidth: 1,
     },
-    Platform: { OS: 'ios' },
+    Platform: {
+      OS: 'ios',
+      select: (options: Record<string, unknown>) => options.ios ?? options.default,
+    },
     Keyboard: { addListener: () => ({ remove() {} }) },
     Alert: { alert: jest.fn() },
     useColorScheme: () => 'dark',
@@ -104,6 +108,8 @@ jest.mock('../src/components', () => ({
 }));
 jest.mock('../src/components/PhotoAction', () => ({ PhotoAction: () => null }));
 jest.mock('../src/views/photoPicker', () => ({ PhotoAccessError: class extends Error {} }));
+jest.mock('../src/service/config', () => ({ getApiUrl: () => 'fixture' }));
+jest.mock('../src/service/photoActions', () => ({ savePhotoToLibrary: jest.fn(), sharePhoto: jest.fn() }));
 jest.mock('../assets/profile.jpeg', () => 1);
 
 Object.assign(globalThis, { IS_REACT_NATIVE_TEST_ENVIRONMENT: true });
@@ -140,6 +146,7 @@ function buildChatElement(
     element: (
       <ThemeContext.Provider value={mode}>
         <ChatView
+          {...chatProps}
           chatPartnerName="Alice"
           messages={messages}
           loadingMessages={false}

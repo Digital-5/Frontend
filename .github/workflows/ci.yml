@@ -23,11 +23,15 @@ jobs:
           path: Frontend
           persist-credentials: false
 
+      - name: Check the headless journey verdict
+        working-directory: Frontend
+        run: python3 -B -m unittest discover -s scripts/e2e -p test_gate.py
+
       - name: Checkout SignalProtocolReactLib
         uses: actions/checkout@v4
         with:
           repository: Digital-5/SignalProtocolReactLib
-          ref: main
+          ref: e24154517eb678297cc64abd29dd9480cc79b69a
           path: SignalProtocolReactLib
           persist-credentials: false
 
@@ -51,6 +55,10 @@ jobs:
         working-directory: Frontend
         run: npm ci
 
+      - name: Run Android journey guards (host only)
+        working-directory: Frontend
+        run: python3 -B -m unittest discover -s scripts/e2e/android -p test_guards.py
+
       - name: Lint
         working-directory: Frontend
         run: npm run lint
@@ -58,3 +66,7 @@ jobs:
       - name: Tests
         working-directory: Frontend
         run: npm test -- --watch=false
+
+      - name: Offline delivery with the real ratchet
+        working-directory: Frontend
+        run: node --test scripts/test-*.mjs

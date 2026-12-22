@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import { StyleSheet } from 'react-native';
+import InboxProtection from '../src/components/InboxProtection';
 import SettingsView from '../src/views/SettingsView';
 import type { ThemePreference } from '../src/theme/lucidColors';
 import { ThemeContext } from '../src/theme/useTheme';
@@ -25,6 +26,7 @@ jest.mock('react-native', () => ({
     },
   },
   useColorScheme: () => 'dark',
+  useWindowDimensions: () => ({ width: 320, height: 640, scale: 2, fontScale: 2 }),
 }));
 jest.mock('react-native-safe-area-context', () => ({
   useSafeAreaInsets: () => ({ top: 24, bottom: 24, left: 0, right: 0 }),
@@ -60,6 +62,23 @@ const THEME_LABELS: Record<ThemePreference, string> = {
   dark: 'Dark',
 };
 
+test('large inbox actions use the first available width and reflow without reloading requests', async () => {
+  const onReadRequests = jest.fn(async () => [{ senderId: 's1', username: 'reader', requestId: 'request-1' }]);
+  render(<InboxProtection actions={{
+    onReadProtection: async () => true, onReadRequests,
+    onEnableProtection: jest.fn(), onAccept: jest.fn(), onDecline: jest.fn(), onBlock: jest.fn(),
+  }} />);
+
+  fireEvent(screen.getByText('Checking inbox controls…'), 'layout', { nativeEvent: { layout: { width: 248 } } });
+  const actions = await screen.findAllByLabelText(/request from reader$/);
+  expect(actions).toHaveLength(3);
+  for (const action of actions) expect(action).toHaveStyle({ flexBasis: '100%' });
+
+  fireEvent(screen.getByText('Incoming delivery requests'), 'layout', { nativeEvent: { layout: { width: 568 } } });
+  for (const action of actions) expect(action).not.toHaveStyle({ flexBasis: '100%' });
+  expect(onReadRequests).toHaveBeenCalledTimes(1);
+});
+
 describe('SettingsView Appearance Color mode buttons', () => {
   afterEach(() => {
     jest.useRealTimers();
@@ -73,6 +92,8 @@ describe('SettingsView Appearance Color mode buttons', () => {
       <ThemeContext.Provider value={themePreference === 'light' ? 'light' : 'dark'}>
         <SettingsView
           account={null}
+          inboxActions={{ onReadProtection: jest.fn(), onEnableProtection: jest.fn(), onReadRequests: jest.fn(),
+            onAccept: jest.fn(), onDecline: jest.fn(), onBlock: jest.fn() }}
           lastError=""
           onClearError={() => {}}
           onError={() => {}}

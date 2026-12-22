@@ -11,10 +11,12 @@ import { DEFAULT_API_URL, getApiUrl, setApiUrl } from '../service/config';
 import { errorText } from '../service/errorDetails';
 import { clearCrashReport, loadCrashReport } from '../service/crashLog';
 import ErrorDetails from '../components/ErrorDetails';
+import InboxProtection, { type InboxActions } from '../components/InboxProtection';
 import type { Account } from '../service/Messenger';
 
 type Props = {
   account: Account | null;
+  inboxActions: InboxActions;
   lastError: string;
   onClearError: () => void;
   onError: (operation: string, error: unknown) => void;
@@ -74,7 +76,7 @@ function ServerStatus({ baseUrl }: { baseUrl: string }) {
             {result.readiness ? `${result.readiness} · ` : ''}
             {result.durationMs} ms · Checked at {new Date(result.checkedAt).toLocaleTimeString()}
           </Text>
-          {!!result.details && <ErrorDetails details={result.details} />}
+          {!!result.details && <ErrorDetails source="server" details={result.details} />}
         </>
       )}
       <TouchableOpacity
@@ -89,7 +91,7 @@ function ServerStatus({ baseUrl }: { baseUrl: string }) {
   );
 }
 
-export default function SettingsView({ account, lastError, onClearError, onError, themePreference, onChangeTheme, onBack, notifications }: Props) {
+export default function SettingsView({ account, inboxActions, lastError, onClearError, onError, themePreference, onChangeTheme, onBack, notifications }: Props) {
   const mode = useTheme();
   const colors = palettes[mode];
   const styles = useStyles();
@@ -189,6 +191,15 @@ export default function SettingsView({ account, lastError, onClearError, onError
           </>
         )}
 
+        {account && !savingUrl && (
+          <>
+            <Text style={styles.sectionLabel}>Inbox protection</Text>
+            <View style={styles.card}>
+              <InboxProtection key={`${baseUrl}:${account.userId}`} actions={inboxActions} />
+            </View>
+          </>
+        )}
+
         {notifications && (
           <>
             <Text style={styles.sectionLabel}>Notifications</Text>
@@ -263,7 +274,7 @@ export default function SettingsView({ account, lastError, onClearError, onError
         </View>
         <View style={styles.card}>
           <Text style={styles.rowLabel}>Last crash (previous runs)</Text>
-          {crashReport ? <ErrorDetails details={crashReport} onError={onError} /> : <Text style={styles.rowValueSmall}>None</Text>}
+          {crashReport ? <ErrorDetails source="crash" details={crashReport} onError={onError} /> : <Text style={styles.rowValueSmall}>None</Text>}
           {!!crashReport && (
             <TouchableOpacity
               onPress={() => clearCrashReport().then(() => setCrashReport('')).catch((e: unknown) => onError('Clear crash report', e))}

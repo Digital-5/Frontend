@@ -18,11 +18,11 @@ export function MessageMeta({ timestamp, status, color, style }: MessageMetaProp
   return (
     <View style={[styles.meta, style]}>
       <Text style={[styles.time, { color }]}>{formatMessageTime(timestamp)}</Text>
-      {status === 'failed' ? (
+      {status === 'failed' || status === 'delivery uncertain' || status === 'not sent' ? (
         <View style={styles.failedIcon}>
           <Ionicons name="alert-circle" size={14} color={colors.error} />
         </View>
-      ) : status ? (
+      ) : status === 'sending' || status === 'sent' ? (
         <Ionicons name={status === 'sending' ? 'time-outline' : 'checkmark'} size={14} color={color} style={styles.statusIcon} />
       ) : null}
     </View>
@@ -32,7 +32,7 @@ export function MessageMeta({ timestamp, status, color, style }: MessageMetaProp
 const useStyles = themedStyles(colors => StyleSheet.create({
   // Margins instead of gap: Yoga leaves gaps out of a content-sized bubble's width.
   meta: { height: 21, flexDirection: 'row', alignItems: 'center', flexShrink: 0 },
-  time: { fontSize: 11, opacity: 0.7 },
+  time: { fontSize: 11, opacity: 0.7, fontVariant: ['tabular-nums'] },
   statusIcon: { marginLeft: 3, opacity: 0.7 },
   failedIcon: { marginLeft: 3, borderRadius: 7, backgroundColor: colors.onAction },
 }));

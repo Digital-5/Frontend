@@ -5,7 +5,22 @@ import type { PhotoDescriptor } from './PhotoProtocol';
 // staging and only publish the new value once the storage promise has resolved.
 const confirmed = new Map<string, Promise<unknown>>();
 const writes = new Map<string, Promise<unknown>>();
+// A queued edit may not have reached Local.write yet. Close admission and
+// drain the higher-level queue before wiping the files and their cached rows.
+let wiping = false;
+export async function wipeChatFiles(): Promise<void> {
+  wiping = true;
+  try {
+    await Promise.allSettled([...writes.values()]);
+    await Local.wipe();
+  } finally {
+    confirmed.clear();
+    wiping = false;
+  }
+}
+
 export function committed<T>(name: string, fallback: T): Promise<T> {
+  if (wiping) return Promise.reject(new Error('Erasing local files'));
   let read = confirmed.get(name);
   if (!read) {
     read = Local.read(name, fallback).catch(error => { confirmed.delete(name); throw error; });
@@ -14,6 +29,7 @@ export function committed<T>(name: string, fallback: T): Promise<T> {
   return read as Promise<T>;
 }
 export function updateFile<T>(name: string, fallback: T, edit: (old: T) => T): Promise<void> {
+  if (wiping) return Promise.reject(new Error('Erasing local files'));
   const run = async () => {
     const next = edit(await committed(name, fallback));
     await Local.write(name, next);
