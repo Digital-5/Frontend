@@ -159,6 +159,8 @@ export default function ChatView({
   const hasBlockControls = Boolean(onReadBlocked && onBlockContact && onUnblockContact);
   const isOffline = Boolean(connectionNotice);
   const [blockState, setBlockState] = useState<BlockState>('idle');
+  const blockStateRef = useRef<BlockState>(blockState);
+  blockStateRef.current = blockState;
   const [blockMutating, setBlockMutating] = useState(false);
   const blockMutatingRef = useRef(false);
   const [blockError, setBlockError] = useState('');
@@ -166,6 +168,8 @@ export default function ChatView({
   const blockOpRef = useRef<symbol | null>(null);
   const peerRef = useRef(peer);
   peerRef.current = peer;
+  const onSetGrantRef = useRef(onSetGrant);
+  onSetGrantRef.current = onSetGrant;
   const onReadBlockedRef = useRef(onReadBlocked);
   const onBlockContactRef = useRef(onBlockContact);
   const onUnblockContactRef = useRef(onUnblockContact);
@@ -367,12 +371,12 @@ export default function ChatView({
     }
   };
 
-  const loadBlockState = useCallback(async () => {
+  const loadBlockState = useCallback(async ({ silent = false }: { silent?: boolean } = {}) => {
     const readBlocked = onReadBlockedRef.current;
     if (!readBlocked || isOffline || blockOpRef.current !== null || blockMutatingRef.current) return;
     const op = Symbol();
     blockOpRef.current = op;
-    setBlockState('loading');
+    if (!silent) setBlockState('loading');
     try {
       const blocked = await readBlocked();
       if (blockOpRef.current !== op || !mountedRef.current) return;
@@ -384,6 +388,18 @@ export default function ChatView({
       if (blockOpRef.current === op) blockOpRef.current = null;
     }
   }, [peer, isOffline]);
+
+  const handleSetGrant = useCallback(async (senderId: string, allowed: boolean) => {
+    await onSetGrantRef.current(senderId, allowed);
+    if (!mountedRef.current || senderId !== peerRef.current || blockMutatingRef.current) return;
+    if (hasBlockControls && !isOffline && blockStateRef.current !== 'unsupported') {
+      // Re-sync authoritative block status after a grant change so Contact Info never shows contradictory state.
+      blockOpRef.current = null;
+      await loadBlockState({ silent: true });
+    } else if (allowed && blockStateRef.current === 'blocked') {
+      setBlockState('notBlocked');
+    }
+  }, [hasBlockControls, isOffline, loadBlockState]);
 
   useEffect(() => {
     blockOpRef.current = null;
@@ -1149,8 +1165,24 @@ export default function ChatView({
                   </View>
                 )}
                 {activeModal === 'profile' && (connectionNotice ?? (
-                  <DeliveryGrantControl key={`${peer}:${grantRefreshKey}`} peer={peer} onReadGrant={onReadGrant} onSetGrant={onSetGrant}
-                    onReadProtection={onReadProtection} onRequestDelivery={onRequestDelivery} />
+                  blockState === 'blocked' ? (
+                    <Text
+                      testID="contact-blocked-grant-status"
+                      accessibilityLiveRegion="polite"
+                      style={styles.blockedGrantStatus}
+                    >
+                      Blocked — unblock to manage messaging permissions.
+                    </Text>
+                  ) : (
+                    <DeliveryGrantControl
+                      key={`${peer}:${grantRefreshKey}`}
+                      peer={peer}
+                      onReadGrant={onReadGrant}
+                      onSetGrant={handleSetGrant}
+                      onReadProtection={onReadProtection}
+                      onRequestDelivery={onRequestDelivery}
+                    />
+                  )
                 ))}
                 {!!username && <Text style={styles.emptySubtext}>@{username}</Text>}
                 {activeModal === 'profile' && (
@@ -1206,16 +1238,11 @@ export default function ChatView({
                         />
                       </>
                     ) : blockState === 'blocked' ? (
-                      <>
-                        <Text accessibilityLiveRegion="polite" style={styles.dangerBlockedNote}>
-                          Blocked
-                        </Text>
-                        <ActionButton
-                          variant="secondary"
-                          label={`Unblock ${chatPartnerName}`}
-                          onPress={() => openBlockConfirm('confirmUnblock', 'profile')}
-                        />
-                      </>
+                      <ActionButton
+                        variant="secondary"
+                        label={`Unblock ${chatPartnerName}`}
+                        onPress={() => openBlockConfirm('confirmUnblock', 'profile')}
+                      />
                     ) : (
                       <ActionButton
                         variant="danger"
@@ -1528,8 +1555,14 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     fontFamily: LucidFonts.interSemiBold,
     fontSize: 14,
   },
+  blockedGrantStatus: {
+    ...LucidTypeScale.bodyMd,
+    color: LucidColors.onSurfaceVariant,
+    textAlign: 'center',
+  },
   dangerZone: {
     alignSelf: 'stretch',
+    alignItems: 'stretch',
     marginTop: 8,
     paddingTop: 16,
     borderTopWidth: StyleSheet.hairlineWidth,
@@ -1538,11 +1571,6 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   },
   dangerStatus: {
     ...LucidTypeScale.bodyMd,
-    color: LucidColors.onSurfaceVariant,
-    textAlign: 'center',
-  },
-  dangerBlockedNote: {
-    ...LucidTypeScale.bodyMdMedium,
     color: LucidColors.onSurfaceVariant,
     textAlign: 'center',
   },

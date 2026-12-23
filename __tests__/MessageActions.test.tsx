@@ -1116,19 +1116,30 @@ describe('ChatView Contact Info blocking and in-chat banner', () => {
 
       await tap(screen.getByLabelText('Open contact profile'));
       const dangerZone = screen.getByTestId('contact-danger-zone');
-      expect(StyleSheet.flatten(dangerZone.props.style).borderTopWidth).toBeGreaterThan(0);
+      const dangerStyle = StyleSheet.flatten(dangerZone.props.style);
+      expect(dangerStyle.borderTopWidth).toBeGreaterThan(0);
+      expect(dangerStyle.borderWidth).toBeUndefined();
+      expect(dangerStyle.borderBottomWidth).toBeUndefined();
+      expect(dangerStyle.borderLeftWidth).toBeUndefined();
+      expect(dangerStyle.borderRightWidth).toBeUndefined();
+      expect(dangerStyle.borderRadius).toBeUndefined();
+      expect(dangerStyle.backgroundColor).toBeUndefined();
+      expect(dangerStyle.alignSelf).toBe('stretch');
+      expect(dangerStyle.alignItems).toBe('stretch');
 
       const blockBtn = screen.getByRole('button', { name: 'Block Alice' });
       const blockLabelStyle = StyleSheet.flatten(screen.getByText('Block Alice').props.style);
       expect(blockLabelStyle.color).toBe(colors.errorText);
       const blockBoxStyle = StyleSheet.flatten(blockBtn.children[0] && typeof blockBtn.children[0] === 'object' ? (blockBtn.children[0] as any).props.style : {});
       expect(blockBoxStyle.minHeight).toBe(48);
+      expect(blockBoxStyle.borderWidth).toBe(1);
       expect(blockBoxStyle.borderColor).toBe(colors.error);
 
-      // Delivery permission action stays neutral (never error red).
+      // Delivery permission action stays neutral (never error red) while unblocked.
       const revokeLabelStyle = StyleSheet.flatten(screen.getByText('Revoke delivery').props.style);
       expect(revokeLabelStyle.color).not.toBe(colors.error);
       expect(revokeLabelStyle.color).not.toBe(colors.errorText);
+      expect(screen.queryByTestId('contact-blocked-grant-status')).toBeNull();
 
       // Tapping Block Alice opens confirmation inside PrivacyModal (never Alert.alert).
       await tap(blockBtn);
@@ -1153,16 +1164,38 @@ describe('ChatView Contact Info blocking and in-chat banner', () => {
       expect(onBlockContact).not.toHaveBeenCalled();
       expect(screen.getByRole('button', { name: 'Block Alice' })).toBeTruthy();
 
-      // Confirming Block flips Danger Zone to neutral Unblock Alice and mounts subtle in-chat banner.
+      // Confirming Block replaces DeliveryGrantControl with a calm status message, removes any standalone
+      // "Blocked" note, and flips Danger Zone to a clean full-width neutral Unblock Alice button.
       await tap(screen.getByRole('button', { name: 'Block Alice' }));
       await tap(screen.getByRole('button', { name: 'Block' }));
       expect(onBlockContact).toHaveBeenCalledTimes(1);
       expect(onBlockContact).toHaveBeenCalledWith('peer-1');
 
+      const blockedStatus = screen.getByTestId('contact-blocked-grant-status');
+      expect(blockedStatus).toHaveTextContent('Blocked — unblock to manage messaging permissions.');
+      expect(blockedStatus.props.accessibilityLiveRegion).toBe('polite');
+      expect(StyleSheet.flatten(blockedStatus.props.style).color).toBe(colors.onSurfaceVariant);
+      expect(screen.queryByText('Allow delivery')).toBeNull();
+      expect(screen.queryByText('Revoke delivery')).toBeNull();
+      expect(screen.queryByText('Request permission to send')).toBeNull();
+      expect(screen.queryByText('Delivery allowed')).toBeNull();
+      expect(screen.queryByText('Delivery not allowed')).toBeNull();
+      expect(screen.queryByText('Blocked')).toBeNull();
+
       const unblockProfileBtn = screen.getByRole('button', { name: 'Unblock Alice' });
       expect(unblockProfileBtn).toBeTruthy();
-      expect(StyleSheet.flatten(screen.getByText('Unblock Alice').props.style).color).not.toBe(colors.errorText);
-      expect(StyleSheet.flatten(screen.getByText('Unblock Alice').props.style).color).not.toBe(colors.error);
+      const unblockBoxStyle = StyleSheet.flatten(
+        unblockProfileBtn.children[0] && typeof unblockProfileBtn.children[0] === 'object'
+          ? (unblockProfileBtn.children[0] as any).props.style
+          : {},
+      );
+      expect(unblockBoxStyle.minHeight).toBe(48);
+      expect(unblockBoxStyle.backgroundColor).toBe(colors.surfaceContainerHigh);
+      expect(unblockBoxStyle.borderWidth).toBeUndefined();
+      const unblockLabelColor = StyleSheet.flatten(screen.getByText('Unblock Alice').props.style).color;
+      expect(unblockLabelColor).toBe(colors.onSurface);
+      expect(unblockLabelColor).not.toBe(colors.errorText);
+      expect(unblockLabelColor).not.toBe(colors.error);
 
       // Closing Contact Info shows the subtle in-chat blocked banner with Unblock action.
       await tap(screen.getByText('Close'));
@@ -1180,8 +1213,117 @@ describe('ChatView Contact Info blocking and in-chat banner', () => {
       expect(onUnblockContact).toHaveBeenCalledWith('peer-1');
       expect(screen.queryByTestId('chat-blocked-banner')).toBeNull();
       expect(screen.queryByText('Unblock Alice?')).toBeNull();
+
+      // Reopening Contact Info restores DeliveryGrantControl and Block Alice.
+      await tap(screen.getByLabelText('Open contact profile'));
+      expect(screen.queryByTestId('contact-blocked-grant-status')).toBeNull();
+      expect(screen.getByText('Revoke delivery')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Block Alice' })).toBeTruthy();
     },
   );
+
+  it('hides DeliveryGrantControl when already blocked and restores it after unblocking from Contact Info', async () => {
+    const onReadGrant = jest.fn(async () => false);
+    const onReadBlocked = jest.fn(async () => [{ senderId: 'peer-1', username: 'alice' }]);
+    const onBlockContact = jest.fn(async () => {});
+    const onUnblockContact = jest.fn(async () => {});
+
+    renderChat([textMsg()], {
+      onReadProtection: async () => true,
+      onReadGrant,
+      onReadBlocked,
+      onBlockContact,
+      onUnblockContact,
+    });
+    await act(async () => {});
+
+    await tap(screen.getByLabelText('Open contact profile'));
+    expect(screen.getByText('Blocked — unblock to manage messaging permissions.')).toBeTruthy();
+    expect(screen.queryByText('Allow delivery')).toBeNull();
+    expect(screen.queryByText('Revoke delivery')).toBeNull();
+    expect(screen.queryByText('Request permission to send')).toBeNull();
+    expect(screen.queryByText('Blocked')).toBeNull();
+    expect(onReadGrant).not.toHaveBeenCalled();
+
+    await tap(screen.getByRole('button', { name: 'Unblock Alice' }));
+    await tap(screen.getByRole('button', { name: 'Unblock' }));
+    expect(onUnblockContact).toHaveBeenCalledWith('peer-1');
+    expect(screen.queryByText('Blocked — unblock to manage messaging permissions.')).toBeNull();
+    expect(screen.getByText('Allow delivery')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Block Alice' })).toBeTruthy();
+    expect(onReadGrant).toHaveBeenCalledTimes(1);
+    expect(onReadGrant).toHaveBeenCalledWith('peer-1');
+  });
+
+  it('re-syncs blockState after onSetGrant succeeds so Contact Info cannot drift into contradictory Blocked + Allowed state', async () => {
+    // Part 1: server reports the peer was blocked externally when onSetGrant completes -> flips to blocked UI.
+    const onReadBlocked = jest.fn<Promise<{ senderId: string; username: string }[]>, []>()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ senderId: 'peer-1', username: 'alice' }]);
+    const onSetGrant = jest.fn(async () => {});
+    const { unmount } = render(
+      <ChatView
+        {...chatProps}
+        chatPartnerName="Alice"
+        messages={[textMsg()]}
+        peer="peer-1"
+        onReadProtection={async () => true}
+        onReadGrant={async () => false}
+        onSetGrant={onSetGrant}
+        onReadBlocked={onReadBlocked}
+        onBlockContact={jest.fn(async () => {})}
+        onUnblockContact={jest.fn(async () => {})}
+      />,
+    );
+    await act(async () => {});
+
+    await tap(screen.getByLabelText('Open contact profile'));
+    expect(screen.getByText('Allow delivery')).toBeTruthy();
+    await tap(screen.getByText('Allow delivery'));
+
+    expect(onSetGrant).toHaveBeenCalledWith('peer-1', true);
+    expect(onReadBlocked).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('Blocked — unblock to manage messaging permissions.')).toBeTruthy();
+    expect(screen.queryByText('Delivery allowed')).toBeNull();
+    expect(screen.queryByText('Revoke delivery')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Unblock Alice' })).toBeTruthy();
+    unmount();
+
+    // Part 2: an in-flight onSetGrant resolves after an earlier read briefly reported blocked -> clears stale blocked state.
+    let resolveInitialBlocked!: (rows: { senderId: string; username: string }[]) => void;
+    let resolveSetGrant!: () => void;
+    const onReadBlockedRace = jest.fn<Promise<{ senderId: string; username: string }[]>, []>()
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveInitialBlocked = resolve; }))
+      .mockResolvedValueOnce([]);
+    const onSetGrantRace = jest.fn(() => new Promise<void>((resolve) => { resolveSetGrant = resolve; }));
+
+    renderChat([textMsg()], {
+      onReadProtection: async () => true,
+      onReadGrant: async () => false,
+      onSetGrant: onSetGrantRace,
+      onReadBlocked: onReadBlockedRace,
+      onBlockContact: jest.fn(async () => {}),
+      onUnblockContact: jest.fn(async () => {}),
+    });
+
+    await tap(screen.getByLabelText('Open contact profile'));
+    expect(screen.getByText('Allow delivery')).toBeTruthy();
+
+    // Start onSetGrant while initial block read is still in flight.
+    act(() => { fireEvent.press(screen.getByText('Allow delivery')); });
+    expect(onSetGrantRace).toHaveBeenCalledWith('peer-1', true);
+
+    // Earlier block read returns stale blocked state.
+    await act(async () => { resolveInitialBlocked([{ senderId: 'peer-1', username: 'alice' }]); });
+    expect(screen.getByText('Blocked — unblock to manage messaging permissions.')).toBeTruthy();
+
+    // Grant write completes and triggers post-grant re-sync returning [] -> clears stale blocked state.
+    await act(async () => { resolveSetGrant(); });
+    expect(onReadBlockedRace).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText('Blocked — unblock to manage messaging permissions.')).toBeNull();
+    expect(screen.queryByTestId('chat-blocked-banner')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Block Alice' })).toBeTruthy();
+  });
 
   it('guards double-taps, locks dismissal while mutating, and recovers cleanly from network failure', async () => {
     let rejectBlock!: (e: Error) => void;

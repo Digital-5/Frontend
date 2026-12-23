@@ -287,8 +287,11 @@ test.each(['dark', 'light'] as const)('uses non-destructive neutral styling and 
   await screen.findByText('@alice');
 
   const btn = screen.getByRole('button', { name: 'Unblock @alice' });
-  const btnBg = String(flatStyle(btn.props.style).backgroundColor);
+  const btnStyle = flatStyle(btn.props.style);
+  const btnBg = String(btnStyle.backgroundColor);
   const labelColor = String(flatStyle(screen.getByText('Unblock').props.style).color);
+  expect(btnBg).toBe(colors.surfaceContainerHigh);
+  expect(btnStyle.borderWidth).toBeUndefined();
   expect(labelColor).not.toBe(colors.error);
   expect(labelColor).not.toBe(colors.errorText);
   expect(contrastRatio(labelColor, btnBg)).toBeGreaterThanOrEqual(4.5);
