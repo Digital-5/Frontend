@@ -435,10 +435,46 @@ export async function startChat(username: string): Promise<Contact> {
 // A profile can be closed and reopened before its PUT/DELETE completes. Order
 // same-sender reads after that edit; unrelated contacts and ratchets need not wait.
 const grantWrites = new Map<string, Promise<void>>();
+const autoGrantedPeers = new Set<string>();
+const autoGrantPending = new Set<string>();
+const grantEpoch = new Map<string, number>();
+
+const bumpGrantEpoch = (peer: string) => grantEpoch.set(peer, (grantEpoch.get(peer) ?? 0) + 1);
+function clearAutoGrant(peer: string) {
+  for (const entry of autoGrantedPeers) {
+    if (entry.endsWith(`\0${peer}`)) autoGrantedPeers.delete(entry);
+  }
+}
+
+function autoGrantReply(peer: string, generation: number) {
+  if (typeof api.getInboxProtection !== 'function' || typeof api.setDeliveryGrant !== 'function') return;
+  const epoch = grantEpoch.get(peer) ?? 0;
+  void (async () => {
+    checkAccount(generation);
+    const account = await getAccount();
+    if (!account) return;
+    const key = `${account.userId}\0${getApiUrl()}\0${peer}`;
+    if (autoGrantedPeers.has(key) || autoGrantPending.has(key)) return;
+    autoGrantPending.add(key);
+    try {
+      const protectedInbox = await getInboxProtection();
+      checkAccount(generation);
+      if (!protectedInbox || (grantEpoch.get(peer) ?? 0) !== epoch) return;
+      await setDeliveryGrant(peer, true);
+      checkAccount(generation);
+      if ((grantEpoch.get(peer) ?? 0) === epoch) autoGrantedPeers.add(key);
+    } finally {
+      autoGrantPending.delete(key);
+    }
+  })().catch(() => undefined);
+}
+
 export async function getDeliveryGrant(senderId: string): Promise<boolean> {
   const writing = grantWrites.get(senderId);
   if (writing) await writing.catch(() => undefined);
-  return api.getDeliveryGrant(await authToken(), senderId);
+  const allowed = await api.getDeliveryGrant(await authToken(), senderId);
+  if (!allowed) clearAutoGrant(senderId);
+  return allowed;
 }
 
 function orderGrantWrite(senderId: string, save: () => Promise<void>): Promise<void> {
@@ -450,14 +486,34 @@ function orderGrantWrite(senderId: string, save: () => Promise<void>): Promise<v
   return write.finally(() => { if (grantWrites.get(senderId) === write) grantWrites.delete(senderId); });
 }
 
-export const setDeliveryGrant = (senderId: string, allowed: boolean) =>
-  orderGrantWrite(senderId, async () => api.setDeliveryGrant(await authToken(), senderId, allowed));
+export const setDeliveryGrant = (senderId: string, allowed: boolean) => {
+  if (!allowed) {
+    bumpGrantEpoch(senderId);
+    clearAutoGrant(senderId);
+  }
+  return orderGrantWrite(senderId, async () => {
+    await api.setDeliveryGrant(await authToken(), senderId, allowed);
+    if (!allowed) clearAutoGrant(senderId);
+  });
+};
 export const acceptDeliveryRequest = (senderId: string, requestId: string) =>
   orderGrantWrite(senderId, async () => api.acceptDeliveryRequest(await authToken(), senderId, requestId));
-export const blockDeliveryRequest = (senderId: string) =>
-  orderGrantWrite(senderId, async () => api.blockDeliveryRequest(await authToken(), senderId));
-export const declineDeliveryRequest = (senderId: string) =>
-  orderGrantWrite(senderId, async () => api.declineDeliveryRequest(await authToken(), senderId));
+export const blockDeliveryRequest = (senderId: string) => {
+  bumpGrantEpoch(senderId);
+  clearAutoGrant(senderId);
+  return orderGrantWrite(senderId, async () => {
+    await api.blockDeliveryRequest(await authToken(), senderId);
+    clearAutoGrant(senderId);
+  });
+};
+export const declineDeliveryRequest = (senderId: string) => {
+  bumpGrantEpoch(senderId);
+  clearAutoGrant(senderId);
+  return orderGrantWrite(senderId, async () => {
+    await api.declineDeliveryRequest(await authToken(), senderId);
+    clearAutoGrant(senderId);
+  });
+};
 export const requestDelivery = async (recipientId: string) => api.requestDelivery(await authToken(), recipientId);
 export const getDeliveryRequests = async () => {
   await Promise.allSettled([...grantWrites.values()]); // Reopening Settings during a decision must not show the old list.
@@ -769,7 +825,11 @@ const texts = textOutbox({
   show: async (peer, id, outcome) => {
     if (outcome === 'held') return showText(peer, id, { held: true });
     if (outcome === 'retryable') return showText(peer, id, { failed: true });
-    if (outcome === 'sent') return showText(peer, id, {});
+    if (outcome === 'sent') {
+      await showText(peer, id, {});
+      autoGrantReply(peer, accountGeneration);
+      return;
+    }
     if (outcome === 'not sent' || outcome === 'delivery uncertain') return showText(peer, id, { textOutcome: outcome });
 
     // Recovery revisits these manual retries on every poll. Don't rewrite an unchanged chat.
@@ -1068,6 +1128,7 @@ async function advanceOutgoing(self: string, token: string, job: Outgoing, recip
     await photoView(peer, id, { state: 'queued', transfer, expiresAt: job.descriptor.expiresAt });
     await putOut(self, { ...job, phase: 'status', envelope: undefined });
     defer(transfer);
+    autoGrantReply(peer, accountGeneration);
     return;
   }
   if (job.phase === 'status' || job.phase === 'expired') {
@@ -1746,6 +1807,9 @@ export function forgetMovedAccount(): Promise<void> {
     replenishing = null;
     capability = undefined;
     grantWrites.clear();
+    autoGrantedPeers.clear();
+    autoGrantPending.clear();
+    grantEpoch.clear();
     sessionCache.clear();
     recovered.clear();
     sending.clear();

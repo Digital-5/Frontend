@@ -63,6 +63,23 @@ const showAlert = (title: string, text: string) => {
   else Alert.alert(title, text);
 };
 
+export function deleteActionLabel(message: ChatMessage, isRetrying = false): string {
+  if (!message.isSent) return 'Delete locally';
+  if (message.photo) {
+    const state = isRetrying ? 'uploading' : message.photo.state;
+    if (state === 'uploading' || state === 'queued') return 'Cancel sending';
+    if (state === 'failed' || state === 'cancelled' || state === 'permissionRequired') return 'Delete unsent message';
+    return 'Delete locally';
+  }
+  if (isRetrying) return 'Cancel sending';
+  if (message.held || message.cancelled || message.failed || message.failureReason || message.textOutcome === 'not sent') {
+    return 'Delete unsent message';
+  }
+  if (message.textOutcome === 'delivery uncertain') return 'Delete locally';
+  if (message.pending) return 'Cancel sending';
+  return 'Delete locally';
+}
+
 // Android treats `color: 'transparent'` on a nested span as unset and draws it in the parent's color,
 // so the spacer must not contain glyphs: figure spaces are as wide as the tabular digits of the time.
 const metaSpacer = (time: string) =>
@@ -86,6 +103,10 @@ type ChatViewProps = DeliveryGrantProps & {
   onRetry: (_peer: string, _id: string) => Promise<unknown>;
   onDeleteMessage?: (_peer: string, _id: string) => Promise<void>;
   onRename: (_name: string) => Promise<void>;
+  /** Optional chat-level danger-zone actions rendered in the Contact Info sheet when provided. */
+  onBlockContact?: () => void;
+  onClearChat?: () => void;
+  onDeleteChat?: () => void;
   /** The contact's safety number as last seen in this chat. */
   safetyNumber?: string;
   /** Developer diagnostics flag to show verbose delivery captions in bubbles. */
@@ -105,6 +126,7 @@ export default function ChatView({
   onRetryLoad,
   onSend,
   peer,
+  showRequestPermission,
   onReadProtection,
   onRequestDelivery,
   onReadGrant,
@@ -114,6 +136,9 @@ export default function ChatView({
   onRetry,
   onDeleteMessage,
   onRename,
+  onBlockContact,
+  onClearChat,
+  onDeleteChat,
   safetyNumber,
   verboseDeliveryLabels = false,
 }: ChatViewProps) {
@@ -350,6 +375,18 @@ export default function ChatView({
   // The durable chat row, not transient input state, owns a held draft. Keep it visible
   // in the composer after a restart without overwriting anything typed in the meantime.
   const heldDraft = messages.find(m => m.held);
+  const hasDeliveryDenied = useMemo(
+    () => messages.some((m) => m.isSent && (m.failureReason === 'deliveryDenied' || m.photo?.state === 'permissionRequired')),
+    [messages],
+  );
+  const effectiveShowRequestPermission = showRequestPermission ?? hasDeliveryDenied;
+  const currentActionMessage = actionMessage
+    ? (messages.find((m) => m.id === actionMessage.id) ?? actionMessage)
+    : null;
+  const deleteLabel = currentActionMessage
+    ? deleteActionLabel(currentActionMessage, retryingIds.has(currentActionMessage.id))
+    : 'Delete locally';
+  const hasDangerActions = Boolean(onBlockContact || onClearChat || onDeleteChat);
   const canSend = !connectionNotice && !!message.trim() && !heldDraft && !loadingMessages && !loadError;
   const photoDisabled = !!connectionNotice || !!loadError || loadingMessages || !!heldDraft || !!trust?.isRequired;
 
@@ -594,7 +631,7 @@ export default function ChatView({
             if (item.kind === 'identity-changed') {
               return <IdentityChangedNotice name={chatPartnerName} fingerprint={item.fingerprint} timestamp={item.timestamp} />;
             }
-            const optionsButton = (
+            const optionsButton = Platform.OS === 'web' ? (
               <TouchableOpacity
                 testID={`message-options-${item.id}`}
                 accessible
@@ -605,6 +642,16 @@ export default function ChatView({
               >
                 <Ionicons name="ellipsis-vertical" size={16} color={LucidColors.onSurfaceVariant} {...DECORATIVE_ICON_PROPS} />
               </TouchableOpacity>
+            ) : null;
+            const rowGutter = (
+              <Pressable
+                testID={`message-gutter-${item.id}`}
+                {...DECORATIVE_ICON_PROPS}
+                focusable={false}
+                tabIndex={-1}
+                onLongPress={() => setActionMessage(item)}
+                style={styles.messageRowGutter}
+              />
             );
             if (item.photo) {
               return (
@@ -615,6 +662,7 @@ export default function ChatView({
                   onReply={() => handleReply(item)}
                 >
                   <View style={[styles.messageRow, item.isSent ? styles.sentRow : styles.receivedRow]}>
+                    {item.isSent && rowGutter}
                     {item.isSent && optionsButton}
                     <PhotoBubble
                       message={item}
@@ -626,6 +674,7 @@ export default function ChatView({
                       verboseStatus={verboseDeliveryLabels}
                     />
                     {!item.isSent && optionsButton}
+                    {!item.isSent && rowGutter}
                   </View>
                 </SwipeToReplyRow>
               );
@@ -762,6 +811,7 @@ export default function ChatView({
                 onReply={() => handleReply(item)}
               >
                 <View style={[styles.messageRow, isSent ? styles.sentRow : styles.receivedRow]}>
+                  {isSent && rowGutter}
                   {isSent && optionsButton}
                   {item.replyTo ? (
                     <View style={bubbleStyle}>
@@ -804,6 +854,7 @@ export default function ChatView({
                     </View>
                   ) : (
                     <Pressable
+                      testID={`message-body-${item.id}`}
                       {...bodyPressableProps}
                       style={bubbleStyle}
                     >
@@ -812,6 +863,7 @@ export default function ChatView({
                     </Pressable>
                   )}
                   {!isSent && optionsButton}
+                  {!isSent && rowGutter}
                 </View>
               </SwipeToReplyRow>
             );
@@ -936,11 +988,22 @@ export default function ChatView({
             keyboardShouldPersistTaps="handled"
           >
             <View style={styles.profileCard} accessibilityViewIsModal onAccessibilityEscape={closeProfile}>
-              <Image source={avatar} style={styles.profileAvatar} accessible={false} />
               {activeModal === 'rename' ? (
                 <>
-                  <Text accessibilityRole="header" style={[styles.emptyText, styles.profileName]}>Edit display name</Text>
-                  <Text style={styles.emptySubtext}>Only you will see this name.</Text>
+                  <View testID="contact-identity-hero" style={styles.identityHero}>
+                    <Image source={avatar} style={styles.profileAvatar} accessible={false} />
+                    <Text accessibilityRole="header" style={[styles.emptyText, styles.profileName]}>Edit display name</Text>
+                    {!!username && (
+                      <Text
+                        selectable
+                        accessibilityLabel={`Username @${username}`}
+                        style={styles.profileUsername}
+                      >
+                        @{username}
+                      </Text>
+                    )}
+                    <Text style={styles.emptySubtext}>Only you will see this name.</Text>
+                  </View>
                   <TextInput
                     keyboardAppearance={mode}
                     accessibilityLabel="Contact name"
@@ -958,53 +1021,140 @@ export default function ChatView({
                   {!!renameError && <Text accessibilityRole="alert" style={styles.renameError}>{renameError}</Text>}
                 </>
               ) : (
-                <View style={styles.profileNameRow}>
-                  <Text accessibilityRole="header" style={[styles.emptyText, styles.profileName]}>{chatPartnerName}</Text>
-                  <TouchableOpacity
-                    accessibilityLabel="Edit display name"
-                    accessibilityRole="button"
-                    onPress={() => {
-                      setAlias(chatPartnerName);
-                      setRenameError('');
-                      setActiveModal('rename');
-                    }}
-                    style={styles.editName}
-                  >
-                    <Ionicons name="pencil-outline" size={22} color={LucidColors.onSurfaceVariant} {...DECORATIVE_ICON_PROPS} />
-                  </TouchableOpacity>
-                </View>
-              )}
-              {activeModal === 'profile' && (connectionNotice ?? (
-                <DeliveryGrantControl key={peer} peer={peer} onReadGrant={onReadGrant} onSetGrant={onSetGrant}
-                  onReadProtection={onReadProtection} onRequestDelivery={onRequestDelivery} />
-              ))}
-              {!!username && <Text style={styles.emptySubtext}>@{username}</Text>}
-              {activeModal === 'profile' && (
-                <View style={styles.safetyBlock}>
-                  <Text style={styles.safetyLabel}>Safety number</Text>
-                  {trust.isRequired && !safetyNumber ? (
-                    <Text style={styles.safetyHint}>The current safety number is unavailable. Use Compare security codes to check again.</Text>
-                  ) : <SafetyNumber value={safetyNumber} label={`${chatPartnerName}’s safety number`} />}
-                  {!!safetyNumber && <Text style={styles.safetyHint}>
-                    Compare both safety numbers with {chatPartnerName} to verify this chat.
-                  </Text>}
-                  <TouchableOpacity
-                    accessibilityRole="button"
-                    accessibilityLabel="Compare security codes"
-                    onPress={() => {
-                      if (Platform.OS === 'ios') {
-                        pendingIdentityOpenRef.current = true;
-                        setActiveModal(null);
-                      } else {
-                        setActiveModal(null);
-                        setIdentityModalOpen(true);
-                      }
-                    }}
-                    style={[styles.profileAction, styles.safetyAction]}
-                  >
-                    <Text style={styles.modalAction}>Compare security codes</Text>
-                  </TouchableOpacity>
-                </View>
+                <>
+                  <View testID="contact-identity-hero" style={styles.identityHero}>
+                    <Image source={avatar} style={styles.profileAvatar} accessible={false} />
+                    <View style={styles.profileNameRow}>
+                      <Text accessibilityRole="header" style={[styles.emptyText, styles.profileName]}>{chatPartnerName}</Text>
+                      <TouchableOpacity
+                        accessibilityLabel="Edit display name"
+                        accessibilityRole="button"
+                        onPress={() => {
+                          setAlias(chatPartnerName);
+                          setRenameError('');
+                          setActiveModal('rename');
+                        }}
+                        style={styles.editName}
+                      >
+                        <Ionicons name="pencil-outline" size={22} color={LucidColors.onSurfaceVariant} {...DECORATIVE_ICON_PROPS} />
+                      </TouchableOpacity>
+                    </View>
+                    {!!username && (
+                      <Text
+                        selectable
+                        accessibilityLabel={`Username @${username}`}
+                        style={styles.profileUsername}
+                      >
+                        @{username}
+                      </Text>
+                    )}
+                  </View>
+
+                  <View testID="contact-messaging-section" style={styles.profileSection}>
+                    <Text accessibilityRole="header" style={styles.sectionHeader}>Messaging</Text>
+                    <View style={styles.sectionCard}>
+                      {connectionNotice ?? (
+                        <DeliveryGrantControl
+                          key={peer}
+                          peer={peer}
+                          contactName={chatPartnerName}
+                          showRequestPermission={effectiveShowRequestPermission}
+                          onReadGrant={onReadGrant}
+                          onSetGrant={onSetGrant}
+                          onReadProtection={onReadProtection}
+                          onRequestDelivery={onRequestDelivery}
+                        />
+                      )}
+                    </View>
+                  </View>
+
+                  <View testID="contact-security-section" style={styles.profileSection}>
+                    <Text accessibilityRole="header" style={styles.sectionHeader}>Privacy and security</Text>
+                    <View style={styles.sectionCard}>
+                      <Text style={styles.safetyLabel}>Safety number</Text>
+                      {trust.isRequired && !safetyNumber ? (
+                        <Text style={styles.safetyHint}>
+                          The current safety number is unavailable. Use Compare security codes to check again.
+                        </Text>
+                      ) : (
+                        <SafetyNumber value={safetyNumber} label={`${chatPartnerName}’s safety number`} />
+                      )}
+                      {!!safetyNumber && (
+                        <Text style={styles.safetyHint}>
+                          Compare both safety numbers with {chatPartnerName} to verify this chat.
+                        </Text>
+                      )}
+                      <TouchableOpacity
+                        accessibilityRole="button"
+                        accessibilityLabel="Compare security codes"
+                        onPress={() => {
+                          if (Platform.OS === 'ios') {
+                            pendingIdentityOpenRef.current = true;
+                            setActiveModal(null);
+                          } else {
+                            setActiveModal(null);
+                            setIdentityModalOpen(true);
+                          }
+                        }}
+                        style={[styles.profileAction, styles.safetyAction]}
+                      >
+                        <Text style={styles.modalAction}>Compare security codes</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+
+                  {hasDangerActions && (
+                    <View testID="contact-danger-section" style={[styles.profileSection, styles.dangerSection]}>
+                      <Text accessibilityRole="header" style={styles.sectionHeader}>Danger zone</Text>
+                      <View style={styles.dangerCard}>
+                        {onBlockContact && (
+                          <TouchableOpacity
+                            accessible
+                            accessibilityRole="button"
+                            accessibilityLabel={`Block ${chatPartnerName}`}
+                            onPress={() => {
+                              setActiveModal(null);
+                              onBlockContact();
+                            }}
+                            style={styles.dangerItem}
+                          >
+                            <Text style={styles.dangerText}>Block {chatPartnerName}</Text>
+                          </TouchableOpacity>
+                        )}
+                        {onBlockContact && (onClearChat || onDeleteChat) && <View style={styles.dangerDivider} />}
+                        {onClearChat && (
+                          <TouchableOpacity
+                            accessible
+                            accessibilityRole="button"
+                            accessibilityLabel="Clear chat history"
+                            onPress={() => {
+                              setActiveModal(null);
+                              onClearChat();
+                            }}
+                            style={styles.dangerItem}
+                          >
+                            <Text style={styles.dangerText}>Clear chat history</Text>
+                          </TouchableOpacity>
+                        )}
+                        {onClearChat && onDeleteChat && <View style={styles.dangerDivider} />}
+                        {onDeleteChat && (
+                          <TouchableOpacity
+                            accessible
+                            accessibilityRole="button"
+                            accessibilityLabel="Delete chat"
+                            onPress={() => {
+                              setActiveModal(null);
+                              onDeleteChat();
+                            }}
+                            style={styles.dangerItem}
+                          >
+                            <Text style={styles.dangerText}>Delete chat</Text>
+                          </TouchableOpacity>
+                        )}
+                      </View>
+                    </View>
+                  )}
+                </>
               )}
               {activeModal === 'rename' ? (
                 <View style={styles.renameActions}>
@@ -1030,7 +1180,7 @@ export default function ChatView({
                     onPress={() => void saveName()}
                     style={styles.profileAction}
                   >
-                    <Text style={[styles.modalAction, !alias.trim() && { opacity: 0.5 }]}>{saving ? 'Saving...' : 'Save'}</Text>
+                    <Text style={[styles.modalAction, !alias.trim() && { opacity: 0.5 }]}>Save</Text>
                   </TouchableOpacity>
                 </View>
               ) : (
@@ -1045,7 +1195,7 @@ export default function ChatView({
 
       {/* ── Message Actions Modal ─────────────────────────────────────────── */}
       <PrivacyModal
-        visible={actionMessage !== null}
+        visible={currentActionMessage !== null}
         transparent
         animationType="fade"
         onRequestClose={() => setActionMessage(null)}
@@ -1073,17 +1223,17 @@ export default function ChatView({
               onPress={() => setActionMessage(null)}
             />
           )}
-          {actionMessage && (
+          {currentActionMessage && (
             <View style={styles.actionSheet}>
               <ScrollView bounces={false}>
-                {!actionMessage.photo && (
+                {!currentActionMessage.photo && (
                   <>
                     <TouchableOpacity
                       accessible
                       accessibilityRole="button"
                       accessibilityLabel="Copy text"
                       style={styles.actionItem}
-                      onPress={() => void handleCopy(actionMessage)}
+                      onPress={() => void handleCopy(currentActionMessage)}
                     >
                       <Ionicons name="copy-outline" size={20} color={LucidColors.onSurface} {...DECORATIVE_ICON_PROPS} />
                       <Text style={styles.actionText}>Copy text</Text>
@@ -1098,7 +1248,7 @@ export default function ChatView({
                       accessibilityRole="button"
                       accessibilityLabel="Reply"
                       style={styles.actionItem}
-                      onPress={() => handleReply(actionMessage)}
+                      onPress={() => handleReply(currentActionMessage)}
                     >
                       <Ionicons name="arrow-undo-outline" size={20} color={LucidColors.onSurface} {...DECORATIVE_ICON_PROPS} />
                       <Text style={styles.actionText}>Reply</Text>
@@ -1111,12 +1261,12 @@ export default function ChatView({
                     <TouchableOpacity
                       accessible
                       accessibilityRole="button"
-                      accessibilityLabel="Delete locally"
+                      accessibilityLabel={deleteLabel}
                       style={styles.actionItem}
-                      onPress={() => void handleDelete(actionMessage)}
+                      onPress={() => void handleDelete(currentActionMessage)}
                     >
                       <Ionicons name="trash-outline" size={20} color={LucidColors.errorText} {...DECORATIVE_ICON_PROPS} />
-                      <Text style={[styles.actionText, styles.actionDestructive]}>Delete locally</Text>
+                      <Text style={[styles.actionText, styles.actionDestructive]}>{deleteLabel}</Text>
                     </TouchableOpacity>
                     <View style={styles.actionDivider} />
                   </>
@@ -1245,17 +1395,67 @@ export default function ChatView({
 }
 
 const useStyles = themedStyles((LucidColors) => StyleSheet.create({
-  safetyBlock: { alignSelf: 'stretch', gap: 8, marginTop: 8 },
   safetyAction: { alignSelf: 'center' },
   safetyLabel: { fontSize: 12, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurfaceVariant, textTransform: 'uppercase', letterSpacing: 1.1 },
   safetyHint: { fontSize: 12, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant, textAlign: 'center' },
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0, 0, 0, 0.55)' },
   modalContent: { flexGrow: 1, justifyContent: 'center', padding: 16 },
   modalAction: { color: LucidColors.primary, fontFamily: LucidFonts.interSemiBold },
-  profileCard: { width: '100%', maxWidth: 440, alignSelf: 'center', alignItems: 'center', padding: 28, gap: 16, borderRadius: 24, backgroundColor: LucidColors.surfaceContainerLow },
-  profileAvatar: { width: 96, height: 96, borderRadius: 48 },
-  profileNameRow: { flexDirection: 'row', alignItems: 'center' },
+  profileCard: { width: '100%', maxWidth: 440, alignSelf: 'center', alignItems: 'center', padding: 24, gap: 16, borderRadius: 24, backgroundColor: LucidColors.surfaceContainerLow },
+  identityHero: { alignSelf: 'stretch', alignItems: 'center', gap: 4 },
+  profileAvatar: { width: 88, height: 88, borderRadius: 44, marginBottom: 4 },
+  profileNameRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center' },
   profileName: { flexShrink: 1, textAlign: 'center', fontSize: 22 },
+  profileUsername: {
+    fontSize: 15,
+    lineHeight: 20,
+    fontFamily: LucidFonts.interMedium,
+    color: LucidColors.onSurfaceVariant,
+    textAlign: 'center',
+  },
+  profileSection: { alignSelf: 'stretch', gap: 8 },
+  sectionHeader: {
+    fontSize: 12,
+    fontFamily: LucidFonts.interSemiBold,
+    color: LucidColors.onSurfaceVariant,
+    textTransform: 'uppercase',
+    letterSpacing: 1.1,
+    paddingHorizontal: 4,
+  },
+  sectionCard: {
+    alignSelf: 'stretch',
+    padding: 16,
+    gap: 10,
+    borderRadius: 16,
+    backgroundColor: LucidColors.surfaceContainer,
+    borderWidth: 1,
+    borderColor: LucidColors.outlineVariant,
+  },
+  dangerSection: { marginTop: 4 },
+  dangerCard: {
+    alignSelf: 'stretch',
+    borderRadius: 16,
+    backgroundColor: LucidColors.surfaceContainer,
+    borderWidth: 1,
+    borderColor: LucidColors.outlineVariant,
+    overflow: 'hidden',
+  },
+  dangerItem: {
+    minHeight: 48,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    justifyContent: 'center',
+  },
+  dangerText: {
+    fontSize: 15,
+    fontFamily: LucidFonts.interSemiBold,
+    color: LucidColors.errorText,
+    textAlign: 'center',
+  },
+  dangerDivider: {
+    height: StyleSheet.hairlineWidth ?? 1,
+    backgroundColor: LucidColors.outlineVariant,
+  },
   editName: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   profileAction: { minHeight: 44, paddingHorizontal: 16, justifyContent: 'center' },
   renameInput: {
@@ -1413,6 +1613,11 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     justifyContent: 'center',
     flexShrink: 0,
     opacity: 0.7,
+  },
+  messageRowGutter: {
+    flex: 1,
+    minWidth: 0,
+    alignSelf: 'stretch',
   },
   bubble: {
     padding: 10,

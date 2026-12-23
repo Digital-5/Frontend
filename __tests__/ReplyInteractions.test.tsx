@@ -297,7 +297,7 @@ describe('ChatView tap quote to jump to original message', () => {
       { name: 'reply', label: 'Reply' },
     ]);
 
-    const plainBubble = screen.getByTestId('message-row-m1').findByType('Pressable' as any);
+    const plainBubble = screen.getByTestId('message-body-m1');
     expect(plainBubble.props.accessible).toBe(true);
 
     act(() => {
@@ -702,7 +702,7 @@ describe('ChatView tap quote to jump to original message', () => {
     expect(longPressStopPropagation).toHaveBeenCalledTimes(1);
     expect(screen.getByText('Copy text')).toBeTruthy();
     expect(screen.getByText('Reply')).toBeTruthy();
-    expect(screen.getByText('Delete locally')).toBeTruthy();
+    expect(screen.getByText('Delete unsent message')).toBeTruthy();
   });
 
   it('clears pending auto-follow on jumpToMessage so content resize does not snap back to latest', () => {
@@ -1174,7 +1174,7 @@ describe('ChatView swipe-to-reply gesture and conflict guards', () => {
     expect(screen.getByText('Replying to Alice')).toBeTruthy();
 
     await act(async () => {
-      fireEvent.press(screen.getByTestId('message-options-m1'));
+      fireEvent(screen.getByTestId('message-body-m1'), 'longPress');
     });
     expect(screen.getByText('Copy text')).toBeTruthy();
 

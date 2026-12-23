@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { StyleSheet, Text, View } from 'react-native';
 import { themedStyles } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
 import { ApiError, unsupportedDeliveryControls } from '../service/api';
+import ActionButton from './ActionButton';
 
 export type DeliveryGrantProps = {
   peer: string;
+  contactName?: string;
+  showRequestPermission?: boolean;
   onReadProtection: () => Promise<boolean>;
   onRequestDelivery: (_recipientId: string) => Promise<void>;
   onReadGrant: (_senderId: string) => Promise<boolean>;
@@ -15,7 +18,15 @@ export type DeliveryGrantProps = {
 type GrantState = boolean | 'initial' | 'unknown' | 'unsupported';
 type PendingAction = 'loading' | 'saving' | null;
 
-export function DeliveryGrantControl({ peer, onReadGrant, onSetGrant, onReadProtection, onRequestDelivery }: DeliveryGrantProps) {
+export function DeliveryGrantControl({
+  peer,
+  contactName,
+  showRequestPermission = false,
+  onReadGrant,
+  onSetGrant,
+  onReadProtection,
+  onRequestDelivery,
+}: DeliveryGrantProps) {
   const styles = useStyles();
   const [grant, setGrant] = useState<GrantState>('initial');
   const [pendingAction, setPendingAction] = useState<PendingAction>('loading');
@@ -42,8 +53,11 @@ export function DeliveryGrantControl({ peer, onReadGrant, onSetGrant, onReadProt
     try {
       let confirmed: boolean;
       if (allowed === undefined) {
-        const protection = await onReadProtectionRef.current();
-        confirmed = await onReadGrantRef.current(peer);
+        const [protection, currentGrant] = await Promise.all([
+          onReadProtectionRef.current(),
+          onReadGrantRef.current(peer),
+        ]);
+        confirmed = currentGrant;
         if (active.current === request) setProtectedInbox(protection);
       } else {
         await onSetGrantRef.current(peer, allowed);
@@ -85,26 +99,26 @@ export function DeliveryGrantControl({ peer, onReadGrant, onSetGrant, onReadProt
     }
   };
 
+  const targetName = contactName?.trim();
+  const contactRef = targetName || 'this contact';
   const isBusy = pendingAction !== null;
   const isSendingRequest = requestStatus === 'sending';
   const isStatusError = !isBusy && (grant === 'unknown' || grant === 'unsupported');
-  const status = pendingAction === 'loading' ? 'Checking permission…'
-    : pendingAction === 'saving' ? 'Updating permission…'
-    : grant === 'unsupported' ? 'This relay does not support delivery controls, or the contact is unavailable.'
-    : grant === 'unknown' ? 'Could not confirm the current permission.'
-    : grant === 'initial' ? 'Checking permission…'
-    : grant ? 'Delivery allowed' : protectedInbox ? 'Delivery not allowed' : 'No explicit delivery grant';
+  const status = pendingAction === 'loading' ? 'Checking messaging access…'
+    : pendingAction === 'saving' ? 'Updating messaging access…'
+    : grant === 'unsupported' ? 'This relay does not support messaging controls, or this contact is unavailable.'
+    : grant === 'unknown' ? 'Could not confirm messaging access.'
+    : grant === 'initial' ? 'Checking messaging access…'
+    : grant ? 'Can message you' : protectedInbox ? 'Cannot message you' : 'Not individually allowed';
 
-  const grantActionDisabled = isBusy || isSendingRequest;
   const grantActionLabel = typeof grant !== 'boolean'
-    ? 'Check permission again'
-    : grant ? 'Revoke delivery' : 'Allow delivery';
-  const requestDisabled = isBusy || isSendingRequest;
-  const requestLabel = isSendingRequest ? 'Requesting…' : 'Request permission to send';
+    ? 'Check again'
+    : grant ? 'Stop allowing messages' : targetName ? `Allow messages from ${targetName}` : 'Allow messages';
+  const grantActionVariant = grant === false ? 'primary' : 'secondary';
 
   return (
     <View style={styles.section}>
-      <Text style={styles.detail}>Manage this contact’s permission to send you future texts and photos.</Text>
+      <Text style={styles.detail}>Control whether {contactRef} can send you new messages.</Text>
       <Text
         accessibilityRole={isStatusError ? 'alert' : undefined}
         accessibilityLiveRegion="polite"
@@ -113,27 +127,32 @@ export function DeliveryGrantControl({ peer, onReadGrant, onSetGrant, onReadProt
         {status}
       </Text>
       {typeof grant === 'boolean' && !protectedInbox && (
-        <Text style={styles.detail}>Inbox protection is off. Revoking a grant alone does not prevent delivery. You can enable protection in Settings.</Text>
+        <Text style={styles.detail}>
+          Inbox protection is off. Stopping messages here won’t block incoming messages until you enable inbox protection in Settings.
+        </Text>
       )}
       {grant !== 'initial' && (
-        <TouchableOpacity
-          accessible
-          accessibilityRole="button"
-          accessibilityLabel={grantActionLabel}
-          accessibilityState={{ disabled: grantActionDisabled, busy: isBusy }}
-          aria-busy={isBusy}
-          disabled={grantActionDisabled}
-          style={[styles.action, grantActionDisabled && styles.actionDisabled]}
+        <ActionButton
+          label={grantActionLabel}
+          variant={grantActionVariant}
+          busy={isBusy}
+          disabled={isSendingRequest}
+          deferBusyFeedback
           onPress={() => void run(typeof grant === 'boolean' ? !grant : undefined)}
-        >
-          <Text style={styles.label}>{grantActionLabel}</Text>
-        </TouchableOpacity>
+        />
       )}
-      {typeof grant === 'boolean' && (
-        <>
-          <Text style={styles.detail}>To send to this contact, you can request permission without sending a message or photo.</Text>
+      {typeof grant === 'boolean' && showRequestPermission && (
+        <View style={styles.requestSection}>
+          <View style={styles.divider} />
+          <Text style={styles.detail}>
+            Ask {contactRef} to let you message them. No message content is sent with this request.
+          </Text>
           {requestStatus === 'submitted' ? (
-            <Text accessibilityLiveRegion="polite" style={styles.status}>Request submitted. This does not mean you can send yet.</Text>
+            <Text accessibilityLiveRegion="polite" style={styles.status}>
+              {targetName
+                ? `Request sent. Waiting for ${targetName} to accept before you can send messages.`
+                : 'Request sent. Waiting for this contact to accept before you can send messages.'}
+            </Text>
           ) : (
             <>
               {requestStatus === 'limited' && (
@@ -143,35 +162,30 @@ export function DeliveryGrantControl({ peer, onReadGrant, onSetGrant, onReadProt
               )}
               {requestStatus === 'unknown' && (
                 <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={[styles.detail, styles.error]}>
-                  Could not confirm the request.
+                  Could not confirm the request. Try again.
                 </Text>
               )}
-              <TouchableOpacity
-                accessible
-                accessibilityRole="button"
-                accessibilityLabel={requestLabel}
-                accessibilityState={{ disabled: requestDisabled, busy: isSendingRequest }}
-                aria-busy={isSendingRequest}
-                disabled={requestDisabled}
-                style={[styles.action, requestDisabled && styles.actionDisabled]}
+              <ActionButton
+                label="Request to message"
+                variant="primary"
+                busy={isSendingRequest}
+                disabled={isBusy}
+                deferBusyFeedback
                 onPress={() => void sendRequest()}
-              >
-                <Text style={styles.label}>{requestLabel}</Text>
-              </TouchableOpacity>
+              />
             </>
           )}
-        </>
+        </View>
       )}
     </View>
   );
 }
 
 const useStyles = themedStyles(LucidColors => StyleSheet.create({
-  section: { alignItems: 'center', gap: 8 },
+  section: { alignSelf: 'stretch', gap: 10 },
+  requestSection: { alignSelf: 'stretch', gap: 10, marginTop: 4 },
+  divider: { height: StyleSheet.hairlineWidth ?? 1, backgroundColor: LucidColors.outlineVariant },
   detail: { textAlign: 'center', color: LucidColors.onSurfaceVariant, fontFamily: LucidFonts.interRegular },
   status: { textAlign: 'center', color: LucidColors.onSurface, fontFamily: LucidFonts.interSemiBold },
-  error: { color: LucidColors.error },
-  action: { minHeight: 48, paddingHorizontal: 16, justifyContent: 'center', alignItems: 'center' },
-  actionDisabled: { opacity: 0.5 },
-  label: { textAlign: 'center', color: LucidColors.primary, fontFamily: LucidFonts.interSemiBold },
+  error: { color: LucidColors.errorText },
 }));
