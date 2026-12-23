@@ -1113,21 +1113,27 @@ describe('ChatView message actions', () => {
       expect(listeners.keyboardDidHide?.size).toBe(2);
       expect(listeners.keyboardWillShow?.size ?? 0).toBe(0);
 
+      const backdrop = () => screen.getByTestId('contact-modal-backdrop');
       const kav = () => screen.getByTestId('contact-modal-keyboard-avoiding');
       const modalScrollStyle = () => StyleSheet.flatten(screen.getByTestId('contact-modal-scroll').props.contentContainerStyle);
-      expect(kav().props.behavior).toBe('height');
+      expect(StyleSheet.flatten(backdrop().props.style).flex).toBe(1);
+      expect(kav().props.behavior).toBeUndefined();
       expect(kav().props.enabled).toBe(false);
-      expect(modalScrollStyle().justifyContent).toBe('flex-start');
-      expect(modalScrollStyle().paddingTop).toBe(28 + 24);
+      expect(modalScrollStyle().justifyContent).toBe('center');
+      expect(modalScrollStyle().paddingTop).toBe(28 + 16);
       expect(modalScrollStyle().paddingBottom).toBe(34 + 16);
 
       emitKeyboard('keyboardDidShow', { endCoordinates: { height: 320 } });
-      expect(kav().props.behavior).toBe('height');
-      expect(kav().props.enabled).toBe(true);
+      expect(kav().props.behavior).toBeUndefined();
+      expect(kav().props.enabled).toBe(false);
+      expect(modalScrollStyle().justifyContent).toBe('flex-start');
+      expect(modalScrollStyle().paddingTop).toBe(28 + 24);
       expect(modalScrollStyle().paddingBottom).toBe(34 + 16 + 320);
 
       emitKeyboard('keyboardDidHide');
       expect(kav().props.enabled).toBe(false);
+      expect(modalScrollStyle().justifyContent).toBe('center');
+      expect(modalScrollStyle().paddingTop).toBe(28 + 16);
       expect(modalScrollStyle().paddingBottom).toBe(34 + 16);
 
       // Returning to profile removes rename keyboard listeners and restores centered layout.
@@ -1160,12 +1166,14 @@ describe('ChatView message actions', () => {
 
       expect(kav().props.behavior).toBe('padding');
       expect(kav().props.enabled).toBe(true);
-      expect(modalScrollStyle().justifyContent).toBe('flex-start');
+      expect(modalScrollStyle().justifyContent).toBe('center');
 
       emitKeyboard('keyboardWillShow', { endCoordinates: { height: 336 } });
+      expect(modalScrollStyle().justifyContent).toBe('flex-start');
       expect(modalScrollStyle().paddingBottom).toBe(34 + 16 + 336);
 
       emitKeyboard('keyboardWillHide');
+      expect(modalScrollStyle().justifyContent).toBe('center');
       expect(modalScrollStyle().paddingBottom).toBe(34 + 16);
 
       await tap(screen.getByRole('button', { name: 'Cancel' }));

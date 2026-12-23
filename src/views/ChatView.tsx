@@ -1040,6 +1040,8 @@ export default function ChatView({
       <PrivacyModal
         visible={activeModal !== null}
         transparent
+        statusBarTranslucent
+        navigationBarTranslucent
         animationType="fade"
         onRequestClose={closeProfile}
         onDismiss={() => {
@@ -1049,29 +1051,30 @@ export default function ChatView({
           }
         }}
       >
-        <KeyboardAvoidingView
-          testID="contact-modal-keyboard-avoiding"
-          style={styles.modalOverlay}
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-          enabled={Platform.OS === 'ios' || (activeModal === 'rename' && renameKeyboardHeight > 0)}
-        >
-          <ScrollView
-            testID="contact-modal-scroll"
-            contentContainerStyle={[
-              styles.modalContent,
-              activeModal === 'rename' && styles.renameModalContent,
-              {
-                paddingTop:
-                  activeModal === 'rename'
-                    ? Math.max(24, (insets.top ?? 0) + 24)
-                    : Math.max(16, (insets.top ?? 0) + 16),
-                paddingBottom:
-                  Math.max(16, (insets.bottom ?? 0) + 16)
-                  + (activeModal === 'rename' ? renameKeyboardHeight : 0),
-              },
-            ]}
-            keyboardShouldPersistTaps="handled"
+        <View testID="contact-modal-backdrop" style={styles.modalOverlay}>
+          <KeyboardAvoidingView
+            testID="contact-modal-keyboard-avoiding"
+            style={styles.modalKeyboardContainer}
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            enabled={Platform.OS === 'ios'}
           >
+            <ScrollView
+              testID="contact-modal-scroll"
+              contentContainerStyle={[
+                styles.modalContent,
+                activeModal === 'rename' && renameKeyboardHeight > 0 && styles.renameModalContent,
+                {
+                  paddingTop:
+                    activeModal === 'rename' && renameKeyboardHeight > 0
+                      ? Math.max(24, (insets.top ?? 0) + 24)
+                      : Math.max(16, (insets.top ?? 0) + 16),
+                  paddingBottom:
+                    Math.max(16, (insets.bottom ?? 0) + 16)
+                    + (activeModal === 'rename' ? renameKeyboardHeight : 0),
+                },
+              ]}
+              keyboardShouldPersistTaps="handled"
+            >
             <View style={styles.profileCard} accessibilityViewIsModal onAccessibilityEscape={closeProfile}>
               {activeModal === 'rename' ? (
                 <>
@@ -1313,8 +1316,9 @@ export default function ChatView({
                 </TouchableOpacity>
               )}
             </View>
-          </ScrollView>
-        </KeyboardAvoidingView>
+            </ScrollView>
+          </KeyboardAvoidingView>
+        </View>
       </PrivacyModal>
 
       {/* ── Message Actions Modal ─────────────────────────────────────────── */}
@@ -1525,6 +1529,7 @@ const useStyles = themedStyles((LucidColors) => {
   safetyLabel: { fontSize: 12, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurfaceVariant, textTransform: 'uppercase', letterSpacing: 1.1 },
   safetyHint: { fontSize: 12, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant, textAlign: 'center' },
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0, 0, 0, 0.55)' },
+  modalKeyboardContainer: { flex: 1 },
   modalContent: { flexGrow: 1, justifyContent: 'center', padding: 16 },
   renameModalContent: { justifyContent: 'flex-start' },
   modalAction: { color: LucidColors.primary, fontFamily: LucidFonts.interSemiBold },

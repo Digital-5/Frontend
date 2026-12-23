@@ -1214,16 +1214,24 @@ test('ChatView stacked banners use responsive reviewOverlay cap and Contact Rena
     await tap(screen.getByLabelText('View profile for Friend'));
     await tap(screen.getByLabelText('Edit display name'));
 
-    // Android keyboardDidShow updates modal bottom padding and upper-half alignment.
+    // Android keyboardDidShow updates modal bottom padding and upper-half alignment without shrinking the backdrop.
     act(() => {
       keyboardListeners.keyboardDidShow?.forEach((fn) => fn({ endCoordinates: { height: 310 } }));
     });
     const kav = screen.getByTestId('contact-modal-keyboard-avoiding');
-    expect(kav.props.behavior).toBe('height');
-    expect(kav.props.enabled).toBe(true);
+    expect(kav.props.behavior).toBeUndefined();
+    expect(kav.props.enabled).toBe(false);
     const modalScrollStyle = flattenStyle(screen.getByTestId('contact-modal-scroll').props.contentContainerStyle);
     expect(modalScrollStyle.justifyContent).toBe('flex-start');
     expect(modalScrollStyle.paddingBottom).toBe(16 + 310);
+
+    // Manually dismissing the keyboard returns the rename card to centered alignment.
+    act(() => {
+      keyboardListeners.keyboardDidHide?.forEach((fn) => fn());
+    });
+    const dismissedScrollStyle = flattenStyle(screen.getByTestId('contact-modal-scroll').props.contentContainerStyle);
+    expect(dismissedScrollStyle.justifyContent).toBe('center');
+    expect(dismissedScrollStyle.paddingBottom).toBe(16);
 
     // Soft limit blocks Save at 62 chars, allows Save at 60 chars, and persists via Messenger.renameContact.
     const input = screen.getByLabelText('Contact name');
