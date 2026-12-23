@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   Alert,
   FlatList,
@@ -32,6 +32,7 @@ import { DeliveryGrantControl, type DeliveryGrantProps } from '../components/Del
 import { PhotoAction } from '../components/PhotoAction';
 import { PhotoBubble } from '../components/PhotoBubble';
 import { PhotoViewerModal } from '../components/PhotoViewerModal';
+import { SwipeToReplyRow } from '../components/SwipeToReplyRow';
 import { PhotoAccessError } from './photoPicker';
 import type { ChatMessage, ReplyRef } from '../service/Messenger';
 import { canRetry, failureHint, formatMessageTime, messageAccessibilityLabel, sendStatus, textStatusLabel } from './messageMeta';
@@ -41,6 +42,10 @@ const HEADER_CONTENT_HEIGHT = 60;
 const INPUT_BAR_CONTENT_HEIGHT = 68;
 const REPLY_PREVIEW_HEIGHT = 52;
 const BUBBLE_TAIL_PATH = 'M0 0 H2 C2 9 5 14 10 16 C12 16.8 12 18 10 18 H0 Z';
+export const JUMP_HIGHLIGHT_DURATION_MS = 1600;
+export const SCROLL_RETRY_DELAY_MS = 150;
+export const FALLBACK_ITEM_HEIGHT = 72;
+const MAX_SCROLL_RETRIES = 3;
 
 const showAlert = (title: string, text: string) => {
   if (Platform.OS === 'web') window.alert(text);
@@ -115,12 +120,38 @@ export default function ChatView({
   const [activeModal, setActiveModal] = useState<'profile' | 'rename' | null>(null);
   const [actionMessage, setActionMessage] = useState<ChatMessage | null>(null);
   const [replyingTo, setReplyingTo] = useState<ReplyRef | null>(null);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [alias, setAlias] = useState('');
   const [renameError, setRenameError] = useState('');
   const [saving, setSaving] = useState(false);
   const [viewerPhoto, setViewerPhoto] = useState<{ base64: string; label: string; timestamp: number } | null>(null);
   // Locks a retry before the bubble re-renders as pending, so double taps send once.
   const retrying = useRef(new Set<string>());
+  const reversedMessagesRef = useRef(reversedMessages);
+  reversedMessagesRef.current = reversedMessages;
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollRetryCountRef = useRef(0);
+  const pendingScrollTargetIdRef = useRef<string | null>(null);
+
+  const clearJumpTimers = useCallback(() => {
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    if (scrollRetryTimerRef.current !== null) {
+      clearTimeout(scrollRetryTimerRef.current);
+      scrollRetryTimerRef.current = null;
+    }
+    scrollRetryCountRef.current = 0;
+    pendingScrollTargetIdRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    clearJumpTimers();
+    setHighlightedMessageId(null);
+    return clearJumpTimers;
+  }, [peer, clearJumpTimers]);
 
   useEffect(() => {
     const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
@@ -209,6 +240,78 @@ export default function ChatView({
     }
   };
 
+  const jumpToMessage = (targetId?: string) => {
+    if (!targetId) return;
+    const index = reversedMessages.findIndex((m) => m.id === targetId);
+    if (index === -1) return;
+
+    clearJumpTimers();
+    pendingScrollTargetIdRef.current = targetId;
+    flatListRef.current?.scrollToIndex?.({ index, animated: true, viewPosition: 0.5 });
+
+    setHighlightedMessageId(targetId);
+    highlightTimerRef.current = setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedMessageId((current) => (current === targetId ? null : current));
+    }, JUMP_HIGHLIGHT_DURATION_MS);
+  };
+
+  const handleScrollToIndexFailed = (info: {
+    index: number;
+    highestMeasuredFrameIndex: number;
+    averageItemLength: number;
+  }) => {
+    const pendingId = pendingScrollTargetIdRef.current;
+    if (pendingId === null) {
+      if (scrollRetryTimerRef.current !== null) {
+        clearTimeout(scrollRetryTimerRef.current);
+        scrollRetryTimerRef.current = null;
+      }
+      scrollRetryCountRef.current = 0;
+      return;
+    }
+
+    const targetIndex = reversedMessagesRef.current.findIndex((m) => m.id === pendingId);
+    if (targetIndex === -1) {
+      if (scrollRetryTimerRef.current !== null) {
+        clearTimeout(scrollRetryTimerRef.current);
+        scrollRetryTimerRef.current = null;
+      }
+      scrollRetryCountRef.current = 0;
+      pendingScrollTargetIdRef.current = null;
+      return;
+    }
+
+    if (scrollRetryCountRef.current >= MAX_SCROLL_RETRIES) return;
+    scrollRetryCountRef.current += 1;
+
+    const avgLength =
+      Number.isFinite(info.averageItemLength) && info.averageItemLength > 0
+        ? info.averageItemLength
+        : FALLBACK_ITEM_HEIGHT;
+    const offset = Math.max(0, avgLength * targetIndex);
+    flatListRef.current?.scrollToOffset?.({ offset, animated: true });
+
+    if (scrollRetryTimerRef.current !== null) {
+      clearTimeout(scrollRetryTimerRef.current);
+    }
+    scrollRetryTimerRef.current = setTimeout(() => {
+      scrollRetryTimerRef.current = null;
+      const currentPendingId = pendingScrollTargetIdRef.current;
+      if (currentPendingId === null) return;
+      const retryIndex = reversedMessagesRef.current.findIndex((m) => m.id === currentPendingId);
+      if (retryIndex === -1) {
+        pendingScrollTargetIdRef.current = null;
+        return;
+      }
+      flatListRef.current?.scrollToIndex?.({
+        index: retryIndex,
+        animated: true,
+        viewPosition: 0.5,
+      });
+    }, SCROLL_RETRY_DELAY_MS);
+  };
+
   return (
     <KeyboardAvoidingView
       style={styles.container}
@@ -223,8 +326,10 @@ export default function ChatView({
         <FlatList
           style={{ flex: 1 }}
           data={reversedMessages}
+          extraData={highlightedMessageId}
           inverted
           ref={flatListRef}
+          onScrollToIndexFailed={handleScrollToIndexFailed}
           alwaysBounceVertical
           bounces
           overScrollMode="always"
@@ -253,14 +358,20 @@ export default function ChatView({
             }
             if (item.photo) {
               return (
-                <PhotoBubble
-                  message={item}
-                  peer={peer}
-                  onLoad={onLoadPhoto}
-                  onRetry={onRetry}
-                  onOpen={setViewerPhoto}
-                  onLongPress={() => setActionMessage(item)}
-                />
+                <SwipeToReplyRow
+                  testID={`message-row-${item.id}`}
+                  highlighted={highlightedMessageId === item.id}
+                  onReply={() => handleReply(item)}
+                >
+                  <PhotoBubble
+                    message={item}
+                    peer={peer}
+                    onLoad={onLoadPhoto}
+                    onRetry={onRetry}
+                    onOpen={setViewerPhoto}
+                    onLongPress={() => setActionMessage(item)}
+                  />
+                </SwipeToReplyRow>
               );
             }
             const { isSent } = item;
@@ -282,74 +393,94 @@ export default function ChatView({
               onRetry(peer, item.id).catch(() => undefined).finally(() => retrying.current.delete(item.id));
             };
             return (
-              <Pressable
-                onPress={retryable ? retry : undefined}
-                onLongPress={() => setActionMessage(item)}
-                accessible
-                accessibilityRole={retryable ? 'button' : undefined}
-                accessibilityLabel={messageAccessibilityLabel(item)}
-                accessibilityHint={retryable ? item.failureReason === 'deliveryDenied' ? DELIVERY_DENIED_HINT : 'Double tap to retry sending' : undefined}
-                needsOffscreenAlphaCompositing={isPending}
-                style={[
-                  styles.bubble,
-                  isSent ? styles.sentBubble : styles.receivedBubble,
-                  { backgroundColor: bubbleColor },
-                  isPending && styles.pendingBubble,
-                ]}
+              <SwipeToReplyRow
+                testID={`message-row-${item.id}`}
+                highlighted={highlightedMessageId === item.id}
+                onReply={() => handleReply(item)}
               >
-                <Svg
-                  aria-hidden
-                  width={12}
-                  height={18}
-                  viewBox="0 0 12 18"
-                  pointerEvents="none"
-                  style={[styles.bubbleTail, isSent ? styles.sentTail : styles.receivedTail]}
+                <Pressable
+                  onPress={retryable ? retry : undefined}
+                  onLongPress={() => setActionMessage(item)}
+                  accessible={!item.replyTo}
+                  accessibilityRole={retryable ? 'button' : undefined}
+                  accessibilityLabel={messageAccessibilityLabel(item)}
+                  accessibilityHint={retryable ? item.failureReason === 'deliveryDenied' ? DELIVERY_DENIED_HINT : 'Double tap to retry sending' : undefined}
+                  needsOffscreenAlphaCompositing={isPending}
+                  style={[
+                    styles.bubble,
+                    isSent ? styles.sentBubble : styles.receivedBubble,
+                    { backgroundColor: bubbleColor },
+                    isPending && styles.pendingBubble,
+                  ]}
                 >
-                  <Path
-                    d={BUBBLE_TAIL_PATH}
-                    fill={bubbleColor}
-                    transform={isSent ? undefined : 'translate(12 0) scale(-1 1)'}
-                  />
-                </Svg>
-                {item.replyTo && (
-                  <View style={[styles.replyQuote, isSent ? styles.sentReplyQuote : styles.receivedReplyQuote]}>
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.replyQuoteAuthor, isSent ? styles.sentReplyAuthor : styles.receivedReplyAuthor]}
+                  <Svg
+                    aria-hidden
+                    width={12}
+                    height={18}
+                    viewBox="0 0 12 18"
+                    pointerEvents="none"
+                    style={[styles.bubbleTail, isSent ? styles.sentTail : styles.receivedTail]}
+                  >
+                    <Path
+                      d={BUBBLE_TAIL_PATH}
+                      fill={bubbleColor}
+                      transform={isSent ? undefined : 'translate(12 0) scale(-1 1)'}
+                    />
+                  </Svg>
+                  {item.replyTo && (
+                    <Pressable
+                      testID={`reply-quote-${item.id}`}
+                      onPress={(event) => {
+                        event?.stopPropagation?.();
+                        jumpToMessage(item.replyTo?.id);
+                      }}
+                      onLongPress={(event) => {
+                        event?.stopPropagation?.();
+                        setActionMessage(item);
+                      }}
+                      accessible
+                      accessibilityRole="button"
+                      accessibilityLabel={`Jump to original message from ${item.replyTo.author}`}
+                      style={[styles.replyQuote, isSent ? styles.sentReplyQuote : styles.receivedReplyQuote]}
                     >
-                      {item.replyTo.author}
-                    </Text>
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.replyQuoteSnippet, { color: textColor }]}
-                    >
-                      {item.replyTo.snippet}
-                    </Text>
-                  </View>
-                )}
-                {isSent ? (
-                  <>
-                    {/* Glyph-free spacer that reserves room on the last line for the time pinned to the corner. */}
-                    <Text style={[styles.messageText, { color: textColor }]}>
-                      {item.text}{isFailed ? ` ${failureHint(item)}` : ''}
-                      {status && status !== 'failed' && status !== 'sending' && (
-                        <Text style={styles.statusCaption}>{`\n${textStatusLabel(item)}${item.retryExact ? ' — tap to retry' : ''}`}</Text>
-                      )}
-                      {isFailed && item.failureReason === 'deliveryDenied' ? `\n${DELIVERY_DENIED_HINT}` : ''}
-                      <Text style={styles.metaSpacer} accessible={false} importantForAccessibility="no">
-                        {metaSpacer(time)}
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.replyQuoteAuthor, isSent ? styles.sentReplyAuthor : styles.receivedReplyAuthor]}
+                      >
+                        {item.replyTo.author}
                       </Text>
-                    </Text>
-                    {meta}
-                  </>
-                ) : (
-                  // The time sits in its own column left of the text.
-                  <View style={styles.receivedContent}>
-                    {meta}
-                    <Text style={[styles.messageText, { color: textColor }]}>{item.text}</Text>
-                  </View>
-                )}
-              </Pressable>
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.replyQuoteSnippet, { color: textColor }]}
+                      >
+                        {item.replyTo.snippet}
+                      </Text>
+                    </Pressable>
+                  )}
+                  {isSent ? (
+                    <>
+                      {/* Glyph-free spacer that reserves room on the last line for the time pinned to the corner. */}
+                      <Text style={[styles.messageText, { color: textColor }]}>
+                        {item.text}{isFailed ? ` ${failureHint(item)}` : ''}
+                        {status && status !== 'failed' && status !== 'sending' && (
+                          <Text style={styles.statusCaption}>{`\n${textStatusLabel(item)}${item.retryExact ? ' — tap to retry' : ''}`}</Text>
+                        )}
+                        {isFailed && item.failureReason === 'deliveryDenied' ? `\n${DELIVERY_DENIED_HINT}` : ''}
+                        <Text style={styles.metaSpacer} accessible={false} importantForAccessibility="no">
+                          {metaSpacer(time)}
+                        </Text>
+                      </Text>
+                      {meta}
+                    </>
+                  ) : (
+                    // The time sits in its own column left of the text.
+                    <View style={styles.receivedContent}>
+                      {meta}
+                      <Text style={[styles.messageText, { color: textColor }]}>{item.text}</Text>
+                    </View>
+                  )}
+                </Pressable>
+              </SwipeToReplyRow>
             );
           }}
           keyExtractor={(item) => item.id}
