@@ -37,15 +37,15 @@ type ShieldConfig = {
 const IDENTITY_SHIELD: Record<IdentityStatus, ShieldConfig> = {
   verified: {
     icon: 'shield-checkmark',
-    label: 'Identity verified — compare security codes',
+    label: 'Identity verified — verify safety number',
   },
   unverified: {
     icon: 'shield-outline',
-    label: 'Identity unverified — compare security codes',
+    label: 'Identity unverified — verify safety number',
   },
   required: {
     icon: 'shield',
-    label: 'Security code verification required — compare security codes',
+    label: 'Safety number verification required — verify safety number',
   },
 };
 

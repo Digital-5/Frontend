@@ -1,6 +1,6 @@
 import { call } from '../crypto/engine';
 import type { StoredKey } from '../crypto/core';
-import type { PublicKeyUpload } from 'signal-protocol-react-lib';
+import type { PublicKeyUpload, SafetyNumberQrResult } from 'signal-protocol-react-lib';
 import * as api from './api';
 import { DeliveryDeniedError } from './DeliveryDenied';
 import { PROFILE_LIMITS } from './profileLimits';
@@ -17,6 +17,7 @@ import { committed, updateFile, readMedia, writeMedia, matches, wipeChatFiles } 
 import { jobs, editJobs, putOut, mediaKey, uploadKey, pack, unpack, scope, type Incoming, type Outgoing, type PhotoView } from './PhotoJobs';
 
 export type { ReplyOwner, ReplyRef } from './ReplyProtocol';
+export type { SafetyNumberQrResult } from 'signal-protocol-react-lib';
 
 const ONE_TIME_TARGET = 10;
 // Refill to ONE_TIME_TARGET once the server-side pool drops below this.
@@ -35,7 +36,14 @@ export type Contact = {
   userId: string;
   name: string;
   username?: string;
+  /** Legacy per-key fingerprint used internally for identity-change pinning. */
   fingerprint?: string;
+  /** Peer's base64 EncodeEC public identity key for computing the symmetric safety number. */
+  remoteIdentityKey?: string;
+  /** Cached symmetric 60-digit (12x5) decimal safety number for this conversation. */
+  safetyNumber?: string;
+  /** Cached privacy-preserving QR URI ("D5:sn:1:...") for this conversation. */
+  safetyNumberQr?: string;
   /** A replacement identity always requires an explicit match before sending. */
   trustRequired?: boolean;
   trustRevision?: number; // invalidates a comparison across a mismatch or another rotation
@@ -68,8 +76,10 @@ export type ChatMessage = {
   cancelled?: boolean;
   /** System notice instead of a chat message. */
   kind?: 'identity-changed';
-  /** For identity-changed notices: the contact's new safety number. */
+  /** For identity-changed notices: internal peer fingerprint for pinning/deduplication. */
   fingerprint?: string;
+  /** For identity-changed notices: symmetric 60-digit decimal safety number at the time of the change. */
+  safetyNumber?: string;
   failureReason?: 'deliveryDenied' | 'prekeyUnavailable' | 'inboxFull';
   /** A denied prekey lookup allocated neither an envelope nor a ratchet step. */
   prekeyDenied?: boolean;
@@ -659,10 +669,18 @@ async function forgetPeerSessions(peer: string) {
 
 // Persist the barrier first: recovery must stop queued sends even if cancellation is interrupted.
 async function pauseDelivery(peer: string, rejectedFingerprint?: string, definitelyRejectedId?: string) {
-  await editContact(peer, current => ({
-    ...visibleContact(peer, current), trustRequired: true, trustRevision: (current?.trustRevision ?? 0) + 1,
-    verifiedFingerprint: undefined, rejectedFingerprint: rejectedFingerprint ?? current?.rejectedFingerprint,
-  }));
+  await editContact(peer, current => {
+    const nextRejected = rejectedFingerprint ?? current?.rejectedFingerprint;
+    const hideCurrentCode = !!nextRejected && current?.fingerprint === nextRejected;
+    return {
+      ...visibleContact(peer, current),
+      trustRequired: true,
+      trustRevision: (current?.trustRevision ?? 0) + 1,
+      verifiedFingerprint: undefined,
+      rejectedFingerprint: nextRejected,
+      ...(hideCurrentCode ? { safetyNumber: undefined, safetyNumberQr: undefined } : {}),
+    };
+  });
   const self = await selfId();
   await texts.invalidate(self, peer, definitelyRejectedId);
   await cancelPhotos(self, peer);
@@ -673,40 +691,97 @@ async function retireIdentity(peer: string, fingerprint: string | undefined, def
   await forgetPeerSessions(peer);
 }
 
-// Complete invalidation before publishing the new fingerprint. The inbox journal
-// may replay after any write, including between the notice and contact commit.
-async function recordIdentity(peer: string, fingerprint: string, username?: string | null, previous?: string) {
-  const known = (await loadContact(peer))?.fingerprint ?? previous;
-  if (known && known !== fingerprint) await retireIdentity(peer, known);
-  return publishIdentity(peer, known, fingerprint, username);
+async function computeSymmetricSafety(peer: string, remoteIdentityKey?: string) {
+  if (!remoteIdentityKey) return undefined;
+  try {
+    const [localId, identity] = await Promise.all([selfId(), getIdentity()]);
+    const [safetyNumber, safetyNumberQr] = await Promise.all([
+      call('safetyNumber', { identity, localId, remoteId: peer, remoteIdentityKey }),
+      call('safetyNumberQr', { identity, localId, remoteId: peer, remoteIdentityKey }),
+    ]);
+    return { safetyNumber, safetyNumberQr };
+  } catch {
+    return undefined;
+  }
 }
 
-async function publishIdentity(peer: string, known: string | undefined, fingerprint: string, username?: string | null) {
-  if (known === fingerprint) return false;
+// Complete invalidation before publishing the new fingerprint. The inbox journal
+// may replay after any write, including between the notice and contact commit.
+async function recordIdentity(
+  peer: string,
+  fingerprint: string,
+  username?: string | null,
+  previous?: string,
+  remoteIdentityKey?: string,
+) {
+  const known = (await loadContact(peer))?.fingerprint ?? previous;
+  if (known && known !== fingerprint) await retireIdentity(peer, known);
+  return publishIdentity(peer, known, fingerprint, username, remoteIdentityKey);
+}
+
+async function publishIdentity(
+  peer: string,
+  known: string | undefined,
+  fingerprint: string,
+  username?: string | null,
+  remoteIdentityKey?: string,
+) {
+  if (known === fingerprint) {
+    if (remoteIdentityKey) {
+      const current = await loadContact(peer);
+      if (current && !current.remoteIdentityKey) {
+        const symmetric = await computeSymmetricSafety(peer, remoteIdentityKey);
+        await upsertContact(peer, { remoteIdentityKey, ...(symmetric ?? {}) });
+      }
+    }
+    return false;
+  }
+  const symmetric = await computeSymmetricSafety(peer, remoteIdentityKey);
   if (!known) {
-    await upsertContact(peer, { fingerprint, ...(username && { username }) });
+    await upsertContact(peer, {
+      fingerprint,
+      ...(remoteIdentityKey && { remoteIdentityKey }),
+      ...(symmetric ?? {}),
+      ...(username && { username }),
+    });
     return false;
   }
   const now = Date.now();
   await editMessages(peer, messages => {
     const latest = messages.findLast(m => m.kind === 'identity-changed');
-    if (latest?.fingerprint !== fingerprint) messages.push({ id: newId(), kind: 'identity-changed', text: '',
-      isSent: false, timestamp: now, fingerprint });
+    if (latest?.fingerprint !== fingerprint) {
+      messages.push({
+        id: newId(),
+        kind: 'identity-changed',
+        text: '',
+        isSent: false,
+        timestamp: now,
+        fingerprint,
+        ...(symmetric ? { safetyNumber: symmetric.safetyNumber } : {}),
+      });
+    }
   });
-  await upsertContact(peer, { fingerprint, identityChangedAt: now, rejectedFingerprint: undefined });
+  await upsertContact(peer, {
+    fingerprint,
+    remoteIdentityKey,
+    safetyNumber: symmetric?.safetyNumber,
+    safetyNumberQr: symmetric?.safetyNumberQr,
+    identityChangedAt: now,
+    rejectedFingerprint: undefined,
+  });
   return true;
 }
 
-async function lookupFingerprint(peer: string) {
+async function lookupPeerIdentity(peer: string) {
   const { identityKey } = await api.fetchBundle(await authToken(), peer, DEVICE_ID);
-  return (await call('bundlePeer', { identityKey })).fingerprint;
+  return call('bundlePeer', { identityKey });
 }
 
 // This lookup is optional: the persistent hold stays visible and comparison
 // fetches the code again if offline. Failures saving the new pin must propagate.
 async function refreshRetiredIdentity(peer: string, known: string | undefined) {
-  const fingerprint = await lookupFingerprint(peer).catch(() => undefined);
-  if (fingerprint) await publishIdentity(peer, known, fingerprint);
+  const peerId = await lookupPeerIdentity(peer).catch(() => undefined);
+  if (peerId) await publishIdentity(peer, known, peerId.fingerprint, undefined, peerId.remoteIdentityKey);
 }
 
 async function rejectIdentity(peer: string, definitelyRejectedId?: string) {
@@ -715,28 +790,118 @@ async function rejectIdentity(peer: string, definitelyRejectedId?: string) {
   await refreshRetiredIdentity(peer, known);
 }
 
-export type IdentityComparison = { peer: string; fingerprint: string; ownFingerprint: string; revision: number; heldIds: string[] };
+export type IdentityComparison = {
+  peer: string;
+  fingerprint: string;
+  safetyNumber: string;
+  qrPayload: string;
+  revision: number;
+  heldIds: string[];
+};
+
+async function sessionRemoteKey(peer: string, expectedFingerprint: string): Promise<string | undefined> {
+  const session = await loadSession(peer);
+  if (!session) return undefined;
+  const sp = await call('sessionPeer', { session });
+  return sp.fingerprint === expectedFingerprint && sp.remoteIdentityKey ? sp.remoteIdentityKey : undefined;
+}
+
+async function resolvePeerIdentity(peer: string, contact: StoredContact) {
+  if (!contact.fingerprint || contact.rejectedFingerprint) {
+    return lookupPeerIdentity(peer);
+  }
+  if (contact.remoteIdentityKey) {
+    return { fingerprint: contact.fingerprint, remoteIdentityKey: contact.remoteIdentityKey };
+  }
+  const fromSession = await sessionRemoteKey(peer, contact.fingerprint);
+  if (fromSession) {
+    return { fingerprint: contact.fingerprint, remoteIdentityKey: fromSession };
+  }
+  return lookupPeerIdentity(peer);
+}
 
 /** Never infer trust from a lookup, a displayed code, or the receipt of an INITIAL. */
 export function compareIdentity(peer: string): Promise<IdentityComparison> {
   return exclusive(async () => {
     const contact = await loadContact(peer);
     if (!contact) throw new Error('Contact not found.');
-    const fingerprint = !contact.fingerprint || contact.rejectedFingerprint ? await lookupFingerprint(peer) : contact.fingerprint;
+    const { fingerprint, remoteIdentityKey } = await resolvePeerIdentity(peer, contact);
     if (fingerprint === contact.rejectedFingerprint) throw new Error('Replacement security code unavailable.');
-    if (fingerprint !== contact.fingerprint) await recordIdentity(peer, fingerprint);
+    if (fingerprint !== contact.fingerprint) {
+      await recordIdentity(peer, fingerprint, undefined, undefined, remoteIdentityKey);
+    }
+    const [localId, identity] = await Promise.all([selfId(), getIdentity()]);
+    const [safetyNumber, qrPayload] = await Promise.all([
+      call('safetyNumber', { identity, localId, remoteId: peer, remoteIdentityKey }),
+      call('safetyNumberQr', { identity, localId, remoteId: peer, remoteIdentityKey }),
+    ]);
+    const latest = await loadContact(peer);
+    if (
+      latest &&
+      (latest.remoteIdentityKey !== remoteIdentityKey ||
+        latest.safetyNumber !== safetyNumber ||
+        latest.safetyNumberQr !== qrPayload)
+    ) {
+      await upsertContact(peer, { remoteIdentityKey, safetyNumber, safetyNumberQr: qrPayload });
+    }
     const current = await loadContact(peer);
-    return { peer, fingerprint, revision: current?.trustRevision ?? 0, ownFingerprint: await getOwnSafetyNumber(),
-      heldIds: (await getMessages(peer)).filter(m => m.held).map(m => m.id) };
+    return {
+      peer,
+      fingerprint,
+      safetyNumber,
+      qrPayload,
+      revision: current?.trustRevision ?? 0,
+      heldIds: (await getMessages(peer)).filter(m => m.held).map(m => m.id),
+    };
   });
 }
 
-async function checkComparison({ peer, fingerprint, ownFingerprint, revision }: IdentityComparison) {
+async function checkComparison({ peer, fingerprint, safetyNumber, qrPayload, revision }: IdentityComparison) {
   const contact = await loadContact(peer);
-  if (!fingerprint || fingerprint !== contact?.fingerprint || fingerprint === contact.rejectedFingerprint ||
-      revision !== (contact.trustRevision ?? 0) || ownFingerprint !== await getOwnSafetyNumber()) {
+  if (
+    !fingerprint ||
+    !safetyNumber ||
+    !qrPayload ||
+    fingerprint !== contact?.fingerprint ||
+    fingerprint === contact.rejectedFingerprint ||
+    revision !== (contact.trustRevision ?? 0)
+  ) {
     throw new Error('The security code changed. Compare again.');
   }
+  const remoteIdentityKey = contact.remoteIdentityKey ?? await sessionRemoteKey(peer, fingerprint);
+  if (!remoteIdentityKey) {
+    throw new Error('The security code changed. Compare again.');
+  }
+  const [localId, identity] = await Promise.all([selfId(), getIdentity()]);
+  const [currentSafetyNumber, currentQrPayload] = await Promise.all([
+    call('safetyNumber', { identity, localId, remoteId: peer, remoteIdentityKey }),
+    call('safetyNumberQr', { identity, localId, remoteId: peer, remoteIdentityKey }),
+  ]);
+  if (safetyNumber !== currentSafetyNumber || qrPayload !== currentQrPayload) {
+    throw new Error('The security code changed. Compare again.');
+  }
+  return { localId, identity, remoteIdentityKey };
+}
+
+/** Verifies a scanned bidirectional safety number QR payload against the currently reviewed snapshot. */
+export function verifySafetyNumberQr(
+  peer: string,
+  scannedQr: string,
+  review: IdentityComparison,
+): Promise<SafetyNumberQrResult> {
+  return exclusive(async () => {
+    if (review.peer !== peer) {
+      throw new Error('The security code changed. Compare again.');
+    }
+    const { localId, identity, remoteIdentityKey } = await checkComparison(review);
+    return call('verifySafetyNumberQr', {
+      scanned: scannedQr,
+      identity,
+      localId,
+      remoteId: peer,
+      remoteIdentityKey,
+    });
+  });
 }
 
 export function confirmIdentity(review: IdentityComparison) {
@@ -756,6 +921,19 @@ export function confirmIdentity(review: IdentityComparison) {
       if ((await chatRow(peer, message.id))?.held) return;
     }
     await upsertContact(peer, { verifiedFingerprint: fingerprint, trustRequired: false, rejectedFingerprint: undefined });
+  });
+}
+
+/** Clears the local verified mark without setting a mismatch send-block. Nothing here touches the network. */
+export function clearIdentityVerification(review: IdentityComparison) {
+  return exclusive(async () => {
+    const { peer } = review;
+    await checkComparison(review);
+    await editContact(peer, current => current && ({
+      ...current,
+      verifiedFingerprint: undefined,
+      trustRevision: (current.trustRevision ?? 0) + 1,
+    }));
   });
 }
 
@@ -946,9 +1124,9 @@ export function deleteChat(peer: string): Promise<void> {
     // Keep only what the retained ratchet and eventual account erasure need.
     await editContact(peer, current => {
       if (!current) return;
-      const { fingerprint, rejectedFingerprint, trustRequired, trustRevision } = current;
+      const { fingerprint, remoteIdentityKey, rejectedFingerprint, trustRequired, trustRevision } = current;
       return { userId: peer, sessionOnly: true, name: '', lastMessage: '', updatedAt: 0, unread: 0,
-        fingerprint, rejectedFingerprint, trustRequired, trustRevision: (trustRevision ?? 0) + 1 };
+        fingerprint, remoteIdentityKey, rejectedFingerprint, trustRequired, trustRevision: (trustRevision ?? 0) + 1 };
     });
   });
 }
@@ -992,7 +1170,7 @@ async function stageText(peer: string, entry: ChatMessage, matchedFingerprint?: 
       await hold();
       return refreshRetiredIdentity(peer, contact.fingerprint);
     }
-    if (await recordIdentity(peer, out.fingerprint)) return hold();
+    if (await recordIdentity(peer, out.fingerprint, undefined, undefined, out.remoteIdentityKey)) return hold();
   } catch (error) {
     if (!existing && error instanceof api.ApiError && error.status === 403 && error.code !== 'ACCOUNT_INACTIVE') {
       await showText(peer, entry.id, { prekeyDenied: true, failed: true, failureReason: 'deliveryDenied' });
@@ -1149,7 +1327,7 @@ async function advanceOutgoing(self: string, token: string, job: Outgoing, recip
     recipient ??= await photoRecipient(token, peer);
     if (recipient.remoteIdentityKey !== job.recipientIdentityKey) {
       await cancelPhotos(self, peer);
-      await recordIdentity(peer, recipient.fingerprint);
+      await recordIdentity(peer, recipient.fingerprint, undefined, undefined, recipient.remoteIdentityKey);
       throw new Error('Photo recipient changed');
     }
   }
@@ -1237,7 +1415,7 @@ async function stagePhoto(self: string, peer: string, id: string, jpeg: string, 
     if (error instanceof api.ApiError && error.status === 403 && error.code !== 'ACCOUNT_INACTIVE') throw new DeliveryDeniedError();
     throw error;
   });
-  const changed = await recordIdentity(peer, identity.fingerprint);
+  const changed = await recordIdentity(peer, identity.fingerprint, undefined, undefined, identity.remoteIdentityKey);
   if (changed || (await loadContact(peer))?.trustRequired ||
       (previous && previous.recipientIdentityKey !== identity.remoteIdentityKey)) {
     throw new Error('Recipient changed. Choose the photo again.');
@@ -1311,7 +1489,7 @@ export function retryPhoto(peer: string, id: string): Promise<void> {
 }
 
 type Received = {
-  session: string; text: string; fingerprint: string; usedOneTimePreKeyId?: number; usedOneTimeKemPreKeyId?: number;
+  session: string; text: string; fingerprint: string; remoteIdentityKey?: string; usedOneTimePreKeyId?: number; usedOneTimeKemPreKeyId?: number;
   secondary?: boolean; archive?: string; archived?: string[]; previousFingerprint?: string;
 };
 
@@ -1383,7 +1561,7 @@ const writeJournal = (self: string, record: InboxRecord | null) =>
 // bubble, media job, contact, dedupe marker and new private state are all durable.
 async function finishReceive(self: string, record: InboxRecord) {
   const { peer, result, descriptor, localId, envelopeId, timestamp, duplicate } = record;
-  const changed = await recordIdentity(peer, result.fingerprint, record.username, result.previousFingerprint);
+  const changed = await recordIdentity(peer, result.fingerprint, record.username, result.previousFingerprint, result.remoteIdentityKey);
   if (!changed && result.archived) await saveArchived(peer, result.archived);
   if (result.archive) await Store.saveValue(K.crossed(peer), result.archive);
   if (result.secondary) await Store.saveValue(K.crossed(peer), result.session);

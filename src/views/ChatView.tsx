@@ -25,7 +25,7 @@ import { palettes } from '../theme/lucidColors';
 import { useReducedMotion } from '../theme/reducedMotion';
 import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts, { LucidTypeScale } from '../theme/lucidFonts';
-import { ChatHeader, Icon, IdentityChangedNotice, SafetyNumber } from '../components';
+import { ChatHeader, Icon, IdentityChangedNotice } from '../components';
 import ActionButton, { ActionRow } from '../components/ActionButton';
 import { IdentityReview, type IdentityReviewProps } from '../components/IdentityReview';
 import { type BlockedContact, unsupportedDeliveryControls } from '../service/api';
@@ -127,8 +127,6 @@ type ChatViewProps = DeliveryGrantProps & {
   /** Optional chat-level danger-zone actions rendered in the Contact Info sheet when provided. */
   onClearChat?: () => void;
   onDeleteChat?: () => void;
-  /** The contact's safety number as last seen in this chat. */
-  safetyNumber?: string;
   /** Developer diagnostics flag to show verbose delivery captions in bubbles. */
   verboseDeliveryLabels?: boolean;
 };
@@ -164,7 +162,6 @@ export default function ChatView({
   onUnblockContact,
   onClearChat,
   onDeleteChat,
-  safetyNumber,
   verboseDeliveryLabels = false,
 }: ChatViewProps) {
   const mode = useTheme();
@@ -581,6 +578,28 @@ export default function ChatView({
   const hasDangerActions = Boolean(showBlockDanger || onClearChat || onDeleteChat);
   const canSend = !connectionNotice && !!message.trim() && !heldDraft && !loadingMessages && !loadError;
   const photoDisabled = !!connectionNotice || !!loadError || loadingMessages || !!heldDraft || !!trust?.isRequired;
+  const safetyNeedsReview = !!trust.isRequired || !!trust.hasHeld;
+  const safetyVerified = !!trust.isVerified && !safetyNeedsReview;
+  const safetyStatusText = safetyNeedsReview
+    ? 'Safety number changed · Review'
+    : safetyVerified
+      ? 'Verified'
+      : 'Not verified yet';
+  const safetyShieldIcon = safetyNeedsReview
+    ? 'shield'
+    : safetyVerified
+      ? 'shield-checkmark'
+      : 'shield-outline';
+  const safetyShieldColor = safetyNeedsReview
+    ? LucidColors.errorText
+    : safetyVerified
+      ? LucidColors.tertiaryText
+      : LucidColors.primary;
+  const safetyStatusColor = safetyNeedsReview
+    ? LucidColors.errorText
+    : safetyVerified
+      ? LucidColors.tertiaryText
+      : LucidColors.onSurfaceVariant;
 
   useEffect(() => {
     if (heldDraft) setReplyingTo(null);
@@ -834,7 +853,13 @@ export default function ChatView({
           }}
           renderItem={({ item }) => {
             if (item.kind === 'identity-changed') {
-              return <IdentityChangedNotice name={chatPartnerName} fingerprint={item.fingerprint} timestamp={item.timestamp} />;
+              return (
+                <IdentityChangedNotice
+                  name={chatPartnerName}
+                  fingerprint={item.safetyNumber ?? item.fingerprint}
+                  timestamp={item.timestamp}
+                />
+              );
             }
             const optionsButton = Platform.OS === 'web' ? (
               <TouchableOpacity
@@ -1416,37 +1441,45 @@ export default function ChatView({
 
                       <View testID="contact-security-section" style={styles.profileSection}>
                         <Text accessibilityRole="header" style={styles.sectionHeader}>Privacy and security</Text>
-                        <View style={styles.sectionCard}>
-                          <Text style={styles.safetyLabel}>Safety number</Text>
-                          {trust.isRequired && !safetyNumber ? (
-                            <Text style={styles.safetyHint}>
-                              The current safety number is unavailable. Use Compare security codes to check again.
+                        <TouchableOpacity
+                          testID="profile-verify-safety-number"
+                          accessible
+                          accessibilityRole="button"
+                          accessibilityLabel="Verify safety number"
+                          accessibilityHint={safetyStatusText}
+                          activeOpacity={0.8}
+                          onPress={() => {
+                            if (Platform.OS === 'ios') {
+                              pendingIdentityOpenRef.current = true;
+                              setActiveModal(null);
+                            } else {
+                              setActiveModal(null);
+                              setIdentityModalOpen(true);
+                            }
+                          }}
+                          style={styles.safetyRow}
+                        >
+                          <View style={styles.safetyIconBadge} {...DECORATIVE_ICON_PROPS}>
+                            <Ionicons
+                              name={safetyShieldIcon}
+                              size={18}
+                              color={safetyShieldColor}
+                              {...DECORATIVE_ICON_PROPS}
+                            />
+                          </View>
+                          <View style={styles.safetyRowCopy}>
+                            <Text style={styles.safetyRowTitle}>Verify safety number</Text>
+                            <Text style={[styles.safetyRowSubtitle, { color: safetyStatusColor }]}>
+                              {safetyStatusText}
                             </Text>
-                          ) : (
-                            <SafetyNumber value={safetyNumber} label={`${chatPartnerName}’s safety number`} />
-                          )}
-                          {!!safetyNumber && (
-                            <Text style={styles.safetyHint}>
-                              Compare both safety numbers with {chatPartnerName} to verify this chat.
-                            </Text>
-                          )}
-                          <TouchableOpacity
-                            accessibilityRole="button"
-                            accessibilityLabel="Compare security codes"
-                            onPress={() => {
-                              if (Platform.OS === 'ios') {
-                                pendingIdentityOpenRef.current = true;
-                                setActiveModal(null);
-                              } else {
-                                setActiveModal(null);
-                                setIdentityModalOpen(true);
-                              }
-                            }}
-                            style={[styles.profileAction, styles.safetyAction]}
-                          >
-                            <Text style={styles.modalAction}>Compare security codes</Text>
-                          </TouchableOpacity>
-                        </View>
+                          </View>
+                          <Ionicons
+                            name="chevron-forward"
+                            size={18}
+                            color={LucidColors.onSurfaceVariant}
+                            {...DECORATIVE_ICON_PROPS}
+                          />
+                        </TouchableOpacity>
                       </View>
 
                       {hasDangerActions && (
@@ -1773,15 +1806,48 @@ export default function ChatView({
 const useStyles = themedStyles((LucidColors) => {
   const warningColor = LucidColors === palettes.light ? INPUT_WARNING_COLORS.light : INPUT_WARNING_COLORS.dark;
   return StyleSheet.create({
-  safetyAction: { alignSelf: 'center' },
-  safetyLabel: { fontSize: 12, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurfaceVariant, textTransform: 'uppercase', letterSpacing: 1.1 },
-  safetyHint: { fontSize: 12, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant, textAlign: 'center' },
+  safetyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'stretch',
+    minHeight: 56,
+    paddingHorizontal: 12,
+    paddingVertical: 12,
+    borderRadius: 16,
+    gap: 10,
+    backgroundColor: LucidColors.surfaceContainerHigh,
+  },
+  safetyIconBadge: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+    backgroundColor: LucidColors.surfaceContainerHighest,
+  },
+  safetyRowCopy: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  safetyRowTitle: {
+    fontSize: 15,
+    lineHeight: 20,
+    fontFamily: LucidFonts.interSemiBold,
+    color: LucidColors.onSurface,
+  },
+  safetyRowSubtitle: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontFamily: LucidFonts.interMedium,
+  },
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0, 0, 0, 0.55)' },
   modalKeyboardContainer: { flex: 1 },
   modalContent: { flexGrow: 1, justifyContent: 'center', padding: 16 },
   renameModalContent: { justifyContent: 'flex-start' },
   modalAction: { color: LucidColors.primary, fontFamily: LucidFonts.interSemiBold },
-  profileCard: { width: '100%', maxWidth: 440, alignSelf: 'center', alignItems: 'center', padding: 24, gap: 16, borderRadius: 24, backgroundColor: LucidColors.surfaceContainerLow },
+  profileCard: { width: '100%', maxWidth: 440, alignSelf: 'center', alignItems: 'center', paddingHorizontal: 20, paddingVertical: 24, gap: 16, borderRadius: 24, backgroundColor: LucidColors.surfaceContainerLow },
   identityHero: { alignSelf: 'stretch', alignItems: 'center', gap: 4 },
   profileAvatar: { width: 88, height: 88, borderRadius: 44, marginBottom: 4 },
   renameAvatar: { width: 60, height: 60, borderRadius: 30 },

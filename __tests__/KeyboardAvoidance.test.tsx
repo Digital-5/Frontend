@@ -54,6 +54,13 @@ jest.mock('react-native', () => {
   };
 });
 jest.mock('expo-blur', () => ({ BlurView: 'BlurView' }));
+jest.mock('expo-camera', () => ({
+  CameraView: 'Camera',
+  Camera: {
+    getCameraPermissionsAsync: async () => ({ granted: true, canAskAgain: true }),
+    requestCameraPermissionsAsync: async () => ({ granted: true, canAskAgain: true }),
+  },
+}));
 jest.mock('react-native-svg', () => ({ __esModule: true, default: 'Svg', Path: 'Path' }));
 jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
@@ -162,7 +169,7 @@ describe('ChatView input bar sizing and scroll behavior', () => {
   it('keeps the oldest message below the identity review as it expands and collapses', () => {
     render(<ChatView {...chatProps} trust={{ ...chatProps.trust, isRequired: true }} />);
     const original = lastFlatListProps.contentContainerStyle;
-    const review = screen.getByText('Compare security codes');
+    const review = screen.getByText('Verify safety number');
     fireEvent(review, 'layout', { nativeEvent: { layout: { height: 211.5 } } });
     expect(lastFlatListProps.contentContainerStyle.paddingBottom).toBe(original.paddingBottom + 212);
     fireEvent(review, 'layout', { nativeEvent: { layout: { height: 64 } } });
@@ -191,7 +198,7 @@ describe('ChatView input bar sizing and scroll behavior', () => {
       expect(scrollView.props.bounces).toBe(false);
       expect(scrollView.props.showsVerticalScrollIndicator).toBe(true);
       expect(screen.getByText('Offline · Retry')).toBeTruthy();
-      expect(screen.getByText('Compare security codes')).toBeTruthy();
+      expect(screen.getByText('Verify safety number')).toBeTruthy();
       expect(screen.getByText('Cancel held messages')).toBeTruthy();
 
       // Dynamic inputBar growth or chatBody shrinkage (e.g. keyboard open) tightens the cap so overlay never overlaps inputBar.

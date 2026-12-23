@@ -107,6 +107,13 @@ jest.mock('react-native', () => {
 });
 
 jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(async () => {}) }));
+jest.mock('expo-camera', () => ({
+  CameraView: 'Camera',
+  Camera: {
+    getCameraPermissionsAsync: async () => ({ granted: true, canAskAgain: true }),
+    requestCameraPermissionsAsync: async () => ({ granted: true, canAskAgain: true }),
+  },
+}));
 jest.mock('expo-blur', () => ({ BlurView: 'View' }));
 jest.mock('react-native-svg', () => ({ __esModule: true, default: 'Svg', Path: 'Path' }));
 jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));

@@ -311,6 +311,21 @@ it.each(['dark', 'light'] as const)('gives danger ActionButton a destructive out
   expect(disabledFace.borderColor).toBe(colors.outlineVariant);
 });
 
+it('uses tighter symmetric horizontal padding on compact ActionButton and clears DelayedProgress when busy', async () => {
+  jest.mocked(AccessibilityInfo.isReduceMotionEnabled).mockResolvedValue(false);
+  const { rerender } = render(<ActionButton label="Scan QR" variant="secondary" compact onPress={jest.fn()} />);
+  const idleFace = StyleSheet.flatten(screen.getByText('Scan QR').parent?.props.style);
+  expect(idleFace.minHeight).toBe(48);
+  expect(idleFace.paddingHorizontal).toBe(16);
+
+  rerender(<ActionButton label="Scan QR" variant="secondary" compact busy onPress={jest.fn()} />);
+  await act(async () => { jest.advanceTimersByTime(200); });
+  const busyFace = StyleSheet.flatten(screen.getByText('Scan QR').parent?.props.style);
+  const progressStyle = StyleSheet.flatten(spinner()?.parent?.props.style);
+  const footprint = Number(progressStyle.end ?? 0) + Number(progressStyle.width ?? 0);
+  expect(busyFace.paddingHorizontal).toBeGreaterThan(footprint);
+});
+
 test('shared useReducedMotion ignores stale in-flight isReduceMotionEnabled results after a live reduceMotionChanged event', async () => {
   jest.useFakeTimers();
   let resolveInitial!: (value: boolean) => void;

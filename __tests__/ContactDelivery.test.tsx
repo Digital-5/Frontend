@@ -140,7 +140,9 @@ test('opening a profile shows no known-rejected number and does not confirm or s
     updatedAt: 0, unread: 0, fingerprint: 'obsolete', rejectedFingerprint: 'obsolete', trustRequired: true });
   render(<AppShell />); await openProfile('alice');
   expect(screen.queryByLabelText('Safety number obsolete')).toBeNull();
-  expect(screen.getByText(/current safety number is unavailable/i)).toBeTruthy();
+  expect(screen.queryByTestId('safety-number-card')).toBeNull();
+  expect(screen.queryByText(/obsolete/)).toBeNull();
+  expect(screen.getByText('Safety number changed · Review')).toBeTruthy();
   expect(Messenger.confirmIdentity).not.toHaveBeenCalled();
   expect(Messenger.sendText).not.toHaveBeenCalled(); expect(Messenger.sendPhoto).not.toHaveBeenCalled();
 });

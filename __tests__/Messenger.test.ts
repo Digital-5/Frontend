@@ -48,9 +48,11 @@ beforeEach(() => {
   jest.mocked(Store.saveValue).mockImplementation(async (key, value) => { values.set(key, value); });
   jest.mocked(Store.deleteValue).mockImplementation(async (key) => { values.delete(key); });
   jest.mocked(api.lookupUsername).mockResolvedValue({ userId: 'peer', username: 'bob123' });
-  jest.mocked(call).mockImplementation((async (op: string) => {
+  jest.mocked(call).mockImplementation((async (op: string, args?: { remoteIdentityKey?: string }) => {
     if (op === 'authToken') return 'auth';
-    if (op === 'sessionPeer') return { remoteIdentityKey: 'old-key' };
+    if (op === 'sessionPeer') return { remoteIdentityKey: 'old-key', fingerprint: 'fp' };
+    if (op === 'safetyNumber') return `11111 22222 33333 44444 55555 66666 77777 88888 99999 00000 12345 ${args?.remoteIdentityKey === 'new-key' ? '54321' : '67890'}`;
+    if (op === 'safetyNumberQr') return `D5:sn:1:self:${args?.remoteIdentityKey ?? 'old-key'}`;
     if (op === 'inspect') return { initial: false };
     if (op === 'decrypt') return { session: 'session', text: 'hello', fingerprint: 'fp' };
     if (op === 'encrypt') {
