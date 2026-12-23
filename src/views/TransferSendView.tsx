@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { AccessibilityInfo, ActivityIndicator, BackHandler, Linking, Platform, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, BackHandler, Platform, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { CameraView, useCameraPermissions } from 'expo-camera';
 import ActionButton from '../components/ActionButton';
 import Icon from '../components/Icon';
+import QrScanner from '../components/QrScanner';
 import ScreenHeader from '../components/ScreenHeader';
 import type { IconName } from '../theme/icons';
 import { palettes } from '../theme/lucidColors';
@@ -25,8 +25,6 @@ type Props = {
 type Phase =
   | { name: 'intro'; notice?: string }
   | { name: 'scan' }
-  | { name: 'invalidCode' }
-  | { name: 'cameraDenied'; canAskAgain: boolean }
   | { name: 'confirm'; target: TransferTarget; safetyCode: string }
   | { name: 'review'; target: TransferTarget; review: Messenger.UnreadableEnvelopes }
   | { name: 'working'; step: TransferStep }
@@ -47,9 +45,7 @@ const POLL_MS = 3000;
 export default function TransferSendView({ account, pendingMove, onBack, onMoved }: Props) {
   const colors = palettes[useTheme()];
   const styles = useStyles();
-  const { height } = useWindowDimensions();
   const [phase, setPhase] = useState<Phase>(pendingMove ? { name: 'waiting', approval: pendingMove } : { name: 'intro' });
-  const [permission, requestPermission] = useCameraPermissions();
   const [now, setNow] = useState(Date.now());
   const [cancelling, setCancelling] = useState(false);
   const [cancelNotice, setCancelNotice] = useState('');
@@ -57,7 +53,6 @@ export default function TransferSendView({ account, pendingMove, onBack, onMoved
   const [pollFailed, setPollFailed] = useState(false);
   const [checkingNow, setCheckingNow] = useState(false);
   const scanned = useRef(false);
-  const scanningRef = useRef(false);
   const scanSeq = useRef(0);
   const mounted = useRef(true);
   const approving = useRef(false);
@@ -185,68 +180,24 @@ export default function TransferSendView({ account, pendingMove, onBack, onMoved
     return () => { active = false; };
   }, [phase.name, onMoved]);
 
-  // Prefer Google's scanner (Play services): native UI, no camera permission. Our own camera
-  // view is only the fallback for phones without it.
-  const nativeScan = useRef<{ remove: () => void } | null>(null);
-  useEffect(() => () => nativeScan.current?.remove(), []);
-
-  const startScan = async () => {
-    if (scanningRef.current) return;
-    scanningRef.current = true;
-    const seq = ++scanSeq.current;
+  const startScan = () => {
+    scanSeq.current += 1;
     scanned.current = false;
-    setPhase(current => current.name === 'intro' && current.notice ? { name: 'intro' } : current);
-    try {
-      if (CameraView.isModernBarcodeScannerAvailable) {
-        nativeScan.current?.remove();
-        nativeScan.current = CameraView.onModernBarcodeScanned(({ data }) => {
-          nativeScan.current?.remove();
-          nativeScan.current = null;
-          void CameraView.dismissScanner().catch(() => undefined);
-          if (scanSeq.current !== seq) return;
-          void onScanned(data);
-        });
-        try {
-          await CameraView.launchScanner({ barcodeTypes: ['qr'] });
-          return;
-        } catch {
-          // Scanner module unavailable after all: fall back to the in-app camera.
-          nativeScan.current?.remove();
-          nativeScan.current = null;
-        }
-      }
-      if (!permission?.granted) {
-        let result: { granted?: boolean; canAskAgain?: boolean } | undefined;
-        try {
-          result = await requestPermission();
-        } catch {
-          if (mounted.current && scanSeq.current === seq) {
-            setPhase({ name: 'cameraDenied', canAskAgain: permission?.canAskAgain !== false });
-          }
-          return;
-        }
-        if (!mounted.current || scanSeq.current !== seq) return;
-        if (!result?.granted) {
-          const canAskAgain = result?.canAskAgain ?? permission?.canAskAgain ?? true;
-          setPhase({ name: 'cameraDenied', canAskAgain });
-          return;
-        }
-      }
-      if (mounted.current && scanSeq.current === seq) setPhase({ name: 'scan' });
-    } finally {
-      scanningRef.current = false;
+    setPhase({ name: 'scan' });
+  };
+
+  const validateTransferQr = (data: string): string | null => {
+    if (!Messenger.parseTransferQr(data)) {
+      return 'Not a phone-move code. No move was attempted — scan the code shown on your new phone.';
     }
+    return null;
   };
 
   const onScanned = async (data: string) => {
     if (scanned.current) return;
     const seq = scanSeq.current;
     const target = Messenger.parseTransferQr(data);
-    if (!target) {
-      scanned.current = true;
-      setPhase({ name: 'invalidCode' });
-      return;
-    }
+    if (!target) return;
     scanned.current = true;
     try {
       const { safetyCode } = await Messenger.describeTransferKey(target);
@@ -304,7 +255,7 @@ export default function TransferSendView({ account, pendingMove, onBack, onMoved
   const expiredUnreachable = isExpired && pollFailed;
 
   return (
-    <TransferScreen title="Move to a new phone" onBack={onBack} disabled={busy}>
+    <TransferScreen title="Move to a new phone" onBack={onBack} disabled={busy} fullBleed={phase.name === 'scan'}>
       {phase.name === 'intro' && (
         <>
           {phase.notice && (
@@ -327,57 +278,19 @@ export default function TransferSendView({ account, pendingMove, onBack, onMoved
             </Step>
           </View>
           <MoveNotice isOldPhone />
-          <ActionButton icon="scan-code" label="Scan code on new phone" onPress={() => void startScan()} />
+          <ActionButton icon="scan-code" label="Scan code on new phone" onPress={startScan} />
         </>
       )}
 
       {phase.name === 'scan' && (
-        <>
-          <Text style={styles.body}>Point the camera at the QR code on your new phone.</Text>
-          <View style={[styles.cameraFrame, { height: Math.min(320, height / 2) }]}>
-            <CameraView
-              style={StyleSheet.absoluteFill}
-              facing="back"
-              barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
-              onBarcodeScanned={({ data }) => void onScanned(data)}
-            />
-            <View pointerEvents="none" style={styles.cameraMarker} />
-          </View>
-          <ActionButton variant="secondary" label="Cancel" onPress={returnToIntro} />
-        </>
-      )}
-
-      {phase.name === 'cameraDenied' && (
-        <>
-          <Hero icon="camera" title="Camera permission is required">
-            {phase.canAskAgain
-              ? 'D5 needs camera access to scan the QR code on your new phone.'
-              : 'D5 needs camera access to scan the QR code on your new phone. Allow camera access in device settings, then try again.'}
-          </Hero>
-          <View style={styles.actions}>
-            {!phase.canAskAgain && (
-              <ActionButton
-                icon="settings"
-                label="Open settings"
-                onPress={() => { void Linking?.openSettings?.()?.catch(() => undefined); }}
-              />
-            )}
-            <ActionButton icon="scan-code" label="Try again" onPress={() => void startScan()} />
-            <ActionButton variant="secondary" label="Cancel" onPress={returnToIntro} />
-          </View>
-        </>
-      )}
-
-      {phase.name === 'invalidCode' && (
-        <>
-          <Hero icon="warning" title="Not a phone-move code">
-            No move was attempted. On your new phone, tap "Move from my old phone" and scan the code it shows.
-          </Hero>
-          <View style={styles.actions}>
-            <ActionButton icon="scan-code" label="Scan again" onPress={() => void startScan()} />
-            <ActionButton variant="secondary" label="Cancel" onPress={returnToIntro} />
-          </View>
-        </>
+        <QrScanner
+          hint="Scan the QR code on your new phone"
+          validate={validateTransferQr}
+          onScan={(data) => void onScanned(data)}
+          onCancel={returnToIntro}
+          cancelTestID="transfer-scan-cancel"
+          cancelLabel="Cancel"
+        />
       )}
 
       {phase.name === 'confirm' && (
@@ -496,20 +409,25 @@ export default function TransferSendView({ account, pendingMove, onBack, onMoved
 
 // --- small building blocks, shared with TransferReceiveView ---
 
-export function TransferScreen({ title, onBack, disabled, children }: {
+export function TransferScreen({ title, onBack, disabled, fullBleed = false, children }: {
   title: string;
   onBack: () => void;
   disabled?: boolean;
+  fullBleed?: boolean;
   children: ReactNode;
 }) {
   const styles = useStyles();
   const insets = useSafeAreaInsets();
   return (
-    <View style={[styles.container, { paddingLeft: insets.left, paddingRight: insets.right }]}>
+    <View style={[styles.container, { paddingLeft: insets.left ?? 0, paddingRight: insets.right ?? 0 }]}>
       <ScreenHeader title={title} onBack={onBack} disabled={disabled} />
-      <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: insets.bottom + 24 }]}>
-        <View style={styles.content}>{children}</View>
-      </ScrollView>
+      {fullBleed ? (
+        <View testID="transfer-scanner-host" style={styles.scannerHost}>{children}</View>
+      ) : (
+        <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: (insets.bottom ?? 0) + 24 }]}>
+          <View style={styles.content}>{children}</View>
+        </ScrollView>
+      )}
     </View>
   );
 }
@@ -625,6 +543,7 @@ export function Progress({ text }: { text: string }) {
 
 export const useStyles = themedStyles(colors => StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.surface },
+  scannerHost: { flex: 1, width: '100%' },
   scroll: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 20, paddingTop: 8 },
   content: { width: '100%', maxWidth: 448, gap: 16 },
   section: { gap: 12 },
@@ -652,11 +571,6 @@ export const useStyles = themedStyles(colors => StyleSheet.create({
   noticeText: { flex: 1, ...LucidTypeScale.bodyMd, color: colors.onSurfaceVariant },
   warningText: { ...LucidTypeScale.bodyMd, color: colors.errorText },
   waitingAlert: { ...LucidTypeScale.bodyMd, color: colors.errorText, textAlign: 'center' },
-  cameraFrame: {
-    borderRadius: 16, overflow: 'hidden', backgroundColor: '#000000',
-    alignItems: 'center', justifyContent: 'center',
-  },
-  cameraMarker: { height: '75%', aspectRatio: 1, borderRadius: 16, borderWidth: 3, borderColor: colors.primary },
   qrFrame: { alignSelf: 'center', borderRadius: 16, overflow: 'hidden', backgroundColor: colors.qrBackground },
   safetyCode: {
     flexDirection: 'row', flexWrap: 'wrap', rowGap: 8, columnGap: 16,
