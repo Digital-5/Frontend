@@ -92,6 +92,7 @@ type ChatOverviewProps = {
   onOpenSettings: () => void;
   onOpenProfile: () => void;
   ownUsername?: string;
+  deliveryRequestCount?: number;
   onClearChat?: (_chat: Chat) => Promise<void>;
   onDeleteChat?: (_chat: Chat) => Promise<void>;
 };
@@ -106,6 +107,7 @@ export default function ChatOverview({
   onOpenSettings,
   onOpenProfile,
   ownUsername,
+  deliveryRequestCount = 0,
   onClearChat,
   onDeleteChat,
 }: ChatOverviewProps) {
@@ -191,6 +193,15 @@ export default function ChatOverview({
   const topClearance = resolvedHeaderHeight + (connectionNotice ? noticeHeight : 0) + 12;
 
   const totalUnread = chats.filter((chat) => chat.unreadCount > 0).length;
+  const pendingRequests = Number.isFinite(deliveryRequestCount) && deliveryRequestCount > 0
+    ? Math.floor(deliveryRequestCount)
+    : 0;
+  const settingsBadgeText = pendingRequests > 99 ? '99+' : String(pendingRequests);
+  const settingsAccessibilityLabel = pendingRequests <= 0
+    ? 'Settings'
+    : pendingRequests === 1
+      ? 'Settings, 1 pending contact request'
+      : `Settings, ${pendingRequests} pending contact requests`;
 
   const query = searchText.trim().toLowerCase();
   const filteredChats = chats.filter((chat) =>
@@ -478,12 +489,27 @@ export default function ChatOverview({
             <TouchableOpacity
               accessible
               accessibilityRole="button"
-              accessibilityLabel="Settings"
+              accessibilityLabel={settingsAccessibilityLabel}
               style={styles.headerIconBtn}
               activeOpacity={0.7}
               onPress={onOpenSettings}
             >
               <Ionicons name="settings-outline" size={22} color={LucidColors.onSurfaceVariant} {...DECORATIVE_ICON_PROPS} />
+              {pendingRequests > 0 && (
+                <View
+                  testID="settings-request-badge"
+                  pointerEvents="none"
+                  {...DECORATIVE_ICON_PROPS}
+                  style={[
+                    styles.settingsBadge,
+                    { backgroundColor: mode === 'dark' ? LucidColors.errorDim : LucidColors.error },
+                  ]}
+                >
+                  <Text style={styles.settingsBadgeText} maxFontSizeMultiplier={1.35}>
+                    {settingsBadgeText}
+                  </Text>
+                </View>
+              )}
             </TouchableOpacity>
           </View>
         </View>
@@ -895,11 +921,32 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     gap: 4,
   },
   headerIconBtn: {
+    position: 'relative',
     minWidth: 44,
     minHeight: 44,
     borderRadius: 22,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  settingsBadge: {
+    position: 'absolute',
+    top: 4,
+    end: 2,
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    paddingHorizontal: 5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  settingsBadgeText: {
+    fontSize: 11,
+    lineHeight: 13,
+    fontFamily: LucidFonts.interBold,
+    color: LucidColors.onAction,
+    includeFontPadding: false,
+    fontVariant: ['tabular-nums'],
+    writingDirection: 'ltr',
   },
 
   // ── FAB ───────────────────────────────────────────────────────────────────

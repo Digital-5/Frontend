@@ -27,12 +27,34 @@ function serialize(work: () => Promise<void>) {
   return result;
 }
 
-type Status = { enabled: boolean | null; protected: boolean | null; busy: boolean; error: string | null };
+type Status = {
+  enabled: boolean | null;
+  desired: boolean | null;
+  protected: boolean | null;
+  busy: boolean;
+  error: string | null;
+};
+
+type ChangeWaiter = {
+  seq: number;
+  resolve: () => void;
+  reject: (error: Error) => void;
+};
 
 function createGuard() {
-  let status: Status = { enabled: null, protected: Platform.OS === 'android' ? null : false, busy: false, error: null };
+  let status: Status = {
+    enabled: null,
+    desired: null,
+    protected: Platform.OS === 'android' ? null : false,
+    busy: false,
+    error: null,
+  };
   let current: { sensitive: boolean } | undefined;
   let notify: (() => void) | undefined;
+  let pendingTarget: boolean | null = null;
+  let draining = false;
+  let changeSeq = 0;
+  let waiters: ChangeWaiter[] = [];
 
   function update(patch: Partial<Status>) {
     status = { ...status, ...patch };
@@ -86,40 +108,103 @@ function createGuard() {
         const enabled = status.enabled ?? (await storage().getItemAsync(SETTING)) !== 'false';
         if (current !== request) return;
         await apply(sensitive || enabled);
-        if (current === request) update({ enabled, error: null });
+        if (current === request) update({ enabled, desired: draining ? status.desired : enabled, error: null });
       } catch {
         if (current === request) update({ error: UNAVAILABLE });
       }
     });
   }
 
-  async function onChange(enabled: boolean) {
-    const previous = status.enabled;
-    if (!current || status.busy || status.error || previous === null) throw new Error(CHANGE_FAILED);
-    if (previous === enabled) return;
-    update({ busy: true });
-    return serialize(async () => {
-      let saved = false;
+  function drainChanges() {
+    if (draining) return;
+    draining = true;
+    void serialize(async () => {
       try {
-        if (!current) throw new Error(CHANGE_FAILED);
-        // Protect before saving an opt-in; never release before an opt-out is durable.
-        if (enabled) await apply(true);
-        await save(enabled);
-        saved = true;
-        if (!enabled && current) await apply(current.sensitive);
-        update({ enabled });
-      } catch {
-        try {
-          if (saved) await save(previous);
-          if (current) await apply(current.sensitive || previous);
-        } catch {
-          update({ enabled: null, error: UNAVAILABLE });
+        while (pendingTarget !== null) {
+          const target = pendingTarget;
+          const batchSeq = changeSeq;
+          pendingTarget = null;
+
+          if (!current || status.error || status.enabled === null) {
+            draining = false;
+            const toReject = waiters;
+            waiters = [];
+            update({ busy: false, desired: status.enabled });
+            for (const waiter of toReject) waiter.reject(new Error(CHANGE_FAILED));
+            return;
+          }
+
+          const previous = status.enabled;
+          if (previous !== target) {
+            let saved = false;
+            try {
+              // Protect before saving an opt-in; never release before an opt-out is durable.
+              if (target) await apply(true);
+              await save(target);
+              saved = true;
+              if (!target && current) await apply(current.sensitive);
+              update({ enabled: target });
+            } catch {
+              try {
+                if (saved) await save(previous);
+                if (current) await apply(current.sensitive || previous);
+              } catch {
+                update({ enabled: null, desired: null, error: UNAVAILABLE });
+              }
+              const settled = waiters.filter(w => w.seq <= batchSeq);
+              waiters = waiters.filter(w => w.seq > batchSeq);
+              if (pendingTarget === null || !current || status.error || status.enabled === null) {
+                draining = false;
+                const rest = waiters;
+                waiters = [];
+                update({ busy: false, desired: status.enabled });
+                for (const w of settled) w.reject(new Error(CHANGE_FAILED));
+                for (const w of rest) w.reject(new Error(CHANGE_FAILED));
+                return;
+              }
+              // Superseded by a newer tap: resolve stale waiters silently and continue with pendingTarget.
+              for (const w of settled) w.resolve();
+              continue;
+            }
+          }
+
+          const settled = waiters.filter(w => w.seq <= batchSeq);
+          waiters = waiters.filter(w => w.seq > batchSeq);
+          if (pendingTarget === null) {
+            draining = false;
+            update({ busy: false, desired: status.enabled });
+            for (const w of settled) w.resolve();
+            return;
+          }
+          for (const w of settled) w.resolve();
         }
-        throw new Error(CHANGE_FAILED);
       } finally {
-        update({ busy: false });
+        if (draining) {
+          draining = false;
+          const remaining = waiters;
+          waiters = [];
+          update({ busy: false, desired: status.enabled });
+          for (const w of remaining) w.resolve();
+        }
       }
     });
+  }
+
+  function onChange(enabled: boolean): Promise<void> {
+    if (!current || status.error || status.enabled === null) {
+      return Promise.reject(new Error(CHANGE_FAILED));
+    }
+    if (!draining && status.enabled === enabled) {
+      return Promise.resolve();
+    }
+    const seq = ++changeSeq;
+    pendingTarget = enabled;
+    update({ desired: enabled, busy: true });
+    const promise = new Promise<void>((resolve, reject) => {
+      waiters.push({ seq, resolve, reject });
+    });
+    drainChanges();
+    return promise;
   }
 
   return {
@@ -157,13 +242,14 @@ export function useScreenSecurity(sensitive: boolean) {
     if (native) guard.navigate(sensitive);
   }, [guard, native, sensitive]);
 
-  const { enabled, busy, error } = status;
+  const { enabled, desired, busy, error } = status;
+  const displayEnabled = desired ?? enabled;
   const optional = !sensitive && (!enabled || busy);
-  const setting: ScreenSecuritySetting | undefined = native && enabled !== null
-    ? { enabled, busy, onChange: guard.onChange } : undefined;
+  const setting: ScreenSecuritySetting | undefined = native && enabled !== null && displayEnabled !== null
+    ? { enabled: displayEnabled, busy, onChange: guard.onChange } : undefined;
   return {
     ready: !native || (enabled !== null && !error && (status.protected === true || optional)),
-    covered: native && inactive && (sensitive || enabled !== false),
+    covered: native && inactive && (sensitive || enabled !== false || desired === true),
     error, retry: guard.retry, setting,
   };
 }

@@ -1,6 +1,6 @@
 import '../test/chatHost';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
-import { Alert, AppState, BackHandler, type AppStateStatus } from 'react-native';
+import { Alert, AppState, BackHandler, Keyboard, type AppStateStatus } from 'react-native';
 import * as Expo from 'expo';
 import * as Messenger from '../src/service/Messenger';
 import { pickChatPhoto } from '../src/views/photoPicker';
@@ -8,6 +8,7 @@ import { ApiError, setRelayAccess, type AccountAccess } from '../src/service/api
 import {
   loadThemePreference,
   loadVerboseDeliveryLabels,
+  saveThemePreference,
   saveVerboseDeliveryLabels,
 } from '../src/service/config';
 import { LucidTypeScale } from '../src/theme/lucidFonts';
@@ -136,6 +137,7 @@ beforeEach(() => {
     readNotificationPermission: jest.fn().mockResolvedValue('undetermined'),
   });
   jest.mocked(loadThemePreference).mockResolvedValue('dark');
+  jest.mocked(saveThemePreference).mockResolvedValue(undefined);
   jest.mocked(loadVerboseDeliveryLabels).mockResolvedValue(false);
   jest.mocked(saveVerboseDeliveryLabels).mockResolvedValue(undefined);
   jest.mocked(Messenger.resumeAccountErasure).mockResolvedValue(undefined);
@@ -893,4 +895,434 @@ test('GRACE user who continued to ChatOverview sees Offline · Retry on transien
   await waitFor(() => {
     expect(screen.queryByText('Offline · Retry')).toBeNull();
   });
+});
+
+test('PR #75: Theme, Verbose delivery, and Screen security update optimistically with serialized coalescing and rollback-only-on-error', async () => {
+  const SecureStore = jest.requireMock<typeof import('expo-secure-store')>('expo-secure-store');
+  const setProtectedAsync = jest.fn(async (_enabled: boolean) => {});
+  jest.spyOn(Expo, 'requireNativeModule').mockReturnValue({ setProtectedAsync });
+
+  let resolveTheme1!: () => void;
+  let resolveTheme2!: () => void;
+  jest.mocked(saveThemePreference)
+    .mockImplementationOnce(() => new Promise<void>((resolve) => { resolveTheme1 = resolve; }))
+    .mockImplementationOnce(() => new Promise<void>((resolve) => { resolveTheme2 = resolve; }))
+    .mockRejectedValueOnce(new Error('Theme disk full'));
+
+  let resolveVerbose!: () => void;
+  jest.mocked(saveVerboseDeliveryLabels)
+    .mockImplementationOnce(() => new Promise<void>((resolve) => { resolveVerbose = resolve; }))
+    .mockRejectedValueOnce(new Error('Verbose disk full'));
+
+  let resolveSecSave: (() => void) | undefined;
+  const setItemSpy = jest.spyOn(SecureStore, 'setItemAsync')
+    .mockImplementationOnce(() => new Promise<void>((resolve) => { resolveSecSave = resolve; }))
+    .mockResolvedValue(undefined);
+
+  try {
+    render(<AppShell />);
+    await tap(await screen.findByLabelText('Settings'));
+
+    // 1. Theme rapid taps: dark -> light -> system -> light -> system coalesce cleanly with serialized writes.
+    act(() => {
+      fireEvent.press(screen.getByText('Light'));
+      fireEvent.press(screen.getByText('System'));
+      fireEvent.press(screen.getByText('Light'));
+      fireEvent.press(screen.getByText('System'));
+    });
+    expect(screen.queryByText(/Saving/)).toBeNull();
+    expect(saveThemePreference).toHaveBeenCalledTimes(1);
+    expect(saveThemePreference).toHaveBeenCalledWith('light');
+    expect(screen.UNSAFE_getAllByProps({ accessibilityRole: 'radio' })[0].props.accessibilityState).toEqual({ checked: true });
+
+    await act(async () => { resolveTheme1(); });
+    // Coalesced: intermediate 'light' & 'system' duplicates skipped; only final 'system' persists next.
+    expect(jest.mocked(saveThemePreference).mock.calls).toEqual([['light'], ['system']]);
+    await act(async () => { resolveTheme2(); });
+
+    // Theme write failure rolls back to confirmed 'system' and shows inline alert.
+    await act(async () => { fireEvent.press(screen.getByText('Dark')); });
+    expect(screen.UNSAFE_getAllByProps({ accessibilityRole: 'radio' })[0].props.accessibilityState).toEqual({ checked: true });
+    expect(screen.getByTestId('theme-save-error')).toHaveTextContent(/Could not save appearance/i);
+
+    // 2. Verbose delivery: optimistic flip, no Saving…, rollback on error.
+    const verboseToggle = () => screen.getByRole('switch', { name: 'Show verbose delivery status labels' });
+    act(() => { fireEvent(verboseToggle(), 'valueChange', true); });
+    expect(verboseToggle()).toBeChecked();
+    expect(verboseToggle()).toBeEnabled();
+    expect(screen.queryByText(/Saving/)).toBeNull();
+    await act(async () => { resolveVerbose(); });
+    expect(verboseToggle()).toBeChecked();
+
+    await act(async () => { fireEvent(verboseToggle(), 'valueChange', false); });
+    expect(verboseToggle()).toBeChecked();
+    expect(screen.getByTestId('verbose-delivery-status')).toHaveTextContent('Could not save diagnostics setting.');
+
+    // 3. Screen security rapid toggles through real useScreenSecurity coalesce without throwing and preserve FLAG_SECURE invariants.
+    const secToggle = () => screen.getByRole('switch', { name: 'Screen security' });
+    expect(secToggle()).toBeChecked();
+    await act(async () => {
+      fireEvent(secToggle(), 'valueChange', false);
+      fireEvent(secToggle(), 'valueChange', true);
+      fireEvent(secToggle(), 'valueChange', false);
+    });
+    expect(secToggle()).not.toBeChecked();
+    expect(secToggle()).toBeEnabled();
+    expect(screen.queryByText(/Saving/)).toBeNull();
+    expect(resolveSecSave).toBeDefined();
+    await act(async () => { resolveSecSave?.(); });
+    expect(secToggle()).not.toBeChecked();
+    expect(screen.getByTestId('screen-security-status')).toHaveTextContent('');
+    // Only the coalesced opt-out persisted (no redundant intermediate writes) and native protection stayed armed on signed-in Settings.
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    expect(setItemSpy).toHaveBeenCalledWith('settings.screenSecurity', 'false', expect.any(Object));
+    expect(setProtectedAsync).not.toHaveBeenCalledWith(false);
+  } finally {
+    resolveSecSave?.();
+  }
+});
+
+test('PR #75: Settings gear badge fetches on session start, shares cache with Settings, never clears on open, and decrements live on Accept/Decline/Block', async () => {
+  const req1 = { senderId: '00000000-0000-4000-8000-000000000001', username: 'alice', requestId: '00000000-0000-4000-8000-000000000011' };
+  const req2 = { senderId: '00000000-0000-4000-8000-000000000002', username: 'bob', requestId: '00000000-0000-4000-8000-000000000012' };
+  const req3 = { senderId: '00000000-0000-4000-8000-000000000003', username: 'carol', requestId: '00000000-0000-4000-8000-000000000013' };
+  jest.mocked(Messenger.getDeliveryRequests)
+    .mockResolvedValueOnce([req1, req2, req3]) // session start (shared with first Settings open)
+    .mockResolvedValueOnce([req1, req2, req3]) // second Settings open after Back
+    .mockResolvedValueOnce([req2, req3])       // refresh after Accept @alice
+    .mockResolvedValueOnce([req2, req3])       // third Settings open
+    .mockResolvedValueOnce([req3])             // refresh after Decline @bob
+    .mockResolvedValueOnce([req3])             // fourth Settings open
+    .mockResolvedValueOnce([]);                // refresh after Block @carol
+  jest.mocked(Messenger.acceptDeliveryRequest).mockResolvedValue(undefined);
+  jest.mocked(Messenger.declineDeliveryRequest).mockResolvedValue(undefined);
+  jest.mocked(Messenger.blockDeliveryRequest).mockResolvedValue(undefined);
+
+  render(<AppShell />);
+
+  // Session start populates badge "3".
+  const badgedBtn = await screen.findByLabelText('Settings, 3 pending contact requests');
+  expect(screen.getByText('3', { includeHiddenElements: true })).toBeTruthy();
+  expect(Messenger.getDeliveryRequests).toHaveBeenCalledTimes(1);
+
+  // Opening Settings reuses the fresh cached snapshot without duplicate GET and does NOT clear badge.
+  await tap(badgedBtn);
+  expect(await screen.findByText('@alice')).toBeTruthy();
+  expect(screen.getByText('@bob')).toBeTruthy();
+  expect(screen.getByText('@carol')).toBeTruthy();
+  expect(Messenger.getDeliveryRequests).toHaveBeenCalledTimes(1);
+
+  // Backing out without resolving requests keeps badge at "3".
+  await tap(screen.getByLabelText('Back'));
+  expect(screen.getByLabelText('Settings, 3 pending contact requests')).toBeTruthy();
+
+  // Accept @alice -> decrements badge to "2".
+  await tap(screen.getByLabelText('Settings, 3 pending contact requests'));
+  await tap(await screen.findByLabelText('Accept request from alice'));
+  await tap(screen.getByLabelText('Back'));
+  expect(screen.getByLabelText('Settings, 2 pending contact requests')).toBeTruthy();
+
+  // Decline @bob -> decrements badge to "1".
+  await tap(screen.getByLabelText('Settings, 2 pending contact requests'));
+  await tap(await screen.findByLabelText('Decline request from bob'));
+  await tap(screen.getByLabelText('Back'));
+  expect(screen.getByLabelText('Settings, 1 pending contact request')).toBeTruthy();
+  expect(screen.getByText('1', { includeHiddenElements: true })).toBeTruthy();
+
+  // Block @carol -> decrements badge to 0 and hides it.
+  await tap(screen.getByLabelText('Settings, 1 pending contact request'));
+  await tap(await screen.findByLabelText('Block request from carol'));
+  await tap(screen.getByLabelText('Back'));
+  expect(screen.getByLabelText('Settings')).toBeTruthy();
+  expect(screen.queryByTestId('settings-request-badge', { includeHiddenElements: true })).toBeNull();
+});
+
+test('PR #75: opening Settings joins an in-flight background delivery-request fetch (single-flight) without duplicate GET', async () => {
+  jest.useFakeTimers();
+  try {
+    const req = { senderId: '00000000-0000-4000-8000-000000000001', username: 'alice', requestId: '00000000-0000-4000-8000-000000000011' };
+    let resolveFetch!: (rows: typeof req[]) => void;
+    jest.mocked(Messenger.getDeliveryRequests).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveFetch = resolve; }),
+    );
+
+    render(<AppShell />);
+    await act(async () => {});
+    // Trigger the 150ms session-start fetch while keeping it pending.
+    await act(async () => { await jest.advanceTimersByTimeAsync(200); });
+    expect(Messenger.getDeliveryRequests).toHaveBeenCalledTimes(1);
+
+    // Open Settings while the background fetch is still in flight -> InboxProtection joins the same promise.
+    await tap(screen.getByLabelText('Settings'));
+    expect(Messenger.getDeliveryRequests).toHaveBeenCalledTimes(1);
+
+    await act(async () => { resolveFetch([req]); });
+    expect(await screen.findByText('@alice')).toBeTruthy();
+    expect(Messenger.getDeliveryRequests).toHaveBeenCalledTimes(1);
+
+    // Backing out shows the synced badge "1".
+    await tap(screen.getByLabelText('Back'));
+    expect(screen.getByLabelText('Settings, 1 pending contact request')).toBeTruthy();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test('PR #75: badge refreshes on foreground resume with 30s cooldown, push wake, and 60s foreground interval while pausing in Settings', async () => {
+  jest.useFakeTimers();
+  try {
+    const emitAppState = watchAppState();
+    let triggerPush!: () => void;
+    const notifications = jest.requireMock('../src/service/Notifications');
+    notifications.watchPush.mockImplementationOnce(async (onMessage: () => void) => {
+      triggerPush = onMessage;
+      return () => {};
+    });
+
+    const mkReq = (n: number) => ({
+      senderId: `00000000-0000-4000-8000-00000000000${n}`,
+      username: `user${n}`,
+      requestId: `00000000-0000-4000-8000-00000000001${n}`,
+    });
+    jest.mocked(Messenger.getDeliveryRequests)
+      .mockResolvedValueOnce([mkReq(1)])
+      .mockResolvedValueOnce([mkReq(1), mkReq(2)])
+      .mockResolvedValueOnce([mkReq(1), mkReq(2), mkReq(3)])
+      .mockResolvedValueOnce([mkReq(1), mkReq(2), mkReq(3), mkReq(4)]);
+
+    render(<AppShell />);
+    await act(async () => {});
+    await act(async () => { await jest.advanceTimersByTimeAsync(200); });
+    expect(screen.getByLabelText('Settings, 1 pending contact request')).toBeTruthy();
+    expect(Messenger.getDeliveryRequests).toHaveBeenCalledTimes(1);
+
+    // Foreground resume within 30s cooldown must NOT trigger an extra fetch.
+    await act(async () => { await jest.advanceTimersByTimeAsync(10_000); });
+    await emitAppState('active');
+    expect(Messenger.getDeliveryRequests).toHaveBeenCalledTimes(1);
+
+    // Foreground resume after 30s cooldown fetches updated count (2).
+    await act(async () => { await jest.advanceTimersByTimeAsync(25_000); });
+    await emitAppState('active');
+    expect(Messenger.getDeliveryRequests).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText('Settings, 2 pending contact requests')).toBeTruthy();
+
+    // Push wake bypasses cooldown and immediately fetches updated count (3).
+    await act(async () => { triggerPush(); });
+    expect(Messenger.getDeliveryRequests).toHaveBeenCalledTimes(3);
+    expect(screen.getByLabelText('Settings, 3 pending contact requests')).toBeTruthy();
+
+    // 60s foreground interval fetches updated count (4).
+    await act(async () => { await jest.advanceTimersByTimeAsync(60_000); });
+    expect(Messenger.getDeliveryRequests).toHaveBeenCalledTimes(4);
+    expect(screen.getByLabelText('Settings, 4 pending contact requests')).toBeTruthy();
+
+    // Opening Settings pauses background 60s interval polling.
+    await tap(screen.getByLabelText('Settings, 4 pending contact requests'));
+    const callsInSettings = jest.mocked(Messenger.getDeliveryRequests).mock.calls.length;
+    await act(async () => { await jest.advanceTimersByTimeAsync(60_000); });
+    expect(Messenger.getDeliveryRequests).toHaveBeenCalledTimes(callsInSettings);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test.each([404, 405, 501] as const)('PR #75: HTTP %s disables background delivery-request polling silently without recording diagnostics error', async (status) => {
+  jest.useFakeTimers();
+  try {
+    const emitAppState = watchAppState();
+    let triggerPush!: () => void;
+    const notifications = jest.requireMock('../src/service/Notifications');
+    notifications.watchPush.mockImplementationOnce(async (onMessage: () => void) => {
+      triggerPush = onMessage;
+      return () => {};
+    });
+    jest.mocked(Messenger.getDeliveryRequests).mockRejectedValue(new ApiError(status, 'unsupported'));
+
+    render(<AppShell />);
+    await act(async () => {});
+    await act(async () => { await jest.advanceTimersByTimeAsync(200); });
+    expect(Messenger.getDeliveryRequests).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText('Settings')).toBeTruthy();
+    expect(screen.queryByTestId('settings-request-badge', { includeHiddenElements: true })).toBeNull();
+
+    // Subsequent resume, push wake, and 60s interval make ZERO further background calls.
+    await act(async () => { await jest.advanceTimersByTimeAsync(60_000); });
+    await emitAppState('active');
+    await act(async () => { triggerPush(); });
+    expect(Messenger.getDeliveryRequests).toHaveBeenCalledTimes(1);
+
+    // Diagnostics lastError remains clean ("None").
+    await tap(screen.getByLabelText('Settings'));
+    expect(screen.getAllByText('None').length).toBeGreaterThanOrEqual(2);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test('PR #75: badge fetch is gated on accountUserId (offline makes zero calls) and resets when offline', async () => {
+  jest.useFakeTimers();
+  try {
+    const emitAppState = watchAppState();
+    const req = { senderId: '00000000-0000-4000-8000-000000000001', username: 'alice', requestId: '00000000-0000-4000-8000-000000000011' };
+    jest.mocked(Messenger.refreshAccess).mockRejectedValue(new ApiError(0, 'offline'));
+    jest.mocked(Messenger.getDeliveryRequests).mockResolvedValue([req]);
+
+    render(<AppShell />);
+    await act(async () => {});
+    await act(async () => { await jest.advanceTimersByTimeAsync(65_000); });
+    expect(screen.getByText('Offline · Retry')).toBeTruthy();
+    expect(Messenger.getDeliveryRequests).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('Settings')).toBeTruthy();
+
+    // Reconnect -> accountUserId becomes active -> session-start fetch shows badge "1".
+    jest.mocked(Messenger.refreshAccess)
+      .mockResolvedValueOnce(verified)
+      .mockRejectedValueOnce(new ApiError(0, 'offline'));
+    await tap(screen.getByText('Offline · Retry'));
+    await act(async () => { await jest.advanceTimersByTimeAsync(200); });
+    expect(screen.getByLabelText('Settings, 1 pending contact request')).toBeTruthy();
+
+    // Going offline clears accountUserId and resets badge cleanly to 0.
+    await emitAppState('active');
+    expect(screen.getByText('Offline · Retry')).toBeTruthy();
+    expect(screen.getByLabelText('Settings')).toBeTruthy();
+    expect(screen.queryByTestId('settings-request-badge', { includeHiddenElements: true })).toBeNull();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test('PR #75: useScreenSecurity rapid toggles on optional screen coalesce without throwing, preserve native FLAG_SECURE order, and roll back on error', async () => {
+  const SecureStore = jest.requireMock<typeof import('expo-secure-store')>('expo-secure-store');
+  const order: string[] = [];
+  let resolveRelease: (() => void) | undefined;
+  const setProtectedAsync = jest.fn((enabled: boolean) => {
+    order.push(`native:${enabled}`);
+    if (!enabled && !resolveRelease) {
+      return new Promise<void>((resolve) => { resolveRelease = resolve; });
+    }
+    return Promise.resolve();
+  });
+  jest.spyOn(Expo, 'requireNativeModule').mockReturnValue({ setProtectedAsync });
+  jest.spyOn(SecureStore, 'setItemAsync').mockImplementation(async (_k, value) => {
+    order.push(`save:${value}`);
+  });
+  // Signed-out Settings is an optional screen (sensitive = false), so opt-out actually releases native protection.
+  jest.mocked(Messenger.getAccount).mockResolvedValue(null);
+
+  try {
+    render(<AppShell />);
+    await tap(await screen.findByLabelText('Settings'));
+    const secToggle = () => screen.getByRole('switch', { name: 'Screen security' });
+    expect(secToggle()).toBeChecked();
+    order.length = 0;
+
+    // Start opt-out (save:false runs before native:false; native:false pauses on resolveRelease).
+    await act(async () => { fireEvent(secToggle(), 'valueChange', false); });
+    expect(order).toEqual(['save:false', 'native:false']);
+    expect(secToggle()).not.toBeChecked();
+
+    // While native:false is still in flight, rapidly toggle back ON -> coalesces without throwing!
+    act(() => { fireEvent(secToggle(), 'valueChange', true); });
+    expect(secToggle()).toBeChecked();
+    expect(screen.getByTestId('screen-security-status')).toHaveTextContent('');
+
+    // Complete release -> coalesced opt-in runs native:true BEFORE save:true!
+    await act(async () => { resolveRelease?.(); });
+    expect(order).toEqual(['save:false', 'native:false', 'native:true', 'save:true']);
+    expect(secToggle()).toBeChecked();
+    expect(screen.getByTestId('screen-security-status')).toHaveTextContent('');
+
+    // Simulated storage error rolls back switch to ON and shows inline alert.
+    jest.spyOn(SecureStore, 'setItemAsync').mockRejectedValueOnce(new Error('keychain locked'));
+    await act(async () => { fireEvent(secToggle(), 'valueChange', false); });
+    expect(secToggle()).toBeChecked();
+    expect(screen.getByTestId('screen-security-status')).toHaveTextContent('Could not save screen security. Try again.');
+  } finally {
+    resolveRelease?.();
+  }
+});
+
+test('ChatView stacked banners use responsive reviewOverlay cap and Contact Rename avoids keyboard while enforcing soft 60-grapheme limit', async () => {
+  const flattenStyle = (style: unknown) =>
+    Object.assign({}, ...[style].flat(Infinity).filter(Boolean)) as Record<string, unknown>;
+  const keyboardListeners: Record<string, Set<(event?: { endCoordinates?: { height?: number } }) => void>> = {};
+  const addListenerSpy = jest.spyOn(Keyboard, 'addListener').mockImplementation((event: string, listener: any) => {
+    (keyboardListeners[event] ??= new Set()).add(listener);
+    return {
+      remove: () => { keyboardListeners[event]?.delete(listener); },
+    } as any;
+  });
+
+  try {
+    // Open chat while offline + trustRequired + held message so 2 stacked banners render in reviewOverlay.
+    jest.mocked(Messenger.refreshAccess).mockRejectedValueOnce(new ApiError(0, 'offline'));
+    jest.mocked(Messenger.getContacts).mockResolvedValue([
+      { ...contact, trustRequired: true },
+    ]);
+    jest.mocked(Messenger.getMessages).mockResolvedValue([
+      { id: 'held-1', text: 'Waiting on verification', isSent: true, timestamp: 1000, held: true },
+    ]);
+    jest.mocked(Messenger.renameContact).mockResolvedValue(undefined);
+
+    render(<AppShell />);
+    await tap(await screen.findByText('Friend'));
+
+    // Both stacked banners are rendered inside reviewOverlay with a responsive numeric cap and visible scrollbar.
+    expect(screen.getByText('Offline · Retry')).toBeTruthy();
+    expect(screen.getByText('Verify safety number')).toBeTruthy();
+    expect(screen.getByText('Cancel held messages')).toBeTruthy();
+    const overlay = screen.getByTestId('chat-review-overlay');
+    const overlayStyle = flattenStyle(overlay.props.style);
+    expect(typeof overlayStyle.maxHeight).toBe('number');
+    expect(overlayStyle.maxHeight).toBeGreaterThanOrEqual(240);
+    expect(overlayStyle.maxHeight).not.toBe('45%');
+    const reviewScroll = overlay.children[0] as any;
+    expect(reviewScroll.props.showsVerticalScrollIndicator).toBe(true);
+
+    // Open Contact Profile -> Edit display name.
+    await tap(screen.getByLabelText('View profile for Friend'));
+    await tap(screen.getByLabelText('Edit display name'));
+
+    // Android keyboardDidShow updates modal bottom padding and upper-half alignment without shrinking the backdrop.
+    act(() => {
+      keyboardListeners.keyboardDidShow?.forEach((fn) => fn({ endCoordinates: { height: 310 } }));
+    });
+    const kav = screen.getByTestId('contact-modal-keyboard-avoiding');
+    expect(kav.props.behavior).toBeUndefined();
+    expect(kav.props.enabled).toBe(false);
+    const modalScrollStyle = flattenStyle(screen.getByTestId('contact-modal-scroll').props.contentContainerStyle);
+    expect(modalScrollStyle.justifyContent).toBe('flex-start');
+    expect(modalScrollStyle.paddingBottom).toBe(16 + 310);
+
+    // Manually dismissing the keyboard returns the rename card to centered alignment.
+    act(() => {
+      keyboardListeners.keyboardDidHide?.forEach((fn) => fn());
+    });
+    const dismissedScrollStyle = flattenStyle(screen.getByTestId('contact-modal-scroll').props.contentContainerStyle);
+    expect(dismissedScrollStyle.justifyContent).toBe('center');
+    expect(dismissedScrollStyle.paddingBottom).toBe(16);
+
+    // Soft limit blocks Save at 62 chars, allows Save at 60 chars, and persists via Messenger.renameContact.
+    const input = screen.getByLabelText('Contact name');
+    fireEvent(input, 'focus');
+    fireEvent.changeText(input, 'a'.repeat(62));
+    expect(screen.getByText('-2')).toBeTruthy();
+    expect(screen.getByRole('alert')).toHaveTextContent('Display name must be 60 characters or less.');
+    expect(screen.getByRole('button', { name: 'Save' }).props.disabled).toBe(true);
+    await tap(screen.getByRole('button', { name: 'Save' }));
+    expect(Messenger.renameContact).not.toHaveBeenCalled();
+
+    const validName = 'a'.repeat(60);
+    fireEvent.changeText(input, validName);
+    expect(screen.getByText('0 left')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save' }).props.disabled).toBe(false);
+
+    await tap(screen.getByRole('button', { name: 'Save' }));
+    expect(Messenger.renameContact).toHaveBeenCalledWith('peer', validName);
+  } finally {
+    addListenerSpy.mockRestore();
+  }
 });

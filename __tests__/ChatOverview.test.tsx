@@ -6,6 +6,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import ChatOverview, { formatChatListTime, type Chat } from '../src/views/ChatOverview';
 import { palettes } from '../src/theme/lucidColors';
+import { ThemeContext } from '../src/theme/useTheme';
 
 let mockScrollViewMountSeq = 0;
 
@@ -808,5 +809,102 @@ describe('ChatOverview Audit #8 accessibility, layout, and confirmation guards',
     });
     expect(onAddingChatChange).toHaveBeenCalledTimes(1);
     expect(onAddingChatChange).toHaveBeenCalledWith(false);
+  });
+});
+
+function contrastRatio(a: string, b: string) {
+  const luminance = (hex: string) => {
+    const channels = [1, 3, 5]
+      .map((index) => parseInt(hex.slice(index, index + 2), 16) / 255)
+      .map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+  const x = luminance(a);
+  const y = luminance(b);
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+}
+
+describe('ChatOverview Settings pending contact request badge', () => {
+  it.each([undefined, 0, -3, Number.NaN])('hides the badge and keeps plain "Settings" label when count is %s', (count) => {
+    renderOverview({ deliveryRequestCount: count });
+    expect(screen.queryByTestId('settings-request-badge', { includeHiddenElements: true })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Settings' })).toBeTruthy();
+  });
+
+  it('renders a compact 1..99+ badge hidden from AT with combined singular/plural Settings accessibilityLabel', () => {
+    const onOpenSettings = jest.fn();
+    const { rerender } = renderOverview({ deliveryRequestCount: 1, onOpenSettings });
+
+    const btn1 = screen.getByRole('button', { name: 'Settings, 1 pending contact request' });
+    fireEvent.press(btn1);
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+
+    const badge1 = screen.getByTestId('settings-request-badge', { includeHiddenElements: true });
+    expect(badge1).toHaveProp('pointerEvents', 'none');
+    expect(badge1).toHaveProp('accessible', false);
+    expect(badge1).toHaveProp('accessibilityElementsHidden', true);
+    expect(badge1).toHaveProp('importantForAccessibility', 'no-hide-descendants');
+    expect(badge1).toHaveProp('aria-hidden', true);
+    expect(badge1.props.accessibilityLiveRegion).toBeUndefined();
+    const text1 = screen.getByText('1', { includeHiddenElements: true });
+    expect(text1).toHaveProp('maxFontSizeMultiplier', 1.35);
+    expect(StyleSheet.flatten(text1.props.style)).toMatchObject({
+      writingDirection: 'ltr',
+      fontVariant: ['tabular-nums'],
+    });
+
+    const cases: Array<[number, string, string]> = [
+      [2, '2', 'Settings, 2 pending contact requests'],
+      [99, '99', 'Settings, 99 pending contact requests'],
+      [100, '99+', 'Settings, 100 pending contact requests'],
+      [150, '99+', 'Settings, 150 pending contact requests'],
+    ];
+    for (const [count, visual, a11yName] of cases) {
+      rerender(
+        <ChatOverview
+          chats={[makeChat()]}
+          isAddingChat={false}
+          onAddingChatChange={jest.fn()}
+          onAddChat={jest.fn(async () => {})}
+          onOpenSettings={onOpenSettings}
+          onOpenProfile={jest.fn()}
+          deliveryRequestCount={count}
+        />,
+      );
+      expect(screen.getByRole('button', { name: a11yName })).toBeTruthy();
+      expect(screen.getByText(visual, { includeHiddenElements: true })).toBeTruthy();
+    }
+  });
+
+  it.each([
+    ['dark', palettes.dark.errorDim, '#23203c'],
+    ['light', palettes.light.error, '#faf8ff'],
+  ] as const)('uses WCAG-safe badge colors without an opaque cutout border on BlurView in %s mode', (mode, expectedBg, headerHex) => {
+    render(
+      <ThemeContext.Provider value={mode}>
+        <ChatOverview
+          chats={[makeChat()]}
+          isAddingChat={false}
+          onAddingChatChange={jest.fn()}
+          onAddChat={jest.fn(async () => {})}
+          onOpenSettings={jest.fn()}
+          onOpenProfile={jest.fn()}
+          deliveryRequestCount={3}
+        />
+      </ThemeContext.Provider>,
+    );
+
+    const badge = screen.getByTestId('settings-request-badge', { includeHiddenElements: true });
+    const badgeStyle = StyleSheet.flatten(badge.props.style);
+    const badgeText = screen.getByText('3', { includeHiddenElements: true });
+    const textStyle = StyleSheet.flatten(badgeText.props.style);
+
+    expect(badgeStyle.backgroundColor).toBe(expectedBg);
+    expect(textStyle.color).toBe(palettes[mode].onAction);
+    expect(badgeStyle.borderWidth).toBeUndefined();
+    expect(badgeStyle.borderColor).toBeUndefined();
+    expect(badgeStyle.end).toBeDefined();
+    expect(contrastRatio(textStyle.color, badgeStyle.backgroundColor)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(badgeStyle.backgroundColor, headerHex)).toBeGreaterThanOrEqual(3);
   });
 });

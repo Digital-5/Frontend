@@ -52,24 +52,43 @@ function SectionHeading({ children }: { children: string }) {
   return <Text accessibilityRole="header" {...webHeading} style={styles.sectionLabel}>{children}</Text>;
 }
 
-function ScreenSecurityCard({ enabled, busy, onChange }: ScreenSecuritySetting) {
+function ScreenSecurityCard({ enabled, onChange }: ScreenSecuritySetting) {
   const styles = useStyles();
   const [isFocused, setFocused] = useState(false);
-  const [status, setStatus] = useState<'idle' | 'saving' | 'failed'>('idle');
-  const isBusy = busy || status === 'saving';
-  const inFlight = useRef(false);
+  const [optimisticEnabled, setOptimisticEnabled] = useState<boolean | null>(null);
+  const [failed, setFailed] = useState(false);
+  const displayEnabled = optimisticEnabled ?? enabled;
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+  const displayEnabledRef = useRef(displayEnabled);
+  if (optimisticEnabled === null) displayEnabledRef.current = enabled;
+  const seqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const change = async (next: boolean) => {
-    if (busy || inFlight.current || next === enabled) return;
-    inFlight.current = true;
-    setStatus('saving');
+    if (next === displayEnabledRef.current) return;
+    const seq = ++seqRef.current;
+    displayEnabledRef.current = next;
+    setOptimisticEnabled(next);
+    setFailed(false);
     try {
       await onChange(next);
-      setStatus('idle');
+      if (mountedRef.current && seqRef.current === seq) {
+        setOptimisticEnabled(null);
+      }
     } catch {
-      setStatus('failed');
-    } finally {
-      inFlight.current = false;
+      if (seqRef.current === seq) {
+        displayEnabledRef.current = enabledRef.current;
+        if (mountedRef.current) {
+          setOptimisticEnabled(null);
+          setFailed(true);
+        }
+      }
     }
   };
 
@@ -88,30 +107,28 @@ function ScreenSecurityCard({ enabled, busy, onChange }: ScreenSecuritySetting) 
               {...nativeSwitchProps}
               accessibilityLabel="Screen security"
               accessibilityHint="Controls screenshots, screen recordings, and app-switcher previews for the chat list and signed-out settings. Sensitive screens stay protected."
-              accessibilityState={{ checked: enabled, disabled: isBusy, busy: isBusy }}
-              aria-busy={isBusy}
-              value={enabled}
-              disabled={isBusy}
-              onValueChange={change}
+              accessibilityState={{ checked: displayEnabled }}
+              value={displayEnabled}
+              onValueChange={(next) => void change(next)}
               onFocus={() => setFocused(true)}
               onBlur={() => setFocused(false)}
               style={styles.securitySwitch}
             />
             {/* Keep native input and accessibility, but avoid Android's multiply tint and overhanging thumb. */}
-            <View pointerEvents="none" aria-hidden style={[styles.switchFace, isBusy && styles.switchDisabled]}>
-              <View testID="security-track" style={[styles.switchTrack, enabled && styles.switchTrackOn]}>
-                <View testID="security-thumb" style={[styles.switchThumb, enabled && styles.switchThumbOn]} />
+            <View pointerEvents="none" aria-hidden style={styles.switchFace}>
+              <View testID="security-track" style={[styles.switchTrack, displayEnabled && styles.switchTrackOn]}>
+                <View testID="security-thumb" style={[styles.switchThumb, displayEnabled && styles.switchThumbOn]} />
               </View>
             </View>
           </View>
         </View>
         <Text
           testID="screen-security-status"
-          accessibilityRole={status === 'failed' ? 'alert' : undefined}
+          accessibilityRole={failed ? 'alert' : undefined}
           accessibilityLiveRegion="polite"
-          style={[styles.switchStatus, status === 'failed' && styles.error]}
+          style={[styles.switchStatus, !failed && styles.switchStatusIdle, failed && styles.error]}
         >
-          {status === 'failed' ? 'Could not save screen security. Try again.' : isBusy ? 'Saving…' : ''}
+          {failed ? 'Could not save screen security. Try again.' : ''}
         </Text>
         <Text style={styles.privacyText}>
           Block screenshots, screen recordings and app-switcher previews across D5 on this device where supported.
@@ -197,23 +214,42 @@ function VerboseDeliveryCard({
 }) {
   const styles = useStyles();
   const [isFocused, setFocused] = useState(false);
-  const [status, setStatus] = useState<'idle' | 'saving' | 'failed'>('idle');
-  const saving = status === 'saving';
-  const isDisabled = !onChange || saving;
-  const inFlight = useRef(false);
+  const [optimisticEnabled, setOptimisticEnabled] = useState<boolean | null>(null);
+  const [failed, setFailed] = useState(false);
+  const isDisabled = !onChange;
+  const displayEnabled = optimisticEnabled ?? enabled;
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+  const displayEnabledRef = useRef(displayEnabled);
+  if (optimisticEnabled === null) displayEnabledRef.current = enabled;
+  const seqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const change = async (next: boolean) => {
-    if (!onChange || inFlight.current || next === enabled) return;
-    inFlight.current = true;
-    setStatus('saving');
+    if (!onChange || next === displayEnabledRef.current) return;
+    const seq = ++seqRef.current;
+    displayEnabledRef.current = next;
+    setOptimisticEnabled(next);
+    setFailed(false);
     try {
       await onChange(next);
-      setStatus('idle');
+      if (mountedRef.current && seqRef.current === seq) {
+        setOptimisticEnabled(null);
+      }
     } catch (e) {
-      setStatus('failed');
-      onError('Save diagnostics setting', e);
-    } finally {
-      inFlight.current = false;
+      if (seqRef.current === seq) {
+        displayEnabledRef.current = enabledRef.current;
+        if (mountedRef.current) {
+          setOptimisticEnabled(null);
+          setFailed(true);
+        }
+        onError('Save diagnostics setting', e);
+      }
     }
   };
 
@@ -231,9 +267,8 @@ function VerboseDeliveryCard({
           <Switch
             {...nativeSwitchProps}
             accessibilityLabel="Show verbose delivery status labels"
-            accessibilityState={{ checked: enabled, disabled: isDisabled, busy: saving }}
-            aria-busy={saving}
-            value={enabled}
+            accessibilityState={{ checked: displayEnabled, disabled: isDisabled }}
+            value={displayEnabled}
             disabled={isDisabled}
             onValueChange={(next) => void change(next)}
             onFocus={() => setFocused(true)}
@@ -241,19 +276,19 @@ function VerboseDeliveryCard({
             style={styles.securitySwitch}
           />
           <View pointerEvents="none" aria-hidden style={[styles.switchFace, isDisabled && styles.switchDisabled]}>
-            <View style={[styles.switchTrack, enabled && styles.switchTrackOn]}>
-              <View style={[styles.switchThumb, enabled && styles.switchThumbOn]} />
+            <View style={[styles.switchTrack, displayEnabled && styles.switchTrackOn]}>
+              <View style={[styles.switchThumb, displayEnabled && styles.switchThumbOn]} />
             </View>
           </View>
         </View>
       </View>
       <Text
         testID="verbose-delivery-status"
-        accessibilityRole={status === 'failed' ? 'alert' : undefined}
+        accessibilityRole={failed ? 'alert' : undefined}
         accessibilityLiveRegion="polite"
-        style={[styles.switchStatus, status === 'failed' && styles.error]}
+        style={[styles.switchStatus, !failed && styles.switchStatusIdle, failed && styles.error]}
       >
-        {status === 'failed' ? 'Could not save diagnostics setting.' : saving ? 'Saving…' : ''}
+        {failed ? 'Could not save diagnostics setting.' : ''}
       </Text>
     </View>
   );
@@ -278,8 +313,14 @@ export default function SettingsView({
   const [urlAction, setUrlAction] = useState<'save' | 'reset'>();
   const savingUrl = !!urlAction;
   const writing = useRef(false);
-  const [savingTheme, setSavingTheme] = useState(false);
-  const savingThemeRef = useRef(false);
+  const [optimisticTheme, setOptimisticTheme] = useState<ThemePreference | null>(null);
+  const activeTheme = optimisticTheme ?? themePreference;
+  const themePreferenceRef = useRef(themePreference);
+  themePreferenceRef.current = themePreference;
+  const activeThemeRef = useRef(activeTheme);
+  if (optimisticTheme === null) activeThemeRef.current = themePreference;
+  const themeSeq = useRef(0);
+  const mountedRef = useRef(true);
   const [themeError, setThemeError] = useState('');
   const [enabling, setEnabling] = useState(false);
   const enablingRef = useRef(false);
@@ -290,6 +331,11 @@ export default function SettingsView({
   const { appVersion, appBuildNumber, appId } = getAppStats();
   const hasServerAccess = !!account && !isRestricted;
   const invitations = hasServerAccess && !onActivateAccount ? invitationActions : undefined;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   useEffect(() => {
     loadCrashReport().then(setCrashReport).catch((e: unknown) => onError('Load crash report', e));
@@ -318,18 +364,23 @@ export default function SettingsView({
 
   const changeTheme = async (nextPreference: ThemePreference) => {
     urlInput.current?.blur();
-    if (nextPreference === themePreference || savingThemeRef.current) return;
-    savingThemeRef.current = true;
-    setSavingTheme(true);
+    if (nextPreference === activeThemeRef.current) return;
+    const seq = ++themeSeq.current;
+    activeThemeRef.current = nextPreference;
+    setOptimisticTheme(nextPreference);
     setThemeError('');
     try {
       await onChangeTheme(nextPreference);
+      if (mountedRef.current && themeSeq.current === seq) {
+        setOptimisticTheme(null);
+      }
     } catch (e) {
-      onError('Save appearance', e);
-      setThemeError(`Could not save appearance. ${errorText(e)}`);
-    } finally {
-      savingThemeRef.current = false;
-      setSavingTheme(false);
+      if (themeSeq.current === seq) {
+        activeThemeRef.current = themePreferenceRef.current;
+        if (mountedRef.current) setOptimisticTheme(null);
+        onError('Save appearance', e);
+        if (mountedRef.current) setThemeError(`Could not save appearance. ${errorText(e)}`);
+      }
     }
   };
 
@@ -390,25 +441,23 @@ export default function SettingsView({
               <TouchableOpacity
                 key={option}
                 accessibilityRole="radio"
-                aria-checked={themePreference === option}
-                aria-busy={savingTheme}
-                accessibilityState={{ checked: themePreference === option, disabled: savingTheme, busy: savingTheme }}
-                disabled={savingTheme}
-                style={[styles.themeOption, themePreference === option ? styles.themeOptionActive : styles.themeOptionInactive]}
+                aria-checked={activeTheme === option}
+                accessibilityState={{ checked: activeTheme === option }}
+                style={[styles.themeOption, activeTheme === option ? styles.themeOptionActive : styles.themeOptionInactive]}
                 onPress={() => void changeTheme(option)}
               >
                 <Text
                   numberOfLines={1}
                   adjustsFontSizeToFit
                   minimumFontScale={0.85}
-                  style={themePreference === option ? styles.selectedOptionText : styles.optionText}
+                  style={activeTheme === option ? styles.selectedOptionText : styles.optionText}
                 >
                   {THEME_LABELS[option]}
                 </Text>
               </TouchableOpacity>
             ))}
           </View>
-          {themePreference === 'system' && (
+          {activeTheme === 'system' && (
             <Text style={styles.hint}>Currently: {THEME_LABELS[mode]}</Text>
           )}
           <Text
@@ -423,7 +472,15 @@ export default function SettingsView({
 
         {screenSecurity && <ScreenSecurityCard {...screenSecurity} />}
 
-        {/* Keep the editor above sections that disappear while access to a new server is checked. */}
+        {hasServerAccess && (
+          <>
+            <SectionHeading>Inbox protection</SectionHeading>
+            <View style={styles.card}>
+              <InboxProtection key={`${baseUrl}:${account.userId}`} actions={inboxActions} />
+            </View>
+          </>
+        )}
+
         <SectionHeading>Server</SectionHeading>
         <View style={styles.card}>
           <Text style={styles.rowLabel}>Backend base URL</Text>
@@ -479,7 +536,7 @@ export default function SettingsView({
               {onActivateAccount && (
                 <View style={styles.activation}>
                   <Text style={styles.rowValueSmall}>Activate your account with an invite code to keep using D5.</Text>
-                  <ActionButton label="Activate account" disabled={savingUrl} onPress={onActivateAccount} />
+                  <ActionButton label="Activate account" onPress={onActivateAccount} />
                 </View>
               )}
             </View>
@@ -487,19 +544,10 @@ export default function SettingsView({
               <>
                 <SectionHeading>Invitations</SectionHeading>
                 <View style={styles.card}>
-                  <Invitations key={`${baseUrl}:${account.userId}`} actions={invitations} disabled={savingUrl} />
+                  <Invitations key={`${baseUrl}:${account.userId}`} actions={invitations} />
                 </View>
               </>
             )}
-          </>
-        )}
-
-        {hasServerAccess && (
-          <>
-            <SectionHeading>Inbox protection</SectionHeading>
-            <View style={styles.card}>
-              <InboxProtection key={`${baseUrl}:${account.userId}`} actions={inboxActions} disabled={savingUrl} />
-            </View>
           </>
         )}
 
@@ -538,7 +586,6 @@ export default function SettingsView({
                         label="Retry registration"
                         variant="secondary"
                         busy={enabling}
-                        disabled={savingUrl}
                         onPress={() => void enableNotifications()}
                       />
                     </View>
@@ -548,10 +595,9 @@ export default function SettingsView({
                 ) : (
                   <View style={styles.rowGap}>
                     <ActionButton
-                      label={enabling ? 'Enabling…' : 'Enable notifications'}
+                      label="Enable notifications"
                       variant="secondary"
                       busy={enabling}
-                      disabled={savingUrl}
                       onPress={() => void enableNotifications()}
                     />
                   </View>
@@ -632,7 +678,8 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   card: { backgroundColor: LucidColors.surfaceContainerLow, borderRadius: 16, padding: 16 },
   privacyCard: { gap: 8 },
   privacyText: { ...LucidTypeScale.bodyMd, color: LucidColors.onSurfaceVariant },
-  switchStatus: { ...LucidTypeScale.bodyMd, color: LucidColors.onSurfaceVariant, minHeight: 20 },
+  switchStatus: { ...LucidTypeScale.bodyMd, color: LucidColors.onSurfaceVariant },
+  switchStatusIdle: { height: 0 },
   switchRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   switchLabel: { flexShrink: 1 },
   switchFrame: { borderRadius: 14, borderWidth: 2, borderColor: LucidColors.surfaceContainerLow, paddingHorizontal: 4 },

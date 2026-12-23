@@ -143,17 +143,18 @@ test('opening a profile shows no known-rejected number and does not confirm or s
 test('an unknown or uncertain grant offers a read-only retry, never a guessed toggle', async () => {
   read.mockRejectedValueOnce(new Error('offline'));
   render(<AppShell />); await openProfile('alice');
-  expect(screen.queryByText('Allow delivery')).toBeNull();
-  expect(screen.queryByText('Revoke delivery')).toBeNull();
-  await tap(screen.getByText('Check permission again'));
+  expect(screen.queryByText('Allow messages from alice')).toBeNull();
+  expect(screen.queryByText('Stop allowing messages')).toBeNull();
+  await tap(screen.getByText('Check again'));
   save.mockRejectedValueOnce(new Error('lost response'));
-  await tap(screen.getByText('Allow delivery'));
-  expect(screen.queryByText('Revoke delivery')).toBeNull();
+  await tap(screen.getByText('Allow messages from alice'));
+  expect(screen.queryByText('Stop allowing messages')).toBeNull();
   read.mockResolvedValueOnce(true); // The write reached the server, but the response was lost.
-  await tap(screen.getByText('Check permission again'));
-  expect(screen.getByText('Revoke delivery')).toBeTruthy();
+  await tap(screen.getByText('Check again'));
+  expect(screen.getByText('Can message you')).toBeTruthy();
+  expect(screen.getByText('Stop allowing messages')).toBeTruthy();
   expect(save.mock.calls).toEqual([['alice-id', true]]);
-  await tap(screen.getByText('Revoke delivery'));
+  await tap(screen.getByText('Stop allowing messages'));
   expect(save).toHaveBeenLastCalledWith('alice-id', false);
 });
 
@@ -162,16 +163,16 @@ test.each(['load', 'save'])('a late profile %s cannot update the next contact', 
   if (action === 'load') read.mockImplementationOnce(() => new Promise(r => { finish = () => r(true); }));
   else save.mockImplementationOnce(() => new Promise(r => { finish = r; }));
   render(<AppShell />); await openProfile('alice');
-  if (action === 'save') await tap(screen.getByText('Allow delivery'));
+  if (action === 'save') await tap(screen.getByText('Allow messages from alice'));
   await tap(screen.getByText('Close'));
   await tap(screen.getByLabelText('Back to chats'));
   await openProfile('bobby');
   await act(async () => finish());
-  expect(screen.getByText('Allow delivery')).toBeTruthy();
-  expect(screen.queryByText('Revoke delivery')).toBeNull();
+  expect(screen.getByText('Allow messages from bobby')).toBeTruthy();
+  expect(screen.queryByText('Stop allowing messages')).toBeNull();
   expect(read.mock.calls.map(([peer]) => peer)).toEqual(['alice-id', 'bobby-id']);
 });
-test('denied sends explain the recipient action in chat and in the photo retry alert', async () => {
+test('denied sends explain the recipient action in chat and in the photo retry alert, and expose Request to message in profile', async () => {
   jest.mocked(Messenger.getMessages).mockResolvedValue([
     { id: 'one', text: 'hello', timestamp: 1, isSent: true, failed: true, failureReason: 'deliveryDenied' },
     { id: 'two', text: 'Photo', timestamp: 2, isSent: true, photo: { state: 'permissionRequired', transfer: 'attempt' } },
@@ -179,7 +180,9 @@ test('denied sends explain the recipient action in chat and in the photo retry a
   jest.mocked(Messenger.retryMessage).mockRejectedValue(new DeliveryDeniedError());
   jest.mocked(Messenger.sendPhoto).mockRejectedValue(new DeliveryDeniedError());
   jest.mocked(pickChatPhoto).mockResolvedValue('jpeg');
-  render(<AppShell />); await openProfile('alice'); await tap(screen.getByText('Close'));
+  render(<AppShell />); await openProfile('alice');
+  expect(screen.getByRole('button', { name: 'Request to message' })).toBeTruthy();
+  await tap(screen.getByText('Close'));
   expect(screen.getAllByText(/ask .*allow delivery/i)).toHaveLength(2);
   await tap(screen.getByLabelText(/^Sent photo, .*Delivery not allowed$/));
   await tap(screen.getByLabelText('Choose a photo'));
@@ -244,15 +247,29 @@ test.each(['Accept', 'Decline', 'Block'] as const)('%s acts only on the listed s
   expect(screen.getByText('No pending requests')).toBeTruthy();
 });
 
-test('requesting to send is independent of inbound permission and does not send the draft', async () => {
+test('requesting to send is hidden until deliveryDenied, stays independent of inbound permission, and does not send the draft', async () => {
   read.mockResolvedValue(true);
-  render(<AppShell />); await openProfile('alice'); await tap(screen.getByText('Close'));
+  // Non-403 failures (e.g. inboxFull) must NOT reveal Request to message.
+  jest.mocked(Messenger.getMessages).mockResolvedValue([
+    { id: 'full-1', text: 'full inbox', timestamp: 1, isSent: true, failed: true, failureReason: 'inboxFull' },
+  ]);
+  render(<AppShell />); await openProfile('alice');
+  expect(screen.queryByText('Request to message')).toBeNull();
+  await tap(screen.getByText('Close'));
+
+  // Shown once a sent message failed with deliveryDenied (403).
+  jest.mocked(Messenger.getMessages).mockResolvedValue([
+    { id: 'denied-1', text: 'first try', timestamp: 1, isSent: true, failed: true, failureReason: 'deliveryDenied' },
+  ]);
+  await tap(screen.getByLabelText('Back to chats'));
+  await openProfile('alice');
+  await tap(screen.getByText('Close'));
   fireEvent.changeText(screen.getByPlaceholderText('Type a message...'), 'not a request payload');
   await tap(screen.getByLabelText('View profile for alice'));
   expect(Messenger.requestDelivery).not.toHaveBeenCalled();
-  await tap(screen.getByText('Request permission to send'));
+  await tap(screen.getByText('Request to message'));
   expect(Messenger.requestDelivery).toHaveBeenCalledWith('alice-id');
-  expect(screen.getByText(/does not mean you can send/i)).toBeTruthy();
+  expect(screen.getByText(/waiting for alice to accept before you can send messages/i)).toBeTruthy();
   expect(save).not.toHaveBeenCalled(); expect(Messenger.sendText).not.toHaveBeenCalled();
   expect(Messenger.sendPhoto).not.toHaveBeenCalled();
   await tap(screen.getByText('Close'));
@@ -260,18 +277,24 @@ test('requesting to send is independent of inbound permission and does not send 
 });
 
 test('unsupported relay offers neither outbound request nor a guessed grant toggle', async () => {
+  jest.mocked(Messenger.getMessages).mockResolvedValue([
+    { id: 'denied-1', text: 'first try', timestamp: 1, isSent: true, failed: true, failureReason: 'deliveryDenied' },
+  ]);
   jest.mocked(Messenger.getInboxProtection).mockRejectedValue(new ApiError(405, 'Not supported'));
   render(<AppShell />); await openProfile('alice');
   expect(screen.getByText(/relay does not support/i)).toBeTruthy();
-  expect(screen.queryByText('Allow delivery')).toBeNull();
-  expect(screen.queryByText('Request permission to send')).toBeNull();
+  expect(screen.queryByText('Allow messages from alice')).toBeNull();
+  expect(screen.queryByText('Request to message')).toBeNull();
 });
 test('rate-limited requests do not claim approval, send content or grant the reverse direction', async () => {
+  jest.mocked(Messenger.getMessages).mockResolvedValue([
+    { id: 'denied-1', text: 'first try', timestamp: 1, isSent: true, failed: true, failureReason: 'deliveryDenied' },
+  ]);
   jest.mocked(Messenger.requestDelivery).mockRejectedValue(new ApiError(429, 'Rate limited'));
   render(<AppShell />); await openProfile('alice');
-  await tap(screen.getByText('Request permission to send'));
+  await tap(screen.getByText('Request to message'));
   expect(screen.getByText(/request limit reached/i)).toBeTruthy();
-  expect(screen.queryByText(/request submitted/i)).toBeNull();
+  expect(screen.queryByText(/request sent/i)).toBeNull();
   expect(save).not.toHaveBeenCalled(); expect(Messenger.sendText).not.toHaveBeenCalled();
 });
 
@@ -301,8 +324,8 @@ test('a stale approval requires a new decision on the refreshed request', async 
 test('without opt-in, a missing explicit grant is not described as a closed inbox', async () => {
   jest.mocked(Messenger.getInboxProtection).mockResolvedValue(false);
   render(<AppShell />); await openProfile('alice');
-  expect(screen.getByText(/revoking a grant alone does not prevent delivery/i)).toBeTruthy();
-  expect(screen.queryByText('Delivery not allowed')).toBeNull();
+  expect(screen.getByText(/inbox protection is off\. stopping messages here/i)).toBeTruthy();
+  expect(screen.queryByText('Cannot message you')).toBeNull();
 });
 
 const flatStyle = (s: unknown): Record<string, unknown> =>
@@ -312,7 +335,37 @@ const flatStyle = (s: unknown): Record<string, unknown> =>
   );
 
 describe('DeliveryGrantControl stability, refs, and accessibility', () => {
-  test('keeps buttons mounted with disabled, busy, aria-busy, and minHeight 48 while saving and sending', async () => {
+  test('parallelizes initial protection and grant GETs via Promise.all', async () => {
+    let resolveProtection!: (v: boolean) => void;
+    let resolveGrant!: (v: boolean) => void;
+    const onReadProtection = jest.fn(() => new Promise<boolean>((resolve) => { resolveProtection = resolve; }));
+    const onReadGrant = jest.fn(() => new Promise<boolean>((resolve) => { resolveGrant = resolve; }));
+
+    render(
+      <DeliveryGrantControl
+        peer="alice-id"
+        contactName="Alice"
+        onReadProtection={onReadProtection}
+        onReadGrant={onReadGrant}
+        onSetGrant={async () => {}}
+        onRequestDelivery={async () => {}}
+      />,
+    );
+
+    // Both GETs start immediately without waiting for the first to settle.
+    expect(onReadProtection).toHaveBeenCalledTimes(1);
+    expect(onReadGrant).toHaveBeenCalledTimes(1);
+    expect(onReadGrant).toHaveBeenCalledWith('alice-id');
+
+    await act(async () => {
+      resolveProtection(true);
+      resolveGrant(true);
+    });
+    expect(screen.getByText('Can message you')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Stop allowing messages' })).toBeTruthy();
+  });
+
+  test('keeps buttons mounted without 0ms dimming, uses neutral secondary on Stop allowing messages, and never swaps Request to message label', async () => {
     let finishSave!: () => void;
     let finishRequest!: () => void;
     const onSetGrant = jest.fn(() => new Promise<void>((resolve) => { finishSave = resolve; }));
@@ -321,6 +374,8 @@ describe('DeliveryGrantControl stability, refs, and accessibility', () => {
     render(
       <DeliveryGrantControl
         peer="alice-id"
+        contactName="Alice"
+        showRequestPermission
         onReadProtection={async () => true}
         onReadGrant={async () => false}
         onSetGrant={onSetGrant}
@@ -328,42 +383,53 @@ describe('DeliveryGrantControl stability, refs, and accessibility', () => {
       />,
     );
 
-    const allowBtn = () => screen.getByRole('button', { name: 'Allow delivery' });
-    const requestBtn = () => screen.getByRole('button', { name: /Request permission to send|Requesting…/ });
-    await screen.findByText('Allow delivery');
+    const allowBtn = () => screen.getByRole('button', { name: 'Allow messages from Alice' });
+    const requestBtn = () => screen.getByRole('button', { name: 'Request to message' });
+    await screen.findByText('Allow messages from Alice');
 
-    expect(flatStyle(allowBtn().props.style).minHeight).toBe(48);
-    expect(flatStyle(requestBtn().props.style).minHeight).toBe(48);
+    const innerContainer = (btn: ReturnType<typeof allowBtn>) => btn.children[0] as ReturnType<typeof allowBtn>;
+    expect(flatStyle(innerContainer(allowBtn()).props.style).minHeight).toBe(48);
+    expect(flatStyle(innerContainer(requestBtn()).props.style).minHeight).toBe(48);
 
-    // While saving grant: BOTH grant toggle and request button stay mounted (no layout collapse).
+    // While saving grant: BOTH buttons stay mounted with no 0ms opacity dimming.
     fireEvent.press(allowBtn());
     expect(onSetGrant).toHaveBeenCalledWith('alice-id', true);
     expect(allowBtn().props.disabled).toBe(true);
     expect(allowBtn().props.accessibilityState).toEqual({ disabled: true, busy: true });
     expect(allowBtn().props['aria-busy']).toBe(true);
+    expect(flatStyle(allowBtn().props.style).opacity).toBeUndefined();
     expect(requestBtn().props.disabled).toBe(true);
     expect(requestBtn().props.accessibilityState).toEqual({ disabled: true, busy: false });
     expect(requestBtn().props['aria-busy']).toBe(false);
+    expect(flatStyle(requestBtn().props.style).opacity).toBeUndefined();
 
     await act(async () => { finishSave(); });
 
-    const revokeBtn = () => screen.getByRole('button', { name: 'Revoke delivery' });
-    expect(revokeBtn().props.disabled).toBe(false);
-    expect(revokeBtn().props['aria-busy']).toBe(false);
+    expect(screen.getByText('Can message you')).toBeTruthy();
+    const stopBtn = () => screen.getByRole('button', { name: 'Stop allowing messages' });
+    expect(stopBtn().props.disabled).toBe(false);
+    expect(stopBtn().props['aria-busy']).toBe(false);
+    // Neutral secondary styling — no red on revoke.
+    const stopLabelStyle = flatStyle(screen.getByText('Stop allowing messages').props.style);
+    expect(stopLabelStyle.color).toBe(palettes.dark.onSurface);
+    expect(stopLabelStyle.color).not.toBe(palettes.dark.error);
+    expect(stopLabelStyle.color).not.toBe(palettes.dark.errorText);
 
-    // While sending request: BOTH Revoke delivery and Requesting… stay mounted.
+    // While sending request: label stays "Request to message" (no "Requesting…" swap) and no 0ms dimming.
     fireEvent.press(requestBtn());
     expect(onRequestDelivery).toHaveBeenCalledWith('alice-id');
-    expect(revokeBtn().props.disabled).toBe(true);
-    expect(revokeBtn().props.accessibilityState).toEqual({ disabled: true, busy: false });
-    expect(revokeBtn().props['aria-busy']).toBe(false);
+    expect(screen.queryByText('Requesting…')).toBeNull();
+    expect(stopBtn().props.disabled).toBe(true);
+    expect(stopBtn().props.accessibilityState).toEqual({ disabled: true, busy: false });
+    expect(stopBtn().props['aria-busy']).toBe(false);
+    expect(flatStyle(screen.getByText('Stop allowing messages').props.style).color).toBe(palettes.dark.onSurface);
     expect(requestBtn().props.disabled).toBe(true);
     expect(requestBtn().props.accessibilityState).toEqual({ disabled: true, busy: true });
     expect(requestBtn().props['aria-busy']).toBe(true);
 
     await act(async () => { finishRequest(); });
-    expect(screen.getByText(/Request submitted/i)).toBeTruthy();
-    expect(revokeBtn().props.disabled).toBe(false);
+    expect(screen.getByText(/Request sent/i)).toBeTruthy();
+    expect(stopBtn().props.disabled).toBe(false);
   });
 
   test('resets stale requestStatus when rechecking permission', async () => {
@@ -376,6 +442,8 @@ describe('DeliveryGrantControl stability, refs, and accessibility', () => {
     render(
       <DeliveryGrantControl
         peer="alice-id"
+        contactName="Alice"
+        showRequestPermission
         onReadProtection={async () => true}
         onReadGrant={onReadGrant}
         onSetGrant={onSetGrant}
@@ -383,14 +451,14 @@ describe('DeliveryGrantControl stability, refs, and accessibility', () => {
       />,
     );
 
-    await screen.findByText('Allow delivery');
-    await tap(screen.getByText('Request permission to send'));
+    await screen.findByText('Allow messages from Alice');
+    await tap(screen.getByText('Request to message'));
     expect(screen.getByText('Request limit reached. Try again later.')).toBeTruthy();
 
-    await tap(screen.getByText('Allow delivery'));
-    await tap(screen.getByText('Check permission again'));
+    await tap(screen.getByText('Allow messages from Alice'));
+    await tap(screen.getByText('Check again'));
 
-    expect(screen.getByText('Allow delivery')).toBeTruthy();
+    expect(screen.getByText('Allow messages from Alice')).toBeTruthy();
     expect(screen.queryByText('Request limit reached. Try again later.')).toBeNull();
   });
 
@@ -404,6 +472,8 @@ describe('DeliveryGrantControl stability, refs, and accessibility', () => {
     const { rerender } = render(
       <DeliveryGrantControl
         peer="alice-id"
+        contactName="Alice"
+        showRequestPermission
         onReadProtection={() => onReadProtection()}
         onReadGrant={(id) => onReadGrant(id)}
         onSetGrant={(id, allowed) => onSetGrant(id, allowed)}
@@ -411,16 +481,18 @@ describe('DeliveryGrantControl stability, refs, and accessibility', () => {
       />,
     );
 
-    await screen.findByText('Request permission to send');
+    await screen.findByText('Request to message');
     expect(onReadGrant).toHaveBeenCalledTimes(1);
 
-    fireEvent.press(screen.getByText('Request permission to send'));
-    expect(screen.getByText('Requesting…')).toBeTruthy();
+    fireEvent.press(screen.getByText('Request to message'));
+    expect(screen.getByRole('button', { name: 'Request to message' }).props['aria-busy']).toBe(true);
 
     // Parent rerenders with fresh inline callback identities while request is in flight.
     rerender(
       <DeliveryGrantControl
         peer="alice-id"
+        contactName="Alice"
+        showRequestPermission
         onReadProtection={() => onReadProtection()}
         onReadGrant={(id) => onReadGrant(id)}
         onSetGrant={(id, allowed) => onSetGrant(id, allowed)}
@@ -430,11 +502,10 @@ describe('DeliveryGrantControl stability, refs, and accessibility', () => {
 
     expect(onReadGrant).toHaveBeenCalledTimes(1);
     await act(async () => { finishRequest(); });
-    expect(screen.getByText(/Request submitted/i)).toBeTruthy();
-    expect(screen.queryByText('Requesting…')).toBeNull();
+    expect(screen.getByText(/Request sent/i)).toBeTruthy();
   });
 
-  test('marks errors as polite alerts with theme error color and centers wrapped status text', async () => {
+  test('marks errors as polite alerts with errorText token and centers wrapped status text', async () => {
     const onReadGrant = jest.fn<Promise<boolean>, [string]>()
       .mockRejectedValueOnce(new Error('offline'))
       .mockResolvedValueOnce(false);
@@ -443,6 +514,8 @@ describe('DeliveryGrantControl stability, refs, and accessibility', () => {
     render(
       <DeliveryGrantControl
         peer="alice-id"
+        contactName="Alice"
+        showRequestPermission
         onReadProtection={async () => true}
         onReadGrant={onReadGrant}
         onSetGrant={async () => {}}
@@ -450,21 +523,21 @@ describe('DeliveryGrantControl stability, refs, and accessibility', () => {
       />,
     );
 
-    const unknownStatus = await screen.findByText('Could not confirm the current permission.');
+    const unknownStatus = await screen.findByText('Could not confirm messaging access.');
     expect(unknownStatus.props.accessibilityRole).toBe('alert');
     expect(unknownStatus.props.accessibilityLiveRegion).toBe('polite');
-    expect(flatStyle(unknownStatus.props.style).color).toBe(palettes.dark.error);
+    expect(flatStyle(unknownStatus.props.style).color).toBe(palettes.dark.errorText);
     expect(flatStyle(unknownStatus.props.style).textAlign).toBe('center');
 
-    await tap(screen.getByText('Check permission again'));
-    const statusText = screen.getByText('Delivery not allowed');
+    await tap(screen.getByText('Check again'));
+    const statusText = screen.getByText('Cannot message you');
     expect(flatStyle(statusText.props.style).textAlign).toBe('center');
     expect(statusText.props.accessibilityRole).toBeUndefined();
 
-    await tap(screen.getByText('Request permission to send'));
+    await tap(screen.getByText('Request to message'));
     const limitedError = screen.getByText('Request limit reached. Try again later.');
     expect(limitedError.props.accessibilityRole).toBe('alert');
     expect(limitedError.props.accessibilityLiveRegion).toBe('polite');
-    expect(flatStyle(limitedError.props.style).color).toBe(palettes.dark.error);
+    expect(flatStyle(limitedError.props.style).color).toBe(palettes.dark.errorText);
   });
 });

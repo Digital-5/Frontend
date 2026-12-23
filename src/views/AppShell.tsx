@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Alert, AppState, BackHandler, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { setBackgroundColorAsync } from 'expo-system-ui';
@@ -13,6 +13,7 @@ import { pickChatPhoto } from './photoPicker';
 import SettingsView from './SettingsView';
 import ProfileView from './ProfileView';
 import ActionButton from '../components/ActionButton';
+import type { InboxActions } from '../components/InboxProtection';
 import LoadingView from '../components/LoadingView';
 import { PrivacyCover, ScreenPrivacy } from '../components/ScreenPrivacy';
 import TransferSendView from './TransferSendView';
@@ -24,7 +25,7 @@ import {
   loadApiUrl, loadThemePreference, loadVerboseDeliveryLabels, POLL_INTERVAL_MS,
   saveThemePreference, saveVerboseDeliveryLabels,
 } from '../service/config';
-import { requireRelayAccess } from '../service/api';
+import { ApiError, requireRelayAccess, unsupportedDeliveryControls, type DeliveryRequest } from '../service/api';
 import { errorDetails, errorText } from '../service/errorDetails';
 import {
   pushAvailable, readNotificationPermission, syncPushStatus, watchPush, type NotificationPermissionState,
@@ -40,21 +41,109 @@ const invitationActions = {
   onCancel: Messenger.cancelInvitation,
 };
 
-const inboxActions = {
-  onReadProtection: Messenger.getInboxProtection,
-  onEnableProtection: Messenger.enableInboxProtection,
-  onReadRequests: Messenger.getDeliveryRequests,
-  onAccept: Messenger.acceptDeliveryRequest,
-  onDecline: Messenger.declineDeliveryRequest,
-  onBlock: Messenger.blockDeliveryRequest,
-};
-
 // How long the chat list highlights a changed identity.
 const MOVED_CHIP_MS = 3 * 24 * 60 * 60 * 1000;
+const REQUESTS_INITIAL_DELAY_MS = 150;
+const REQUESTS_RESUME_COOLDOWN_MS = 30_000;
+const REQUESTS_POLL_INTERVAL_MS = 60_000;
+const REQUESTS_MAX_BACKOFF_MS = 300_000;
+const REQUESTS_CACHE_TTL_MS = 5_000;
+
+const persistThemePreference = (preference: ThemePreference) => saveThemePreference(preference);
+const persistVerboseDeliveryLabels = (enabled: boolean) => saveVerboseDeliveryLabels(enabled);
+
+function useOptimisticSetting<T>(initial: T, persist: (value: T) => Promise<void>) {
+  const [value, setValue] = useState<T>(initial);
+  const confirmedRef = useRef<T>(initial);
+  const pendingRef = useRef<{ hasPending: boolean; value: T }>({ hasPending: false, value: initial });
+  const drainingRef = useRef(false);
+  const seqRef = useRef(0);
+  const waitersRef = useRef<Array<{ seq: number; resolve: () => void; reject: (error: unknown) => void }>>([]);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const hydrate = useCallback((loaded: T) => {
+    if (seqRef.current > 0) return;
+    confirmedRef.current = loaded;
+    setValue(loaded);
+  }, []);
+
+  const update = useCallback((next: T): Promise<void> => {
+    if (!drainingRef.current && confirmedRef.current === next) {
+      setValue(next);
+      return Promise.resolve();
+    }
+    const seq = ++seqRef.current;
+    pendingRef.current = { hasPending: true, value: next };
+    setValue(next);
+
+    const promise = new Promise<void>((resolve, reject) => {
+      waitersRef.current.push({ seq, resolve, reject });
+    });
+
+    if (!drainingRef.current) {
+      drainingRef.current = true;
+      void (async () => {
+        try {
+          while (pendingRef.current.hasPending) {
+            const target = pendingRef.current.value;
+            const batchSeq = seqRef.current;
+            pendingRef.current.hasPending = false;
+
+            if (confirmedRef.current !== target) {
+              try {
+                await persist(target);
+                confirmedRef.current = target;
+              } catch (e) {
+                const settled = waitersRef.current.filter(w => w.seq <= batchSeq);
+                waitersRef.current = waitersRef.current.filter(w => w.seq > batchSeq);
+                if (!pendingRef.current.hasPending) {
+                  drainingRef.current = false;
+                  if (mountedRef.current) setValue(confirmedRef.current);
+                  for (const w of settled) w.reject(e);
+                  return;
+                }
+                for (const w of settled) w.resolve();
+                continue;
+              }
+            }
+
+            const settled = waitersRef.current.filter(w => w.seq <= batchSeq);
+            waitersRef.current = waitersRef.current.filter(w => w.seq > batchSeq);
+            if (!pendingRef.current.hasPending) {
+              drainingRef.current = false;
+              for (const w of settled) w.resolve();
+              return;
+            }
+            for (const w of settled) w.resolve();
+          }
+        } finally {
+          drainingRef.current = false;
+        }
+      })();
+    }
+
+    return promise;
+  }, [persist]);
+
+  return { value, hydrate, update };
+}
 
 export default function AppShell() {
-  const [preference, setPreference] = useState<ThemePreference>('system');
-  const [verboseDeliveryLabels, setVerboseDeliveryLabels] = useState(false);
+  const {
+    value: preference,
+    hydrate: hydrateTheme,
+    update: updateTheme,
+  } = useOptimisticSetting<ThemePreference>('system', persistThemePreference);
+  const {
+    value: verboseDeliveryLabels,
+    hydrate: hydrateVerbose,
+    update: updateVerbose,
+  } = useOptimisticSetting<boolean>(false, persistVerboseDeliveryLabels);
   const mode = useThemeMode(preference);
   const [themeReady, setThemeReady] = useState(false);
   const [themeError, setThemeError] = useState('');
@@ -67,16 +156,16 @@ export default function AppShell() {
       setThemeError((prev) => (prev ? `${prev}\n${next}` : next));
     };
     const loadVerbose = typeof loadVerboseDeliveryLabels === 'function'
-      ? loadVerboseDeliveryLabels().then((value) => { if (active) setVerboseDeliveryLabels(value); })
+      ? loadVerboseDeliveryLabels().then((value) => { if (active) hydrateVerbose(value); })
         .catch((e: unknown) => recordStartupError('Load diagnostics setting', e))
       : Promise.resolve();
     void Promise.all([
-      loadThemePreference().then((value) => { if (active) setPreference(value); })
+      loadThemePreference().then((value) => { if (active) hydrateTheme(value); })
         .catch((e: unknown) => recordStartupError('Load appearance', e)),
       loadVerbose,
     ]).finally(() => { if (active) setThemeReady(true); });
     return () => { active = false; };
-  }, []);
+  }, [hydrateTheme, hydrateVerbose]);
 
   // Keeps the native root view behind the app in the applied palette, e.g. during keyboard transitions.
   useEffect(() => {
@@ -90,15 +179,9 @@ export default function AppShell() {
         <AppContent
           initialError={themeError}
           themePreference={preference}
-          onChangeTheme={async (nextPreference) => {
-            await saveThemePreference(nextPreference);
-            setPreference(nextPreference);
-          }}
+          onChangeTheme={updateTheme}
           verboseDeliveryLabels={verboseDeliveryLabels}
-          onChangeVerboseDeliveryLabels={async (enabled) => {
-            await saveVerboseDeliveryLabels(enabled);
-            setVerboseDeliveryLabels(enabled);
-          }}
+          onChangeVerboseDeliveryLabels={updateVerbose}
         />
       ) : <LoadingView />}
     </ThemeContext.Provider>
@@ -149,6 +232,8 @@ function AppContent({
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushPermission, setPushPermission] = useState<NotificationPermissionState>('undetermined');
   const [pushError, setPushError] = useState('');
+  const [serverVersion, setServerVersion] = useState(0);
+  const [deliveryRequestCount, setDeliveryRequestCount] = useState(0);
   const pushSyncSeq = useRef(0);
   const nextPushSync = useCallback(() => ++pushSyncSeq.current, []);
   const enablingPushRef = useRef(false);
@@ -166,6 +251,144 @@ function AppContent({
   const isChatList = currentView === 'chats' && !!localUserId && !needsActivation;
   const isGeneralSettings = currentView === 'settings' && !account;
   const security = useScreenSecurity(!isChatList && !isGeneralSettings);
+  const currentViewRef = useRef<ViewName>(currentView);
+  currentViewRef.current = currentView;
+  const requestScope = accountUserId ? `${serverVersion}:${accountUserId}` : undefined;
+  const requestScopeRef = useRef<string | undefined>(requestScope);
+  requestScopeRef.current = requestScope;
+  const requestsOpRef = useRef<symbol | null>(null);
+  const requestsInFlightRef = useRef<{
+    scope: string;
+    op: symbol;
+    promise: Promise<DeliveryRequest[]>;
+    consumed: boolean;
+  } | null>(null);
+  const requestsCacheRef = useRef<{
+    scope: string;
+    rows?: DeliveryRequest[];
+    unsupportedError?: unknown;
+    fetchedAt: number;
+    consumed: boolean;
+  } | null>(null);
+  const requestsUnsupportedRef = useRef(false);
+  const requestsLastFetchAtRef = useRef(0);
+  const requestsFailuresRef = useRef(0);
+  const requestsNextAllowedAtRef = useRef(0);
+
+  const refreshDeliveryRequests = useCallback(async (trigger: 'initial' | 'resume' | 'push' | 'interval') => {
+    const scope = requestScopeRef.current;
+    if (!scope || typeof Messenger.getDeliveryRequests !== 'function') return;
+    if (requestsUnsupportedRef.current || checking.current) return;
+    if (trigger === 'initial' && (currentViewRef.current === 'settings' || requestsLastFetchAtRef.current > 0)) return;
+    if (trigger === 'interval' && currentViewRef.current === 'settings') return;
+    const now = Date.now();
+    if (trigger === 'resume' && now - requestsLastFetchAtRef.current < REQUESTS_RESUME_COOLDOWN_MS) return;
+    if (trigger === 'interval' && now < requestsNextAllowedAtRef.current) return;
+    if (requestsInFlightRef.current?.scope === scope) return;
+
+    const op = Symbol();
+    requestsOpRef.current = op;
+    const promise = Messenger.getDeliveryRequests();
+    const entry = { scope, op, promise, consumed: false };
+    requestsInFlightRef.current = entry;
+    try {
+      const rows = await promise;
+      if (requestsOpRef.current === op && requestScopeRef.current === scope) {
+        const fetchedAt = Date.now();
+        requestsFailuresRef.current = 0;
+        requestsNextAllowedAtRef.current = 0;
+        requestsLastFetchAtRef.current = fetchedAt;
+        requestsCacheRef.current = { scope, rows, fetchedAt, consumed: entry.consumed };
+        setDeliveryRequestCount(rows.length);
+      }
+    } catch (e) {
+      if (requestsOpRef.current === op && requestScopeRef.current === scope) {
+        if (unsupportedDeliveryControls(e)) {
+          requestsUnsupportedRef.current = true;
+          requestsCacheRef.current = { scope, unsupportedError: e, fetchedAt: Date.now(), consumed: entry.consumed };
+          setDeliveryRequestCount(0);
+        } else {
+          if (e instanceof ApiError && e.status === 401) onRelayError(e);
+          requestsFailuresRef.current += 1;
+          requestsNextAllowedAtRef.current = Date.now() + Math.min(
+            REQUESTS_POLL_INTERVAL_MS * 2 ** requestsFailuresRef.current,
+            REQUESTS_MAX_BACKOFF_MS,
+          );
+        }
+      }
+    } finally {
+      if (requestsInFlightRef.current?.op === op) requestsInFlightRef.current = null;
+    }
+  }, [checking, onRelayError]);
+
+  const readInboxRequests = useCallback(async (): Promise<DeliveryRequest[]> => {
+    const scope = requestScopeRef.current;
+    const cache = requestsCacheRef.current;
+    if (scope && cache && cache.scope === scope && !cache.consumed && Date.now() - cache.fetchedAt < REQUESTS_CACHE_TTL_MS) {
+      cache.consumed = true;
+      if (cache.unsupportedError !== undefined) throw cache.unsupportedError;
+      if (cache.rows !== undefined) {
+        setDeliveryRequestCount(cache.rows.length);
+        return cache.rows;
+      }
+    }
+    if (scope && requestsInFlightRef.current?.scope === scope) {
+      requestsInFlightRef.current.consumed = true;
+      return requestsInFlightRef.current.promise;
+    }
+    const op = Symbol();
+    requestsOpRef.current = op;
+    const promise = Messenger.getDeliveryRequests();
+    if (scope) {
+      requestsInFlightRef.current = { scope, op, promise, consumed: true };
+    }
+    try {
+      const rows = await promise;
+      if (requestsOpRef.current === op && requestScopeRef.current === scope) {
+        const fetchedAt = Date.now();
+        requestsUnsupportedRef.current = false;
+        requestsFailuresRef.current = 0;
+        requestsNextAllowedAtRef.current = 0;
+        requestsLastFetchAtRef.current = fetchedAt;
+        requestsCacheRef.current = scope ? { scope, rows, fetchedAt, consumed: true } : null;
+        setDeliveryRequestCount(rows.length);
+      }
+      return rows;
+    } catch (e) {
+      if (requestsOpRef.current === op && requestScopeRef.current === scope && unsupportedDeliveryControls(e)) {
+        requestsUnsupportedRef.current = true;
+        setDeliveryRequestCount(0);
+      }
+      throw e;
+    } finally {
+      if (requestsInFlightRef.current?.op === op) requestsInFlightRef.current = null;
+    }
+  }, []);
+
+  const inboxActions = useMemo<InboxActions>(() => {
+    const invalidateRequests = () => {
+      requestsOpRef.current = null;
+      requestsInFlightRef.current = null;
+      requestsCacheRef.current = null;
+    };
+    const resolveDecision = async (run: () => Promise<void>) => {
+      const scope = requestScopeRef.current;
+      invalidateRequests();
+      await run();
+      invalidateRequests();
+      if (requestScopeRef.current === scope) {
+        setDeliveryRequestCount((count) => Math.max(0, count - 1));
+      }
+    };
+    return {
+      onReadProtection: Messenger.getInboxProtection,
+      onEnableProtection: Messenger.enableInboxProtection,
+      onReadRequests: readInboxRequests,
+      onAccept: (senderId, requestId) => resolveDecision(() => Messenger.acceptDeliveryRequest(senderId, requestId)),
+      onDecline: (senderId) => resolveDecision(() => Messenger.declineDeliveryRequest(senderId)),
+      onBlock: (senderId) => resolveDecision(() => Messenger.blockDeliveryRequest(senderId)),
+    };
+  }, [readInboxRequests]);
   const chatSession = useRef(0);
   const addChatSession = useRef(0);
   const isAddingChatRef = useRef(false);
@@ -319,7 +542,10 @@ function AppContent({
     const timer = setInterval(() => {
       if (AppState.currentState === 'active') void run();
     }, POLL_INTERVAL_MS);
-    pollNow.current = () => void run(true);
+    pollNow.current = () => {
+      void run(true);
+      void refreshDeliveryRequests('resume');
+    };
     let stopAppState: (() => void) | undefined;
     const applyPushStatus = (
       status: { permission: NotificationPermissionState; registered: boolean; error?: string; cause?: unknown },
@@ -339,7 +565,10 @@ function AppContent({
       const showWatchError = (e: unknown) => {
         if (!enablingPushRef.current) showPushError(e);
       };
-      void watchPush(() => void run(true), showWatchError).then((stop) => {
+      void watchPush(() => {
+        void run(true);
+        void refreshDeliveryRequests('push');
+      }, showWatchError).then((stop) => {
         if (active) stopPush = stop;
         else stop();
       }).catch(showWatchError);
@@ -373,7 +602,38 @@ function AppContent({
       stopPush?.();
       stopAppState?.();
     };
-  }, [accountUserId, checking, nextPushSync, onRelayError, pollNow, recordError]);
+  }, [accountUserId, checking, nextPushSync, onRelayError, pollNow, recordError, refreshDeliveryRequests]);
+
+  useEffect(() => {
+    requestsOpRef.current = null;
+    requestsInFlightRef.current = null;
+    requestsCacheRef.current = null;
+    requestsUnsupportedRef.current = false;
+    requestsLastFetchAtRef.current = 0;
+    requestsFailuresRef.current = 0;
+    requestsNextAllowedAtRef.current = 0;
+    setDeliveryRequestCount(0);
+    if (!requestScope || typeof Messenger.getDeliveryRequests !== 'function') return;
+    let active = true;
+    const initialTimer = setTimeout(() => {
+      if (active && AppState.currentState === 'active') {
+        void refreshDeliveryRequests('initial');
+      }
+    }, REQUESTS_INITIAL_DELAY_MS);
+    const intervalTimer = setInterval(() => {
+      if (active && AppState.currentState === 'active') {
+        void refreshDeliveryRequests('interval');
+      }
+    }, REQUESTS_POLL_INTERVAL_MS);
+    return () => {
+      active = false;
+      clearTimeout(initialTimer);
+      clearInterval(intervalTimer);
+      requestsOpRef.current = null;
+      requestsInFlightRef.current = null;
+      requestsCacheRef.current = null;
+    };
+  }, [refreshDeliveryRequests, requestScope]);
 
   const openChat = async (contact: Contact) => {
     chatSession.current++;
@@ -391,6 +651,7 @@ function AppContent({
 
   const onMoved = useCallback(() => {
     clearSignupFeedback();
+    setDeliveryRequestCount(0);
     setAccount(null);
     setShowActivation(true);
     setContacts([]);
@@ -404,6 +665,7 @@ function AppContent({
   // Covering an inactive window must not restart the transfer completion effect.
   const onReceived = useCallback((moved: Account) => {
     clearSignupFeedback();
+    setDeliveryRequestCount(0);
     setAccount(moved);
     setCurrentView('chats');
     void refresh().catch((e: unknown) => recordError('Load app data', e));
@@ -453,7 +715,10 @@ function AppContent({
           setShowActivation(true);
           setCurrentView('chats');
         } : undefined}
-        onServerChange={account ? () => void checkAccess() : undefined}
+        onServerChange={account ? () => {
+          setServerVersion((version) => version + 1);
+          void checkAccess();
+        } : undefined}
         lastError={error}
         onClearError={() => setError('')}
         onError={recordError}
@@ -739,6 +1004,7 @@ function AppContent({
           onOpenSettings={() => setCurrentView('settings')}
           onOpenProfile={() => setCurrentView('profile')}
           ownUsername={account?.username}
+          deliveryRequestCount={deliveryRequestCount}
           onClearChat={async (chat) => {
             try {
               await Messenger.clearChat(chat.uuid);

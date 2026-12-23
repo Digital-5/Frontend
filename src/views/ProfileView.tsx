@@ -23,6 +23,7 @@ import { PROFILE_LIMITS, type Account, type Profile } from '../service/Messenger
 import ActionButton, { ActionRow, NavigationCard } from '../components/ActionButton';
 import Icon from '../components/Icon';
 import ScreenHeader from '../components/ScreenHeader';
+import { getInputLimitState, INPUT_WARNING_COLORS, type InputLimitState } from './profileInputLimit';
 
 type Props = {
   account: Account;
@@ -38,6 +39,48 @@ const cardPadding = 16;
 const maxContentWidth = 600;
 const maxQrTileSize = 320;
 const wrapLongWords = Platform.OS === 'web' ? { overflowWrap: 'anywhere' as const } : {};
+const HIDDEN_COUNTER_A11Y_PROPS = {
+  accessible: false,
+  accessibilityElementsHidden: true,
+  importantForAccessibility: 'no' as const,
+  'aria-hidden': true,
+};
+
+function FieldSupportingRow({
+  testIdPrefix,
+  limitState,
+  errorMessage,
+}: {
+  testIdPrefix: string;
+  limitState: InputLimitState;
+  errorMessage: string;
+}) {
+  const styles = useStyles();
+  return (
+    <View testID={`${testIdPrefix}-supporting-row`} style={styles.supportingRow}>
+      <View style={styles.supportingLead}>
+        {limitState.isOverLimit && (
+          <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.fieldError}>
+            {errorMessage}
+          </Text>
+        )}
+      </View>
+      <Text
+        testID={`${testIdPrefix}-counter`}
+        {...(limitState.tone === 'hidden'
+          ? HIDDEN_COUNTER_A11Y_PROPS
+          : { accessibilityLabel: limitState.counterAccessibilityLabel })}
+        style={[
+          styles.counter,
+          limitState.tone === 'warning' && styles.counterWarning,
+          limitState.tone === 'error' && styles.counterError,
+        ]}
+      >
+        {limitState.counterText}
+      </Text>
+    </View>
+  );
+}
 
 function ProfileEditor({ profile, username, onSave, onClose }: {
   profile: Profile;
@@ -49,76 +92,125 @@ function ProfileEditor({ profile, username, onSave, onClose }: {
   const colors = palettes[mode];
   const styles = useStyles();
   const statusInput = useRef<TextInput>(null);
+  const savingRef = useRef(false);
   const [focused, setFocused] = useState<keyof Profile | null>(null);
   const [displayName, setDisplayName] = useState(profile.displayName);
   const [status, setStatus] = useState(profile.status);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
+  const displayNameLimit = getInputLimitState({
+    value: displayName,
+    limit: PROFILE_LIMITS.displayName,
+    focused: focused === 'displayName',
+    showAtPercent: 75,
+  });
+  const statusLimit = getInputLimitState({
+    value: status,
+    limit: PROFILE_LIMITS.status,
+    focused: focused === 'status',
+    showAtPercent: 80,
+  });
+  const hasLimitError = displayNameLimit.isOverLimit || statusLimit.isOverLimit;
+
+  const changeDisplayName = (text: string) => {
+    if (savingRef.current) return;
+    setDisplayName(text);
+    if (error) setError('');
+  };
+
+  const changeStatus = (text: string) => {
+    if (savingRef.current) return;
+    setStatus(text);
+    if (error) setError('');
+  };
+
+  const cancel = () => {
+    if (savingRef.current) return;
+    onClose();
+  };
+
   const save = async () => {
-    if (saving) return;
+    if (savingRef.current || hasLimitError) return;
+    savingRef.current = true;
     setSaving(true);
     setError('');
     try {
       await onSave({ displayName, status });
-      onClose();
     } catch (e) {
-      setError(errorText(e));
-    } finally {
+      savingRef.current = false;
       setSaving(false);
+      setError(errorText(e));
+      return;
     }
+    onClose();
   };
 
   return (
     <>
       <View style={styles.field}>
-        <View style={styles.fieldHeading}>
-          <Text style={styles.label}>Display name</Text>
-          <Text style={styles.counter}>{displayName.length} / {PROFILE_LIMITS.displayName}</Text>
-        </View>
+        <Text style={styles.label}>Display name</Text>
         <TextInput
           keyboardAppearance={mode}
           accessibilityLabel="Display name"
+          accessibilityHint={`Maximum ${PROFILE_LIMITS.displayName} characters`}
+          aria-invalid={displayNameLimit.isOverLimit}
           autoFocus
-          editable={!saving}
-          maxLength={PROFILE_LIMITS.displayName}
           placeholder={username}
           placeholderTextColor={colors.onSurfaceVariant}
           value={displayName}
-          onChangeText={setDisplayName}
+          onChangeText={changeDisplayName}
           returnKeyType="next"
           submitBehavior="submit"
-          onSubmitEditing={() => statusInput.current?.focus()}
+          onSubmitEditing={() => {
+            if (!savingRef.current) statusInput.current?.focus();
+          }}
           onFocus={() => setFocused('displayName')}
-          onBlur={() => setFocused(null)}
-          style={[styles.input, focused === 'displayName' && styles.focused]}
+          onBlur={() => setFocused(current => (current === 'displayName' ? null : current))}
+          style={[
+            styles.input,
+            focused === 'displayName' && styles.focused,
+            displayNameLimit.isOverLimit && styles.inputError,
+          ]}
+        />
+        <FieldSupportingRow
+          testIdPrefix="display-name"
+          limitState={displayNameLimit}
+          errorMessage={`Display name must be ${PROFILE_LIMITS.displayName} characters or less.`}
         />
       </View>
       <View style={styles.field}>
-        <View style={styles.fieldHeading}>
-          <Text style={styles.label}>Status</Text>
-          <Text style={styles.counter}>{status.length} / {PROFILE_LIMITS.status}</Text>
-        </View>
+        <Text style={styles.label}>Status</Text>
         <TextInput
           ref={statusInput}
           keyboardAppearance={mode}
           accessibilityLabel="Status"
-          editable={!saving}
-          maxLength={PROFILE_LIMITS.status}
+          accessibilityHint={`Maximum ${PROFILE_LIMITS.status} characters`}
+          aria-invalid={statusLimit.isOverLimit}
           multiline
           placeholder="What’s on your mind?"
           placeholderTextColor={colors.onSurfaceVariant}
           value={status}
-          onChangeText={setStatus}
+          onChangeText={changeStatus}
           onFocus={() => setFocused('status')}
-          onBlur={() => setFocused(null)}
-          style={[styles.input, styles.statusInput, focused === 'status' && styles.focused]}
+          onBlur={() => setFocused(current => (current === 'status' ? null : current))}
+          style={[
+            styles.input,
+            styles.statusInput,
+            focused === 'status' && styles.focused,
+            statusLimit.isOverLimit && styles.inputError,
+          ]}
+        />
+        <FieldSupportingRow
+          testIdPrefix="status"
+          limitState={statusLimit}
+          errorMessage={`Status must be ${PROFILE_LIMITS.status} characters or less.`}
         />
       </View>
       {!!error && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.error}>{error}</Text>}
       <ActionRow>
-        <ActionButton label="Cancel" variant="secondary" disabled={saving} onPress={onClose} />
-        <ActionButton label="Save" busy={saving} onPress={() => void save()} />
+        <ActionButton label="Cancel" variant="secondary" disabled={saving} deferBusyFeedback onPress={cancel} />
+        <ActionButton label="Save" busy={saving} disabled={hasLimitError} onPress={() => void save()} />
       </ActionRow>
     </>
   );
@@ -225,41 +317,61 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
   );
 }
 
-const useStyles = themedStyles((LucidColors) => StyleSheet.create({
-  container: { flex: 1, backgroundColor: LucidColors.surface },
-  content: { width: '100%', maxWidth: maxContentWidth, alignSelf: 'center', paddingHorizontal: gutter, paddingTop: 8, gap: 10 },
-  card: { backgroundColor: LucidColors.surfaceContainerLow, borderRadius: 16, padding: cardPadding, gap: 12 },
-  profileCard: { borderRadius: 24, paddingTop: 22, gap: 16 },
-  identity: { gap: 4 },
-  avatarRing: { padding: 3, borderRadius: 54, alignSelf: 'center', marginBottom: 8 },
-  avatar: { width: 100, height: 100, borderRadius: 50, borderWidth: 4, borderColor: LucidColors.surfaceContainerLow },
-  smallAvatar: { width: 60, height: 60, borderRadius: 30 },
-  profileName: { ...LucidTypeScale.headlineSm, color: LucidColors.onSurface, textAlign: 'center', ...wrapLongWords },
-  username: { ...LucidTypeScale.bodyMdMedium, color: LucidColors.onSurfaceVariant, textAlign: 'center', ...wrapLongWords },
-  statusText: { fontSize: 16, lineHeight: 23, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurface, textAlign: 'center', ...wrapLongWords },
-  privacy: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
-  privacyText: { flexShrink: 1, fontSize: 13, lineHeight: 18, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant },
-  sectionLabel: { ...LucidTypeScale.titleMd, color: LucidColors.onSurface, marginTop: 14, marginHorizontal: 4 },
-  qrWrapper: { alignSelf: 'center', borderRadius: 16, backgroundColor: LucidColors.qrBackground },
-  qrHint: { textAlign: 'center' },
-  hint: { ...LucidTypeScale.bodyMd, color: LucidColors.onSurfaceVariant },
-  error: { ...LucidTypeScale.bodyMdMedium, color: LucidColors.errorText },
-  field: { gap: 8 },
-  fieldHeading: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'baseline', justifyContent: 'space-between', gap: 4 },
-  label: { ...LucidTypeScale.bodyMdMedium, color: LucidColors.primary, flexShrink: 1 },
-  counter: { ...LucidTypeScale.bodyMd, color: LucidColors.onSurfaceVariant, fontVariant: ['tabular-nums'] },
-  input: {
-    backgroundColor: LucidColors.surface,
-    borderWidth: 1,
-    borderColor: LucidColors.outline,
-    borderRadius: 14,
-    minHeight: 48,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    fontSize: 16,
-    fontFamily: LucidFonts.interRegular,
-    color: LucidColors.onSurface,
-  },
-  focused: { borderColor: LucidColors.primary },
-  statusInput: { minHeight: 104, textAlignVertical: 'top' },
-}));
+const useStyles = themedStyles((LucidColors) => {
+  const warningColor = LucidColors === palettes.light ? INPUT_WARNING_COLORS.light : INPUT_WARNING_COLORS.dark;
+  return StyleSheet.create({
+    container: { flex: 1, backgroundColor: LucidColors.surface },
+    content: { width: '100%', maxWidth: maxContentWidth, alignSelf: 'center', paddingHorizontal: gutter, paddingTop: 8, gap: 10 },
+    card: { backgroundColor: LucidColors.surfaceContainerLow, borderRadius: 16, padding: cardPadding, gap: 12 },
+    profileCard: { borderRadius: 24, paddingTop: 22, gap: 16 },
+    identity: { gap: 4 },
+    avatarRing: { padding: 3, borderRadius: 54, alignSelf: 'center', marginBottom: 8 },
+    avatar: { width: 100, height: 100, borderRadius: 50, borderWidth: 4, borderColor: LucidColors.surfaceContainerLow },
+    smallAvatar: { width: 60, height: 60, borderRadius: 30 },
+    profileName: { ...LucidTypeScale.headlineSm, color: LucidColors.onSurface, textAlign: 'center', ...wrapLongWords },
+    username: { ...LucidTypeScale.bodyMdMedium, color: LucidColors.onSurfaceVariant, textAlign: 'center', ...wrapLongWords },
+    statusText: { fontSize: 16, lineHeight: 23, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurface, textAlign: 'center', ...wrapLongWords },
+    privacy: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
+    privacyText: { flexShrink: 1, fontSize: 13, lineHeight: 18, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant },
+    sectionLabel: { ...LucidTypeScale.titleMd, color: LucidColors.onSurface, marginTop: 14, marginHorizontal: 4 },
+    qrWrapper: { alignSelf: 'center', borderRadius: 16, backgroundColor: LucidColors.qrBackground },
+    qrHint: { textAlign: 'center' },
+    hint: { ...LucidTypeScale.bodyMd, color: LucidColors.onSurfaceVariant },
+    error: { ...LucidTypeScale.bodyMdMedium, color: LucidColors.errorText },
+    field: { gap: 4 },
+    label: { ...LucidTypeScale.bodyMdMedium, color: LucidColors.primary, marginBottom: 4 },
+    supportingRow: {
+      flexDirection: 'row',
+      alignItems: 'flex-start',
+      justifyContent: 'space-between',
+      gap: 12,
+      minHeight: 20,
+    },
+    supportingLead: { flex: 1, flexShrink: 1 },
+    fieldError: { ...LucidTypeScale.bodyMdMedium, color: LucidColors.errorText },
+    counter: {
+      ...LucidTypeScale.bodyMd,
+      color: LucidColors.onSurfaceVariant,
+      fontVariant: ['tabular-nums'],
+      textAlign: 'right',
+      flexShrink: 0,
+    },
+    counterWarning: { fontFamily: LucidFonts.interMedium, color: warningColor },
+    counterError: { fontFamily: LucidFonts.interSemiBold, color: LucidColors.errorText },
+    input: {
+      backgroundColor: LucidColors.surface,
+      borderWidth: 1,
+      borderColor: LucidColors.outline,
+      borderRadius: 14,
+      minHeight: 48,
+      paddingHorizontal: 14,
+      paddingVertical: 12,
+      fontSize: 16,
+      fontFamily: LucidFonts.interRegular,
+      color: LucidColors.onSurface,
+    },
+    focused: { borderColor: LucidColors.primary },
+    inputError: { borderColor: LucidColors.errorText },
+    statusInput: { minHeight: 104, textAlignVertical: 'top' },
+  });
+});
