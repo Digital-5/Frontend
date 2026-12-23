@@ -290,7 +290,52 @@ describe('ChatView message actions', () => {
     expect(onDeleteMessage).toHaveBeenCalledWith('peer-1', 'p1');
   });
 
-  it('provides a focusable Message options button on text rows without triggering retry', async () => {
+  it('hides permanent 3-dots options button on mobile while supporting long-press on bubble and row gutter', async () => {
+    for (const os of ['android', 'ios'] as const) {
+      Platform.OS = os;
+      const { unmount } = render(
+        <ChatView
+          {...chatProps}
+          chatPartnerName="Alice"
+          messages={[
+            textMsg({ id: 'm-mob', text: 'Mobile msg', isSent: true }),
+            photoMsg({ id: 'p-mob' }),
+          ]}
+          peer="peer-1"
+          onDeleteMessage={jest.fn(async () => {})}
+        />,
+      );
+      await act(async () => {});
+
+      expect(screen.queryByTestId('message-options-m-mob')).toBeNull();
+      expect(screen.queryByTestId('message-options-p-mob')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Message options' })).toBeNull();
+      expect(screen.UNSAFE_queryAllByProps({ name: 'ellipsis-vertical' })).toHaveLength(0);
+
+      // Row gutters are hidden from assistive technology yet open the action sheet on long-press.
+      const textGutter = screen.getByTestId('message-gutter-m-mob', { includeHiddenElements: true });
+      expect(textGutter.props.accessible).toBe(false);
+      expect(textGutter.props.accessibilityElementsHidden).toBe(true);
+      expect(textGutter.props.importantForAccessibility).toBe('no-hide-descendants');
+      expect(textGutter.props['aria-hidden']).toBe(true);
+      expect(textGutter.props.focusable).toBe(false);
+      expect(textGutter.props.tabIndex).toBe(-1);
+
+      await longPress(textGutter);
+      expect(screen.getByText('Copy text')).toBeTruthy();
+      expect(screen.getByText('Delete locally')).toBeTruthy();
+      await tap(screen.getByText('Cancel'));
+
+      await longPress(screen.getByTestId('message-gutter-p-mob', { includeHiddenElements: true }));
+      expect(screen.queryByText('Copy text')).toBeNull();
+      expect(screen.getByText('Reply')).toBeTruthy();
+      expect(screen.getByText('Delete locally')).toBeTruthy();
+      unmount();
+    }
+  });
+
+  it('provides a focusable Message options button on web text rows without triggering retry', async () => {
+    Platform.OS = 'web';
     const onRetry = jest.fn(async () => {});
     renderChat([textMsg({ id: 'm-opt', text: 'Failed msg', isSent: true, failed: true })], { onRetry });
 
@@ -300,10 +345,11 @@ describe('ChatView message actions', () => {
     expect(onRetry).not.toHaveBeenCalled();
     expect(screen.getByText('Copy text')).toBeTruthy();
     expect(screen.getByText('Reply')).toBeTruthy();
-    expect(screen.getByText('Delete locally')).toBeTruthy();
+    expect(screen.getByText('Delete unsent message')).toBeTruthy();
   });
 
-  it('provides a focusable Message options button on photo rows without opening the photo viewer', async () => {
+  it('provides a focusable Message options button on web photo rows without opening the photo viewer', async () => {
+    Platform.OS = 'web';
     const onLoadPhoto = jest.fn(async () => '/9j/4AAQ==');
     renderChat([photoMsg({ id: 'p-opt' })], { onLoadPhoto });
     await screen.findByLabelText('Sent photo');
@@ -319,7 +365,7 @@ describe('ChatView message actions', () => {
 
   it('opens message options and starts reply via accessibilityActions on the text bubble Pressable', async () => {
     renderChat([textMsg({ id: 'm-a11y', text: 'Accessible text' })]);
-    const bubble = screen.getByTestId('message-row-m-a11y').findByType('Pressable' as any);
+    const bubble = screen.getByTestId('message-body-m-a11y');
     expect(bubble.props.accessibilityActions).toEqual([
       { name: 'options', label: 'Message options' },
       { name: 'reply', label: 'Reply' },
@@ -344,7 +390,7 @@ describe('ChatView message actions', () => {
       textMsg({ id: 'm-a11y-held', text: 'Regular text' }),
       textMsg({ id: 'm-held', text: 'Held text', isSent: true, held: true }),
     ]);
-    const bubble = screen.getByTestId('message-row-m-a11y-held').findByType('Pressable' as any);
+    const bubble = screen.getByTestId('message-body-m-a11y-held');
     expect(bubble.props.accessibilityActions).toEqual([{ name: 'options', label: 'Message options' }]);
 
     await act(async () => {
@@ -358,7 +404,7 @@ describe('ChatView message actions', () => {
     const onRetry = jest.fn(() => new Promise<void>((_resolve, reject) => { rejectRetry = reject; }));
     renderChat([textMsg({ id: 'm-retry', text: 'Retry me', isSent: true, failed: true })], { onRetry });
 
-    const bubble = () => screen.getByTestId('message-row-m-retry').findByType('Pressable' as any);
+    const bubble = () => screen.getByTestId('message-body-m-retry');
     expect(screen.UNSAFE_queryAllByProps({ name: 'alert-circle' })).toHaveLength(1);
     expect(screen.UNSAFE_queryAllByProps({ name: 'time-outline' })).toHaveLength(0);
 
@@ -405,7 +451,7 @@ describe('ChatView message actions', () => {
 
     expect(screen.getByText(/delivery uncertain — tap to retry/)).toBeTruthy();
 
-    const bubble = () => screen.getByTestId('message-row-m-exact').findByType('Pressable' as any);
+    const bubble = () => screen.getByTestId('message-body-m-exact');
     fireEvent.press(bubble());
     expect(onRetry).toHaveBeenCalledWith('peer-1', 'm-exact');
 
@@ -787,7 +833,7 @@ describe('ChatView message actions', () => {
       { onRetry, onReadProtection: async () => false, onReadGrant: async () => false },
     );
 
-    const bubble = () => screen.getByTestId('message-row-m-dec').findByType('Pressable' as any);
+    const bubble = () => screen.getByTestId('message-body-m-dec');
     expect(bubble().props['aria-busy']).toBe(false);
     fireEvent.press(bubble());
     expect(bubble().props['aria-busy']).toBe(true);
@@ -798,7 +844,7 @@ describe('ChatView message actions', () => {
     await longPress(screen.getByText(/Retry icon check/));
     await tap(screen.getByText('Reply'));
 
-    for (const iconName of ['ellipsis-vertical', 'send', 'close']) {
+    for (const iconName of ['send', 'close']) {
       const icon = screen.UNSAFE_getByProps({ name: iconName });
       expect(icon.props.accessible).toBe(false);
       expect(icon.props.accessibilityElementsHidden).toBe(true);
@@ -813,9 +859,25 @@ describe('ChatView message actions', () => {
     expect(pencil.props.accessibilityElementsHidden).toBe(true);
     expect(pencil.props.importantForAccessibility).toBe('no-hide-descendants');
     expect(pencil.props['aria-hidden']).toBe(true);
+
+    // On web, ellipsis-vertical options icon is rendered and hidden from assistive technology.
+    Platform.OS = 'web';
+    render(
+      <ChatView
+        {...chatProps}
+        chatPartnerName="Alice"
+        messages={[textMsg({ id: 'm-web-dec', text: 'Web icon check' })]}
+        peer="peer-1"
+      />,
+    );
+    const ellipsis = screen.UNSAFE_getByProps({ name: 'ellipsis-vertical' });
+    expect(ellipsis.props.accessible).toBe(false);
+    expect(ellipsis.props.accessibilityElementsHidden).toBe(true);
+    expect(ellipsis.props.importantForAccessibility).toBe('no-hide-descendants');
+    expect(ellipsis.props['aria-hidden']).toBe(true);
   });
 
-  it('hardens Profile rename modal with savingRef double-submit guard, error clear on edit, safe-area insets, header role, and busy states', async () => {
+  it('hardens Profile rename modal with savingRef double-submit guard, error clear on edit, safe-area insets, header role, and no Saving... swap', async () => {
     mockSafeAreaInsets = { top: 28, bottom: 34 };
     let rejectFirst!: (err: Error) => void;
     let resolveSecond!: () => void;
@@ -849,12 +911,15 @@ describe('ChatView message actions', () => {
     expect(saveBtn().props.accessibilityState).toEqual({ disabled: false, busy: false });
     expect(cancelBtn().props.accessibilityState).toEqual({ disabled: false, busy: false });
 
-    // Two synchronous presses in the same tick must invoke onRename only once (savingRef guard)
+    // Two synchronous presses in the same tick must invoke onRename only once (savingRef guard),
+    // and never swap "Save" to "Saving...".
     act(() => {
       fireEvent.press(saveBtn());
       fireEvent.press(saveBtn());
     });
     expect(onRename).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Save')).toBeTruthy();
+    expect(screen.queryByText(/Saving/i)).toBeNull();
     expect(saveBtn().props.accessibilityState).toEqual({ disabled: true, busy: true });
     expect(cancelBtn().props.accessibilityState).toEqual({ disabled: true, busy: true });
     expect(saveBtn().props['aria-busy']).toBe(true);
@@ -872,6 +937,110 @@ describe('ChatView message actions', () => {
     expect(onRename).toHaveBeenCalledTimes(2);
     await act(async () => { resolveSecond(); });
     expect(screen.getByText('Safety number')).toBeTruthy();
+  });
+
+  it('places selectable @username inside Identity Hero and orders Contact Info sections Hero -> Messaging -> Privacy and security -> Danger zone', async () => {
+    const onBlockContact = jest.fn();
+    const onClearChat = jest.fn();
+    const onDeleteChat = jest.fn();
+    const { rerender } = render(
+      <ChatView
+        {...chatProps}
+        chatPartnerName="Alice"
+        username="alice_handle"
+        messages={[textMsg()]}
+        peer="peer-1"
+        onReadProtection={async () => true}
+        onReadGrant={async () => true}
+      />,
+    );
+
+    await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+
+    const hero = screen.getByTestId('contact-identity-hero');
+    const messaging = screen.getByTestId('contact-messaging-section');
+    const security = screen.getByTestId('contact-security-section');
+    expect(screen.queryByTestId('contact-danger-section')).toBeNull();
+
+    // @username sits inside Identity Hero, directly under nickname, selectable with explicit accessibilityLabel.
+    const handle = screen.getByLabelText('Username @alice_handle');
+    expect(handle.props.selectable).toBe(true);
+    expect(handle).toHaveTextContent('@alice_handle');
+    expect(hero.findByProps({ accessibilityLabel: 'Username @alice_handle' })).toBeTruthy();
+
+    // Verify clean top-to-bottom section order inside the profile card.
+    const card = hero.parent!;
+    const cardChildren = card.children.filter((c: any) => typeof c === 'object' && c?.props?.testID);
+    expect(cardChildren.map((c: any) => c.props.testID)).toEqual([
+      'contact-identity-hero',
+      'contact-messaging-section',
+      'contact-security-section',
+    ]);
+    expect(messaging.findByProps({ accessibilityRole: 'header' })).toHaveTextContent('Messaging');
+    expect(security.findByProps({ accessibilityRole: 'header' })).toHaveTextContent('Privacy and security');
+
+    // When danger callbacks are provided, Danger zone renders isolated at the bottom.
+    rerender(
+      <ChatView
+        {...chatProps}
+        chatPartnerName="Alice"
+        username="alice_handle"
+        messages={[textMsg()]}
+        peer="peer-1"
+        onReadProtection={async () => true}
+        onReadGrant={async () => true}
+        onBlockContact={onBlockContact}
+        onClearChat={onClearChat}
+        onDeleteChat={onDeleteChat}
+      />,
+    );
+
+    const danger = screen.getByTestId('contact-danger-section');
+    const updatedCardChildren = danger.parent!.children.filter((c: any) => typeof c === 'object' && c?.props?.testID);
+    expect(updatedCardChildren.map((c: any) => c.props.testID)).toEqual([
+      'contact-identity-hero',
+      'contact-messaging-section',
+      'contact-security-section',
+      'contact-danger-section',
+    ]);
+    expect(danger.findByProps({ accessibilityRole: 'header' })).toHaveTextContent('Danger zone');
+
+    const blockText = screen.getByText('Block Alice');
+    expect(StyleSheet.flatten(blockText.props.style).color).toBe(palettes.dark.errorText);
+    await tap(screen.getByRole('button', { name: 'Block Alice' }));
+    expect(onBlockContact).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('contact-danger-section')).toBeNull();
+  });
+
+  it.each<[string, ChatMessage, string]>([
+    ['pending text', textMsg({ id: 's-pending', text: 'Sending text', isSent: true, pending: true }), 'Cancel sending'],
+    ['uploading photo', photoMsg({ id: 's-up', photo: { state: 'uploading', transfer: 't-up' } }), 'Cancel sending'],
+    ['queued photo', photoMsg({ id: 's-q', photo: { state: 'queued', transfer: 't-q' } }), 'Cancel sending'],
+    ['held text', textMsg({ id: 's-held', text: 'Held text', isSent: true, held: true }), 'Delete unsent message'],
+    ['failed text', textMsg({ id: 's-fail', text: 'Failed text', isSent: true, failed: true }), 'Delete unsent message'],
+    ['deliveryDenied text', textMsg({ id: 's-denied', text: 'Denied text', isSent: true, failed: true, failureReason: 'deliveryDenied' }), 'Delete unsent message'],
+    ['cancelled text', textMsg({ id: 's-cancel', text: 'Cancelled text', isSent: true, cancelled: true }), 'Delete unsent message'],
+    ['not sent textOutcome', textMsg({ id: 's-notsent', text: 'Not sent text', isSent: true, textOutcome: 'not sent' }), 'Delete unsent message'],
+    ['failed photo', photoMsg({ id: 's-pfail', photo: { state: 'failed', transfer: 't-pf' } }), 'Delete unsent message'],
+    ['cancelled photo', photoMsg({ id: 's-pcancel', photo: { state: 'cancelled', transfer: 't-pc' } }), 'Delete unsent message'],
+    ['permissionRequired photo', photoMsg({ id: 's-pperm', photo: { state: 'permissionRequired', transfer: 't-pp' } }), 'Delete unsent message'],
+    ['delivered sent text', textMsg({ id: 's-deliv', text: 'Delivered text', isSent: true }), 'Delete locally'],
+    ['uncertain sent text', textMsg({ id: 's-unc', text: 'Uncertain text', isSent: true, textOutcome: 'delivery uncertain' }), 'Delete locally'],
+    ['delivered photo', photoMsg({ id: 's-pdeliv', photo: { state: 'delivered', transfer: 't-pd' } }), 'Delete locally'],
+    ['expired photo', photoMsg({ id: 's-pexp', photo: { state: 'expired', transfer: 't-pe' } }), 'Delete locally'],
+    ['received text', textMsg({ id: 's-in', text: 'Incoming text', isSent: false }), 'Delete locally'],
+  ])('uses state-accurate delete label for %s (%s)', async (_desc, msg, expectedLabel) => {
+    const onDeleteMessage = jest.fn(async () => {});
+    renderChat([msg], { onDeleteMessage });
+    if (msg.photo) await act(async () => {});
+
+    await longPress(screen.getByTestId(`message-gutter-${msg.id}`, { includeHiddenElements: true }));
+    const deleteBtn = screen.getByRole('button', { name: expectedLabel });
+    expect(deleteBtn).toBeTruthy();
+    expect(screen.getByText(expectedLabel)).toBeTruthy();
+
+    await tap(deleteBtn);
+    expect(onDeleteMessage).toHaveBeenCalledWith('peer-1', msg.id);
   });
 });
 

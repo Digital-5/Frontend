@@ -47,6 +47,8 @@ jest.mock('../src/service/api', () => {
     pendingEnvelopes: jest.fn(),
     acknowledge: jest.fn(),
     sendEnvelope: jest.fn(),
+    getInboxProtection: jest.fn(),
+    setDeliveryGrant: jest.fn(),
   };
 });
 jest.mock('../src/service/StoreKeys', () => ({ getValue: jest.fn(), saveValue: jest.fn(), deleteValue: jest.fn() }));
@@ -81,6 +83,8 @@ beforeEach(() => {
   jest.mocked(api.lookupUsername).mockResolvedValue({ userId: 'peer', username: 'bob123' });
   jest.mocked(api.sendEnvelope).mockResolvedValue({} as never);
   jest.mocked(api.acknowledge).mockResolvedValue({} as never);
+  jest.mocked(api.getInboxProtection).mockReset().mockResolvedValue(false);
+  jest.mocked(api.setDeliveryGrant).mockReset().mockResolvedValue(undefined);
   jest.mocked(call).mockImplementation((async (op: string, args: { text?: string }) => {
     if (op === 'authToken') return 'auth';
     if (op === 'sessionPeer') return { remoteIdentityKey: 'peer-key', fingerprint: 'fp' };
@@ -380,4 +384,84 @@ test('deleteChat removes contact and messages while preserving Signal sessions',
   expect(storeValues.get('session_peer')).toBe('session-main');
   expect(storeValues.get('sessionold_peer_0')).toBe('session-old-0');
   expect(storeValues.get('crossed_peer')).toBe('session-crossed');
+});
+
+describe('automatic reply permission on outgoing sends', () => {
+  test('auto-grants reply permission in the background when inbox protection is enabled, and skips duplicate grants until revoked', async () => {
+    storeValues.set('session_autoPeer', 'session-auto');
+    jest.mocked(api.getInboxProtection).mockResolvedValue(true);
+
+    await Messenger.sendText('autoPeer', 'Hello protected inbox');
+    await flush();
+    expect(api.getInboxProtection).toHaveBeenCalledWith('auth');
+    expect(api.setDeliveryGrant).toHaveBeenCalledTimes(1);
+    expect(api.setDeliveryGrant).toHaveBeenCalledWith('auth', 'autoPeer', true);
+
+    // Second send to the same peer reuses the session auto-grant without hammering the relay.
+    await Messenger.sendText('autoPeer', 'Follow-up message');
+    await flush();
+    expect(api.setDeliveryGrant).toHaveBeenCalledTimes(1);
+
+    // Explicit revoke clears the cache so a later intentional send re-grants reply permission.
+    await Messenger.setDeliveryGrant('autoPeer', false);
+    expect(api.setDeliveryGrant).toHaveBeenLastCalledWith('auth', 'autoPeer', false);
+
+    await Messenger.sendText('autoPeer', 'Messaging you again');
+    await flush();
+    expect(api.setDeliveryGrant).toHaveBeenLastCalledWith('auth', 'autoPeer', true);
+    expect(api.setDeliveryGrant).toHaveBeenCalledTimes(3);
+  });
+
+  test('does not overwrite an explicit revoke that occurs while background inbox protection check is in flight', async () => {
+    storeValues.set('session_racePeer', 'session-race');
+    let resolveProtection!: (enabled: boolean) => void;
+    jest.mocked(api.getInboxProtection).mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => { resolveProtection = resolve; }),
+    );
+
+    await Messenger.sendText('racePeer', 'Before revoke');
+    await flush();
+    // User explicitly stops allowing messages before the background protection check finishes.
+    await Messenger.setDeliveryGrant('racePeer', false);
+    expect(api.setDeliveryGrant).toHaveBeenCalledTimes(1);
+    expect(api.setDeliveryGrant).toHaveBeenCalledWith('auth', 'racePeer', false);
+
+    resolveProtection(true);
+    await flush();
+    await flush();
+    // Stale auto-grant must NOT re-grant after the explicit revoke.
+    expect(api.setDeliveryGrant).toHaveBeenCalledTimes(1);
+  });
+
+  test('skips auto-grant when inbox protection is disabled', async () => {
+    storeValues.set('session_openPeer', 'session-open');
+    jest.mocked(api.getInboxProtection).mockResolvedValue(false);
+
+    await Messenger.sendText('openPeer', 'Hello open inbox');
+    await flush();
+    expect(api.getInboxProtection).toHaveBeenCalledWith('auth');
+    expect(api.setDeliveryGrant).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ['404 on getInboxProtection', () => { jest.mocked(api.getInboxProtection).mockRejectedValueOnce(new api.ApiError(404, 'Not found')); }],
+    ['network error on getInboxProtection', () => { jest.mocked(api.getInboxProtection).mockRejectedValueOnce(new Error('offline')); }],
+    ['404 on setDeliveryGrant', () => {
+      jest.mocked(api.getInboxProtection).mockResolvedValueOnce(true);
+      jest.mocked(api.setDeliveryGrant).mockRejectedValueOnce(new api.ApiError(404, 'Not found'));
+    }],
+    ['server error on setDeliveryGrant', () => {
+      jest.mocked(api.getInboxProtection).mockResolvedValueOnce(true);
+      jest.mocked(api.setDeliveryGrant).mockRejectedValueOnce(new api.ApiError(500, 'Server error'));
+    }],
+  ])('swallows %s so outgoing sends never fail', async (_label, setupError) => {
+    const errPeer = `errPeer_${Math.random().toString(36).slice(2, 8)}`;
+    storeValues.set(`session_${errPeer}`, 'session-err');
+    setupError();
+
+    await expect(Messenger.sendText(errPeer, 'Still delivered')).resolves.toBeUndefined();
+    await flush();
+    const sent = (await Messenger.getMessages(errPeer)).at(-1);
+    expect(sent).toMatchObject({ text: 'Still delivered', isSent: true, pending: undefined, failed: undefined });
+  });
 });
