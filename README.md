@@ -1,6 +1,54 @@
 # D5 Frontend
 
-Ein modernes **React Native** Projekt mit **Expo** für iOS, Android und Web.
+D5 ist ein Ende-zu-Ende-verschlüsselter Messenger für Android und iOS mit React Native und Expo. Im Browser kannst du die Startseite und die Einstellungen ohne Anmeldung ausprobieren.
+
+## Konto und Einladungen
+
+Verwende ein Backend mit Migration **V14**. Einladungen sind einmal verwendbare
+Codes, keine Links. Es gibt keine Weiterleitung über eine Website.
+
+1. **Erstes Konto:** Bei einer neuen Installation gibt der Betreiber den
+   15 Minuten gültigen Startcode aus der privaten Setup-Konsole weiter.
+   Das erste Konto hat dieselben Rechte wie alle anderen Mitglieder.
+2. **Sign Up:** Benutzernamen wählen, den vollständigen Code unter **Invite code**
+   einfügen und **Create account** antippen. **Paste** liest die Zwischenablage
+   nur auf Anforderung und löst keine Registrierung aus. Groß- und Kleinschreibung,
+   `-` und `_` müssen erhalten bleiben.
+3. **Weitere Mitglieder:** Unter **Settings → Invitations → Create invite code**
+   erzeugst du einen sieben Tage gültigen Code. **Copy code** und **Share code**
+   geben nur den Code weiter. **Cancel invitation** widerruft die letzte auf
+   diesem Gerät gespeicherte Einladung. Ein neuer Code macht den alten nicht
+   ungültig. Es gibt weder eine Liste eingeladener Personen noch eine Meldung
+   über die Einlösung. Auch Kontakte und Zustellrechte bleiben unverändert.
+
+**Unterbrochene Registrierung:** Mit **Retry signup** auf demselben Gerät und
+Server fortsetzen. Die App speichert den Versuch vor dem ersten Senden geschützt
+und verwendet dieselbe Registrierungs-ID, denselben Code und dasselbe Schlüsselpaar
+mit dem ursprünglichen öffentlichen Schlüsselpaket. Erst nach dem Speichern der
+Konto-ID entfernt sie den Versuch. Bei einem ungültigen Code einen neuen anfordern.
+
+**Bestehendes Konto:** Berechtigte Bestandskonten können nach der Umstellung
+sieben Tage weiterarbeiten. **Activate account** funktioniert auch danach mit
+einem Mitgliedscode, ohne Chats, Konto-ID oder Schlüssel zu ersetzen. Bei einer
+Sperre pausiert die App die Zustellung, ohne lokale Daten zu löschen.
+**Move from my old phone** überträgt ein aktives Konto ohne Einladung.
+
+## Bildschirmschutz
+
+**Settings → Privacy → Screen security** ist auf dem Smartphone standardmäßig
+eingeschaltet. Die Auswahl gilt nur für dieses Gerät und bleibt nach einem
+Neustart erhalten. Der Schutz sperrt Bildschirmaufnahmen, soweit das
+Betriebssystem das unterstützt, und verdeckt den Inhalt im App-Umschalter.
+
+Wenn du ihn ausschaltest, lassen sich nur die Chatliste **einschließlich der
+Nachrichtenvorschau** und die Einstellungen vor der Anmeldung aufnehmen.
+Registrierung, Aktivierung, Kontoeinstellungen mit Einladungen, Gerätewechsel,
+neue Kontakte, Profile, Sicherheitsnummern, Unterhaltungen und Fotos bleiben geschützt.
+
+Android sperrt die Aufnahme über das App-Fenster. Auf iOS hängt die
+Aufnahmesperre von der Systemversion ab. Die Webvorschau bietet diesen
+Schutz nicht. Er gilt weder für andere Apps noch für das Gerät deines
+Gesprächspartners oder eine externe Kamera.
 
 ## Einstellungen und Entwicklerdiagnose
 
@@ -34,7 +82,7 @@ Ein modernes **React Native** Projekt mit **Expo** für iOS, Android und Web.
 ## Messaging and Firebase notifications (Android)
 
 Build the sibling `SignalProtocolReactLib` (`npm ci`, then `npm run build`) and run the
-updated Backend. In the app, create a username, tap **New chat**, and enter the
+updated Backend. Sign up with a username and an invite code, tap **New chat**, and enter the
 other person's exact username. The pencil in a chat changes the contact's name
 only on your device.
 
@@ -83,7 +131,7 @@ Backend as usual. Push delivery is best effort; messaging also works without it.
 
 ### Inbox protection and retries
 
-Deploy the matching backend through migration V13 on every relay instance first. In **Settings**, **Enable inbox protection** allows only approved senders to deliver new texts and photos. This is one-way and cannot be switched off. Opening a chat grants nothing. Use **Request permission to send** in a contact’s profile. The recipient can accept, decline or block in Settings. **Accept** applies only to the request shown. If it changed, refresh the list and decide again. **Allow delivery** in a profile is a separate grant.
+Deploy the matching backend through migration V14 on every relay instance first. In **Settings**, **Enable inbox protection** allows only approved senders to deliver new texts and photos. This is one-way and cannot be switched off. Opening a chat grants nothing. Use **Request permission to send** in a contact’s profile. The recipient can accept, decline or block in Settings. **Accept** applies only to the request shown. If it changed, refresh the list and decide again. **Allow delivery** in a profile is a separate grant.
 
 After approval or a temporary first-contact failure, tap the failed text to retry. The 24-hour retry window begins when D5 prepares an encrypted envelope, not when you wrote the draft. For **Inbox full**, wait for the recipient to free space, then tap to retry. D5 keeps the original encrypted bytes, ID and timestamp. Only a matching 201 envelope confirms sending. **Delivery uncertain** is not proof of failure: use the retry action if offered rather than sending a new copy.
 
@@ -96,6 +144,12 @@ A username lookup opens a chat; it does not verify a person. On first contact yo
 If the contact’s identity changes, verification is cleared. Text stays on this device, including after restarting. **Not now** leaves it on hold. **Codes don’t match — cancel** cancels the reviewed sends without trusting the key. Only confirm a match if the codes agree; the button names how many held messages it will send. A change alone does not explain why the key changed.
 
 ### Moving to a new phone
+
+Update both phones and deploy the matching backend (migration V15) on every relay instance. Use the same HTTPS server on both phones. On the new phone choose **Move from my old phone**. On the old phone choose **Profile → Move to a new phone**, scan the private QR code in D5 and compare all four groups before approving. Never share the QR code: it contains the archive key. Keep both apps open until the move finishes.
+
+The move includes contacts, text, replies and delivered photos still stored on the old phone. The serialized archive, including Base64 photos, must fit in 8 MiB. Larger moves stop before approval, without truncating history. Pending or unavailable photos, verification checkmarks, session keys and send queues do not move. The new phone has a new safety number.
+
+The old phone encrypts the archive with XChaCha20-Poly1305 and signs the approval. The relay holds encrypted history for at most the ten-minute pairing window; it is not a backup. The new phone saves the chats before completing the move. If interrupted, reopen **Move from my old phone** on that device. The old phone checks the matching receipt before erasing local data. The relay keeps that receipt for 24 hours.
 
 If a waiting message came from a different phone, ask the sender to message you from their current phone and compare codes there before retrying the move. Only after a fresh relay check and a verified match can you explicitly discard the listed previous-phone messages. Ask for a resend first. A failed lookup or missing local key does not authorize discard.
 
@@ -111,13 +165,15 @@ If a contact’s identity changes, old photo jobs stop rather than forwarding an
 
 ### Release checks
 
+Use the [UI/UX library](docs/ui-ux-library.md) for design decisions and web and native verification.
+
 Run `npm run typecheck`, `npm run lint`, `npm test -- --runInBand` and `node --test scripts/test-*.mjs`. Check the paired builds with the [cold retry journey](scripts/e2e/README.md). On two Android devices, verify denial, approval, manual retry and revocation in the app.
 
 For a release check, turn off push and take the recipient offline, then send a photo followed by text. Close the sender, restart a staging API with the same database, and open only the recipient. Verify both appear and that delivery is confirmed when the sender returns. Also check the gallery-cancel and expired-retry flows on a native build; mock picker tests do not exercise OS permissions or the native JPEG encoder.
 
 ---
 
-## � Voraussetzungen
+## Voraussetzungen
 
 Bevor du startest, stelle sicher, dass **Node.js** auf deinem System installiert ist:
 
@@ -139,15 +195,19 @@ npm --version    # Sollte eine Version anzeigen
 
 ### Installation
 
+Für den [Bildschirmschutz](DEVELOPER_GUIDE.md#bildschirmschutz) brauchst du
+einen nativen Build. Expo Go enthält das lokale Android-Modul nicht.
+
 ```bash
 # Dependencies installieren
 npm install
 
-# Development Server starten
-npm start
+# App für die gewünschte Plattform bauen und starten
+npm run android   # oder: npm run ios (macOS)
+npm run web       # alternativ: Webvorschau
 ```
 
-Nach dem Start kannst du wählen:
+Mit `npm start` kannst du später den Entwicklungsserver starten und wählen:
 - **`w`** → Web im Browser öffnen (`http://localhost:8081`)
 - **`a`** → Android Emulator/Gerät
 - **`i`** → iOS Simulator (nur macOS)
@@ -167,172 +227,21 @@ npm test           # Jest Tests ausführen
 
 ---
 
-## 📁 Projekt Struktur
+## Projektstruktur und neue Screens
 
-```
-d5-frontend/
-├── App.tsx                 # Main Entry Point (Font Loading, Splash Screen)
-├── index.ts                # Expo Root Registration
-│
-├── src/
-│   ├── views/              # UI Screens (ChatOverview, SignupView, etc.)
-│   │   ├── ChatOverview.tsx
-│   │   └── index.ts        # Export aller Views
-│   │
-│   └── theme/              # Design System
-│       ├── colors.ts       # Farb-Palette
-│       └── fonts.ts        # Font-Familie Mapping
-│
-├── assets/                 # Bilder, Icons, Splash Screens
-├── __tests__/              # Jest Tests
-│
-└── Config Files
-    ├── tsconfig.json       # TypeScript Config
-    ├── eslint.config.mjs   # ESLint Rules
-    ├── jest.config.js      # Jest Test Config
-    ├── babel.config.js     # Babel Transform Config
-    └── app.json            # Expo Configuration
-```
+Der [UI-Standard im Developer Guide](DEVELOPER_GUIDE.md#ui-standard) ist die
+verbindliche Referenz für Farben, Manrope und Inter, Abstände, Interaktion und
+Barrierefreiheit. Dort findest du ein vollständiges Komponentenbeispiel.
 
----
-
-## 🎨 Design System
-
-### Farben verwenden
-
-```typescript
-import Colors from '../theme/colors';
-
-const styles = StyleSheet.create({
-  container: {
-    backgroundColor: Colors.background,
-  },
-  text: {
-    color: Colors.textOnLight,
-  },
-  button: {
-    backgroundColor: Colors.primary,
-  },
-});
-```
-
-**Verfügbare Farben:**
-- `Colors.primary` — Rebecca Purple (#5139A7)
-- `Colors.background` — Ink Black (#0E0A1E)
-- `Colors.textHeadline` — Baby Blue Ice (#A3BCF9)
-- `Colors.buttonText` — Ghost White (#ECF1FE)
-- und mehr...
-
-### Fonts verwenden
-
-```typescript
-import Fonts from '../theme/fonts';
-
-const styles = StyleSheet.create({
-  title: {
-    fontFamily: Fonts.bold,     // Roboto Bold
-    fontSize: 24,
-  },
-  body: {
-    fontFamily: Fonts.regular,  // Roboto Regular
-    fontSize: 16,
-  },
-});
-```
-
-**Verfügbare Font Weights:**
-- `Fonts.thin` → Roboto 100
-- `Fonts.light` → Roboto 300
-- `Fonts.regular` → Roboto 400
-- `Fonts.medium` → Roboto 500
-- `Fonts.bold` → Roboto 700
-- `Fonts.black` → Roboto 900
-
----
-
-## 🛠️ Neuen Screen erstellen
-
-### 1. View Component erstellen
-
-Erstelle eine neue Datei in `src/views/`:
-
-```typescript
-// src/views/ProfileView.tsx
-import { View, Text, StyleSheet } from 'react-native';
-import Colors from '../theme/colors';
-import Fonts from '../theme/fonts';
-
-type ProfileViewProps = {
-  username: string;
-  onLogout?: () => void;
-};
-
-export default function ProfileView({ username, onLogout }: ProfileViewProps) {
-  return (
-    <View style={Style.container}>
-      <Text style={Style.title}>Welcome, {username}!</Text>
-      {/* Weitere UI Komponenten */}
-    </View>
-  );
-}
-
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: Colors.background,
-    padding: 20,
-  },
-  title: {
-    fontSize: 28,
-    fontFamily: Fonts.bold,
-    color: Colors.textHeadline,
-  },
-});
-```
-
-### 2. View exportieren
-
-Füge den Export in `src/views/index.ts` hinzu:
-
-```typescript
-export { default as ProfileView } from './ProfileView';  // NEU
-```
-
-### 3. View in App einbinden
-
-```typescript
-// App.tsx
-import { ProfileView } from './src/views';
-
-export default function App() {
-  // ...font loading code...
-  
-  return (
-    <>
-      <ProfileView username="Max" onLogout={() => console.log('Logout')} />
-      <StatusBar style="auto" />
-    </>
-  );
-}
-```
-
----
-
-## ✅ Best Practices
-
-### DO ✅
-- **Theme verwenden:** Immer `Colors` und `Fonts` aus `src/theme/` importieren
-- **TypeScript Types:** Props mit `type` oder `interface` definieren
-- **Controlled Inputs:** `useState` für TextInput `value` und `onChangeText`
-- **KeyboardAvoidingView:** Bei Formularen für besseres Mobile UX
-- **Prop Callbacks:** Business Logic außerhalb der View über Props übergeben
-
-### DON'T ❌
-- **Keine Hardcoded Colors:** Nicht `color: '#5139A7'`, sondern `color: Colors.primary`
-- **Keine Inline Styles:** Nutze `StyleSheet.create()`
-- **Keine Business Logic in Views:** API Calls, Navigation Logic gehören nach außen
-- **Keine globalen Variablen:** Nutze Props und State Management
-- **Keine console.logs vergessen:** Entferne Debug Logs vor dem Commit
+- [App.tsx](App.tsx) lädt Schriften und startet den [CryptoHost](src/crypto/CryptoHost.tsx).
+- Lege neue Screens in [src/views](src/views) an. Übergib Daten und `on…`-Callbacks
+  über einen Props-Typ, wie bei [SignupView](src/views/SignupView.tsx).
+- Verwende die Farb- und Schriftrollen aus [src/theme](src/theme) sowie gemeinsame
+  [Komponenten](src/components) wie `ScreenHeader`, `ActionButton`, `ActionRow` und `Icon`.
+- Verbinde die View in [AppShell](src/views/AppShell.tsx) mit Navigation und
+  [Services](src/service). HTTP, Kontodaten und Schlüssel gehören nicht in die View.
+- Prüfe Änderungen mit [Jest](__tests__), in beiden Farbmodi, bei großer Schrift
+  und auf einem schmalen Gerät mit geöffneter Tastatur.
 
 ---
 
@@ -411,17 +320,9 @@ Stelle sicher, dass `App.tsx` die Fonts mit `useFonts` lädt und `SplashScreen.h
 
 ## 📦 Dependencies
 
-### Production
-- **expo** ~54.0.25
-- **react** 18.2.0
-- **react-native** 0.74.5
-- **@expo-google-fonts/roboto** — Roboto Font Familie
-
-### Development
-- **typescript** ~5.9.2
-- **eslint** ^9.39.1
-- **jest** ^29.7.0
-- **babel-preset-expo** ~12.0.0
+Die Versionen von Expo, React Native, Schriften und Entwicklungswerkzeugen
+stehen in [package.json](package.json). `npm ci` installiert die im
+[Lockfile](package-lock.json) festgehaltenen Versionen.
 
 ---
 

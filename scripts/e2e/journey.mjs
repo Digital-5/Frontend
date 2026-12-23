@@ -1,18 +1,29 @@
-// ProtocolInteropTest passes its random loopback port as the only argument.
+// ProtocolInteropTest passes only its random loopback port in argv and one invitation on stdin.
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import process from 'node:process';
 import { bootDevice } from './device.mjs';
+import { registrationFields } from './test-invites.mjs';
 
 const base = `http://127.0.0.1:${process.argv[2]}/api/v1`;
 const text = 'fixture first', reply = 'fixture reply';
 const history = async (device, peer) => (await device.call('getMessages', peer)).map(m => [m.text, m.isSent]);
 const only = items => { assert.equal(items.length, 1); return items[0]; };
+async function register(device, username, inviteCode) {
+  const account = await device.call('register', username, inviteCode);
+  assert.deepEqual(await device.call('refreshAccess'), {
+    status: 1, canUseApp: true, canInvite: true, canClaimInvite: false, mode: 'ENFORCED',
+  });
+  return account;
+}
 let sender = bootDevice('sender', base, { dropResponse: true });
 const recipient = bootDevice('recipient', base);
+let replacement;
 try {
-  const alice = await sender.call('register', 'fixturealice');
-  const bob = await recipient.call('register', 'fixturebob');
+  const alice = await register(sender, 'fixturealice', (await registrationFields()).inviteCode);
+  const invitation = await sender.call('createInvitation');
+  assert(!Object.hasOwn(invitation, 'revocationSecret') && invitation.expiresAt > Date.now());
+  const bob = await register(recipient, 'fixturebob', invitation.inviteCode);
   const aid = alice.userId, bid = bob.userId;
   await sender.call('startChat', bob.username);
   await recipient.call('enableInboxProtection');
@@ -62,11 +73,31 @@ try {
   assert.equal(JSON.parse(only((await recipient.call('$trace')).posts).body).type, 'RATCHET');
   assert.equal(await sender.call('pollMessages'), 1);
   assert.deepEqual(await history(sender, bid), [[text, true], [reply, false]]);
+
+  replacement = bootDevice('replacement', base);
+  const offer = await replacement.call('startReceivingTransfer');
+  const target = await sender.call('parseTransferQr', offer.qr);
+  assert(target && (await sender.call('describeTransferKey', target)).safetyCode === offer.safetyCode);
+  assert.equal(await replacement.call('completeReceivingTransfer'), null);
+  const approval = await sender.call('approveTransfer', target);
+  assert.equal(await sender.call('transferState', approval), 'waiting');
+  await sender.close();
+  assert.deepEqual(await replacement.call('completeReceivingTransfer'), alice);
+  sender = bootDevice('sender', base);
+  assert.equal(await sender.call('transferState', await sender.call('pendingPhoneMove')), 'moved');
+  await sender.call('forgetMovedAccount');
+  assert.equal(await sender.call('getAccount'), null);
+  await replacement.close();
+  replacement = bootDevice('replacement', base);
+  assert.deepEqual(await replacement.call('getAccount'), alice);
+  assert.equal(only(await replacement.call('getContacts')).userId, bid);
+  assert.deepEqual(await history(replacement, bid), [[text, true], [reply, false]]);
+  assert.equal((await replacement.call('$trace')).posts.length, 0);
   writeFileSync('verdict', 'PASS', { flag: 'wx' });
 } catch (error) {
   const line = error.stack?.match(/journey\.mjs:(\d+):/)?.[1];
   writeFileSync('verdict', `FAIL journey line ${line ?? 'unknown'}`, { flag: 'wx' });
   process.exitCode = 1;
 } finally {
-  await Promise.all([sender.close(), recipient.close()]);
+  await Promise.all([sender.close(), recipient.close(), replacement?.close()]);
 }

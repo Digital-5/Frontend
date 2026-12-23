@@ -104,3 +104,187 @@ test('web measures the encoded base64 (including padding) and revokes all Expo b
     expect(FS.deleteAsync).not.toHaveBeenCalled();
   } finally { revoke.mockRestore(); }
 });
+
+describe('web DOM file picker non-image and lifecycle handling', () => {
+  type FakeFile = { type: string; name: string; size: number };
+  type FakeInput = {
+    style: Record<string, string>;
+    attrs: Record<string, string>;
+    files: FakeFile[] | null;
+    parentNode: FakeBody | null;
+    listeners: Map<string, Set<() => void>>;
+    setAttribute: (k: string, v: string) => void;
+    addEventListener: (event: string, cb: () => void) => void;
+    removeEventListener: (event: string, cb: () => void) => void;
+    click: jest.Mock;
+    emit: (event: string) => void;
+  };
+  type FakeBody = {
+    children: FakeInput[];
+    appendChild: (node: FakeInput) => FakeInput;
+    removeChild: (node: FakeInput) => FakeInput;
+  };
+
+  function setupWebDom(onClick: (input: FakeInput) => void) {
+    const body: FakeBody = {
+      children: [],
+      appendChild(node) {
+        node.parentNode = body;
+        body.children.push(node);
+        return node;
+      },
+      removeChild(node) {
+        const idx = body.children.indexOf(node);
+        if (idx >= 0) body.children.splice(idx, 1);
+        node.parentNode = null;
+        return node;
+      },
+    };
+    let lastInput: FakeInput | null = null;
+    const createElement = jest.fn(() => {
+      const input: FakeInput = {
+        style: {},
+        attrs: {},
+        files: null,
+        parentNode: null,
+        listeners: new Map(),
+        setAttribute(k, v) {
+          this.attrs[k] = v;
+        },
+        addEventListener(event, cb) {
+          let set = this.listeners.get(event);
+          if (!set) {
+            set = new Set();
+            this.listeners.set(event, set);
+          }
+          set.add(cb);
+        },
+        removeEventListener(event, cb) {
+          this.listeners.get(event)?.delete(cb);
+        },
+        click: jest.fn(() => onClick(input)),
+        emit(event) {
+          for (const cb of [...(this.listeners.get(event) ?? [])]) cb();
+        },
+      };
+      lastInput = input;
+      return input;
+    });
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    const prevImage = (globalThis as Record<string, unknown>).Image;
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      writable: true,
+      value: { createElement, body },
+    });
+    const createObjectURL = jest.spyOn(URL, 'createObjectURL').mockReturnValue('blob:web-picked');
+    const revokeObjectURL = jest.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    return {
+      body,
+      getLastInput: () => lastInput,
+      createObjectURL,
+      revokeObjectURL,
+      setImageBehavior: (behavior: 'load' | 'error') => {
+        class FakeImage {
+          naturalWidth = 800;
+          naturalHeight = 600;
+          width = 800;
+          height = 600;
+          onload: (() => void) | null = null;
+          onerror: (() => void) | null = null;
+          set src(_val: string) {
+            queueMicrotask(() => {
+              if (behavior === 'load') this.onload?.();
+              else this.onerror?.();
+            });
+          }
+        }
+        Object.defineProperty(globalThis, 'Image', {
+          configurable: true,
+          writable: true,
+          value: FakeImage,
+        });
+      },
+      restore: () => {
+        createObjectURL.mockRestore();
+        revokeObjectURL.mockRestore();
+        if (prevDocument === undefined) Reflect.deleteProperty(globalThis, 'document');
+        else Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: prevDocument });
+        if (prevImage === undefined) Reflect.deleteProperty(globalThis, 'Image');
+        else Object.defineProperty(globalThis, 'Image', { configurable: true, writable: true, value: prevImage });
+      },
+    };
+  }
+
+  test.each(['text/plain', 'application/pdf', 'video/mp4', ''])(
+    'rejects non-image web selection (%j) cleanly without hanging, leaking blob URLs, or leaving input in DOM',
+    async (mimeType) => {
+      const env = setupWebDom((input) => {
+        input.files = [{ type: mimeType, name: 'bad.file', size: 12 }];
+        input.emit('change');
+      });
+      try {
+        await expect(pickChatPhoto()).rejects.toThrow(/could not prepare this photo/i);
+        expect(Picker.launchImageLibraryAsync).not.toHaveBeenCalled();
+        expect(env.body.children).toHaveLength(0);
+        expect(env.createObjectURL).not.toHaveBeenCalled();
+        expect(ImageManipulator.manipulate).not.toHaveBeenCalled();
+      } finally {
+        env.restore();
+      }
+    },
+  );
+
+  test('rejects a corrupt web image file, revokes its blob URL, and cleans up the DOM input', async () => {
+    const env = setupWebDom((input) => {
+      input.files = [{ type: 'image/jpeg', name: 'corrupt.jpg', size: 20 }];
+      input.emit('change');
+    });
+    env.setImageBehavior('error');
+    try {
+      await expect(pickChatPhoto()).rejects.toThrow(/could not prepare this photo/i);
+      expect(env.body.children).toHaveLength(0);
+      expect(env.revokeObjectURL).toHaveBeenCalledWith('blob:web-picked');
+      expect(ImageManipulator.manipulate).not.toHaveBeenCalled();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test('resolves null and removes input when web file picker is canceled', async () => {
+    const env = setupWebDom((input) => {
+      input.emit('cancel');
+    });
+    try {
+      await expect(pickChatPhoto()).resolves.toBeNull();
+      expect(env.body.children).toHaveLength(0);
+      expect(env.createObjectURL).not.toHaveBeenCalled();
+    } finally {
+      env.restore();
+    }
+  });
+
+  test('encodes a valid web image, revokes all blob URLs, and cleans up the DOM input', async () => {
+    const env = setupWebDom((input) => {
+      input.files = [{ type: 'image/jpeg', name: 'ok.jpg', size: 100 }];
+      input.emit('change');
+    });
+    env.setImageBehavior('load');
+    context.renderAsync.mockResolvedValue({ ...render, uri: 'blob:web-rendered' });
+    render.saveAsync.mockImplementation(async ({ base64 }) => ({
+      uri: 'blob:web-jpeg', width: 800, height: 600, base64: base64 ? '/9g=' : undefined,
+    }));
+    try {
+      await expect(pickChatPhoto()).resolves.toBe('/9g=');
+      expect(env.body.children).toHaveLength(0);
+      expect(env.getLastInput()?.attrs['data-testid']).toBe('file-input');
+      expect(env.revokeObjectURL.mock.calls.flat().sort()).toEqual([
+        'blob:web-jpeg',
+        'blob:web-picked',
+        'blob:web-rendered',
+      ]);
+    } finally {
+      env.restore();
+    }
+  });
+});

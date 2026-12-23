@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { device, signal, jpeg, ops, openPhoto } from './ratchet-fixture.mjs';
+import { device, signal, jpeg, ops, openPhoto, testInvite } from './ratchet-fixture.mjs';
 
 const ttl = 14 * 24 * 60 * 60 * 1000;
 
@@ -48,7 +48,10 @@ test('expired INITIAL photo is retried once in chat history; later ratchet texts
   };
   const alice = device('00000000-0000-4000-8000-00000000000a', publicKeys, relay, photos);
   const bob = device('00000000-0000-4000-8000-00000000000b', publicKeys, relay, photos);
-  await Promise.all([alice.messenger.register('alice'), bob.messenger.register('bobby')]);
+  await Promise.all([
+    alice.messenger.register('alice', testInvite(relay)),
+    bob.messenger.register('bobby', testInvite(relay)),
+  ]);
   const history = d => d.messenger.getMessages(d === alice ? bob.id : alice.id);
   const photoRow = async d => {
     const rows = (await history(d)).filter(m => m.photo);
@@ -134,12 +137,13 @@ test('an old photo cannot follow a peer to a replacement device; a fresh session
   const photos = { enablePhotos: async () => {}, uploadPhoto: async () => { throw new Error('offline'); } };
   const alice = device('alice', publicKeys, relay, photos);
   const oldBob = device('bob', publicKeys, relay, photos);
-  await alice.messenger.register('alice'); await oldBob.messenger.register('bobby');
+  await alice.messenger.register('alice', testInvite(relay));
+  await oldBob.messenger.register('bobby', testInvite(relay));
   await alice.messenger.sendText(oldBob.id, 'first phone'); await oldBob.messenger.pollMessages();
   await assert.rejects(alice.messenger.sendPhoto(oldBob.id, jpeg));
   const original = (await alice.messenger.getMessages(oldBob.id)).find(m => m.photo);
   const bob = device(oldBob.id, publicKeys, relay, photos);
-  await bob.messenger.register('bobby');
+  await bob.messenger.register('bobby', testInvite(relay));
   await bob.messenger.sendText(alice.id, 'from my replacement'); await alice.messenger.pollMessages();
   const rows = await alice.messenger.getMessages(bob.id);
   const safety = rows.filter(m => m.kind === 'identity-changed');
@@ -152,11 +156,13 @@ test('an old photo cannot follow a peer to a replacement device; a fresh session
   const sentBeforeCompare = alice.sent.length;
   const a = await alice.messenger.compareIdentity(bob.id), b = await bob.messenger.compareIdentity(alice.id);
   assert.match(a.fingerprint, /^[a-f0-9]{5}( [a-f0-9]{5}){11}$/i);
-  assert.notEqual(a.fingerprint, a.ownFingerprint);
-  assert.equal(a.fingerprint, await bob.messenger.getOwnSafetyNumber());
-  assert.equal(b.fingerprint, await alice.messenger.getOwnSafetyNumber());
-  assert.equal(a.fingerprint, b.ownFingerprint);
-  assert.equal(b.fingerprint, a.ownFingerprint);
+  assert.match(a.safetyNumber, /^\d{5}( \d{5}){11}$/);
+  assert.equal(a.safetyNumber, b.safetyNumber, 'both endpoints must derive the exact same symmetric safety number');
+  assert.equal(a.qrPayload, b.qrPayload, 'both endpoints must derive the exact same symmetric QR payload');
+  assert.ok(a.qrPayload.startsWith('D5:sn:1:'));
+  assert.equal(await alice.messenger.verifySafetyNumberQr(bob.id, b.qrPayload, a), 'match');
+  assert.equal(await bob.messenger.verifySafetyNumberQr(alice.id, a.qrPayload, b), 'match');
+  assert.equal(await alice.messenger.verifySafetyNumberQr(bob.id, 'not-a-safety-qr', a), 'invalid');
   assert.equal(alice.sent.length, sentBeforeCompare, 'comparison alone must not release held text');
   assert.equal(bob.inbox.length, 0);
   await alice.messenger.confirmIdentity(a); await bob.messenger.pollMessages();

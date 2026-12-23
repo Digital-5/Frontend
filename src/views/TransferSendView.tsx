@@ -1,30 +1,34 @@
-import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
-import { ActivityIndicator, BackHandler, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { AccessibilityInfo, ActivityIndicator, BackHandler, Platform, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { CameraView, useCameraPermissions } from 'expo-camera';
-import { LinearGradient } from 'expo-linear-gradient';
-import { Ionicons } from '@expo/vector-icons';
+import ActionButton from '../components/ActionButton';
+import Icon from '../components/Icon';
+import QrScanner from '../components/QrScanner';
+import ScreenHeader from '../components/ScreenHeader';
+import type { IconName } from '../theme/icons';
 import { palettes } from '../theme/lucidColors';
+import { useReducedMotion } from '../theme/reducedMotion';
 import { themedStyles, useTheme } from '../theme/useTheme';
-import LucidFonts from '../theme/lucidFonts';
+import LucidFonts, { LucidTypeScale } from '../theme/lucidFonts';
 import { errorText } from '../service/errorDetails';
 import * as Messenger from '../service/Messenger';
-import type { Account, TransferStep } from '../service/Messenger';
+import type { Account, TransferApproval, TransferStep, TransferTarget } from '../service/Messenger';
 
 type Props = {
   account: Account;
+  pendingMove?: TransferApproval;
   onBack: () => void;
   /** The new phone took over: this phone has forgotten the account. */
   onMoved: () => void;
 };
 
 type Phase =
-  | { name: 'intro' }
+  | { name: 'intro'; notice?: string }
   | { name: 'scan' }
-  | { name: 'confirm'; identityKey: string; safetyCode: string }
-  | { name: 'review'; identityKey: string; review: Messenger.UnreadableEnvelopes }
+  | { name: 'confirm'; target: TransferTarget; safetyCode: string }
+  | { name: 'review'; target: TransferTarget; review: Messenger.UnreadableEnvelopes }
   | { name: 'working'; step: TransferStep }
-  | { name: 'waiting'; expiresAt: number }
+  | { name: 'waiting'; approval: TransferApproval }
   | { name: 'cleaning' | 'cleanupFailed' }
   | { name: 'expired' }
   | { name: 'error'; message: string };
@@ -32,55 +36,136 @@ type Phase =
 const STEP_TEXT: Record<TransferStep, string> = {
   locking: 'Pausing your account…',
   fetching: 'Fetching your last messages…',
-  approving: 'Approving the new phone…',
+  encrypting: 'Encrypting chats for the new phone…',
+  approving: 'Sending encrypted chats…',
 };
 const POLL_MS = 3000;
 
 /** Old phone: approves moving this account to the phone that shows the QR code. */
-export default function TransferSendView({ account, onBack, onMoved }: Props) {
+export default function TransferSendView({ account, pendingMove, onBack, onMoved }: Props) {
   const colors = palettes[useTheme()];
   const styles = useStyles();
-  const insets = useSafeAreaInsets();
-  const [phase, setPhase] = useState<Phase>({ name: 'intro' });
-  const [permission, requestPermission] = useCameraPermissions();
+  const [phase, setPhase] = useState<Phase>(pendingMove ? { name: 'waiting', approval: pendingMove } : { name: 'intro' });
   const [now, setNow] = useState(Date.now());
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelNotice, setCancelNotice] = useState('');
+  const [waitingError, setWaitingError] = useState('');
+  const [pollFailed, setPollFailed] = useState(false);
+  const [checkingNow, setCheckingNow] = useState(false);
   const scanned = useRef(false);
+  const scanSeq = useRef(0);
+  const mounted = useRef(true);
   const approving = useRef(false);
+  const cancellingRef = useRef(false);
+  const inFlightPollRef = useRef<Promise<void> | null>(null);
+  const checkWaitingRef = useRef<((manual?: boolean, fresh?: boolean) => Promise<void>) | null>(null);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      scanSeq.current += 1;
+    };
+  }, []);
+
+  const returnToIntro = () => {
+    scanSeq.current += 1;
+    scanned.current = false;
+    setPhase({ name: 'intro' });
+  };
 
   const busy = phase.name === 'working' || phase.name === 'waiting' ||
     phase.name === 'cleaning' || phase.name === 'cleanupFailed';
 
   // Leaving now would stop watching for the new phone; use "Cancel move" instead.
   useEffect(() => {
-    if (!busy) return;
+    if (!busy || Platform.OS === 'web') return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => true);
     return () => sub.remove();
   }, [busy]);
 
   // After approving: wait until the new phone took over, or the approval expired.
   useEffect(() => {
-    if (phase.name !== 'waiting') return;
+    if (phase.name !== 'waiting') {
+      setPollFailed(false);
+      setCheckingNow(false);
+      setCancelNotice('');
+      setWaitingError('');
+      inFlightPollRef.current = null;
+      checkWaitingRef.current = null;
+      return;
+    }
     let active = true;
-    let checking = false;
-    const check = async () => {
-      if (checking) return;
-      checking = true;
-      setNow(Date.now());
+    let manualWaiters = 0;
+    let latestPollSeq = 0;
+    inFlightPollRef.current = null;
+    setPollFailed(false);
+    setCheckingNow(false);
+    setCancelNotice('');
+    setWaitingError('');
+    const approval = phase.approval;
+    const check = async (manual = false, fresh = false) => {
+      if (!active || cancellingRef.current) return;
+      if (!fresh && inFlightPollRef.current) {
+        if (!manual) return inFlightPollRef.current;
+        manualWaiters++;
+        setCheckingNow(true);
+        try {
+          await inFlightPollRef.current;
+        } finally {
+          manualWaiters--;
+          if (active && manualWaiters === 0) setCheckingNow(false);
+        }
+        return;
+      }
+      if (manual) {
+        manualWaiters++;
+        setCheckingNow(true);
+      }
+      const seq = ++latestPollSeq;
+      const execute = async () => {
+        setNow(Date.now());
+        try {
+          const state = await Messenger.transferState(approval);
+          if (!active || seq !== latestPollSeq) return;
+          setNow(Date.now());
+          setPollFailed(false);
+          setWaitingError('');
+          if (state === 'moved') setPhase({ name: 'cleaning' });
+          else if (state === 'expired') setPhase({ name: 'expired' });
+          else setCancelNotice(current => (current ? 'Could not cancel. Try again.' : current));
+        } catch {
+          // Offline for a moment: keep waiting, the next check decides.
+          if (active && seq === latestPollSeq) {
+            setNow(Date.now());
+            setPollFailed(true);
+            setWaitingError('Could not confirm the move. Keeping your chats here and retrying.');
+          }
+        }
+      };
+      const run = execute();
+      inFlightPollRef.current = run;
       try {
-        const state = await Messenger.transferState(phase.expiresAt);
-        if (!active) return;
-        if (state === 'moved') setPhase({ name: 'cleaning' });
-        else if (state === 'expired') setPhase({ name: 'expired' });
-      } catch {
-        // Offline for a moment: keep waiting, the next check decides.
+        await run;
       } finally {
-        checking = false;
+        if (inFlightPollRef.current === run) inFlightPollRef.current = null;
+        if (manual) {
+          manualWaiters--;
+          if (active && manualWaiters === 0) setCheckingNow(false);
+        }
       }
     };
+    checkWaitingRef.current = check;
+    const tickTimer = setInterval(() => {
+      if (active) setNow(Date.now());
+    }, 1000);
     const timer = setInterval(() => void check(), POLL_MS);
     void check();
     return () => {
       active = false;
+      inFlightPollRef.current = null;
+      checkWaitingRef.current = null;
+      clearInterval(tickTimer);
       clearInterval(timer);
     };
   }, [phase]);
@@ -95,68 +180,48 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
     return () => { active = false; };
   }, [phase.name, onMoved]);
 
-  // Prefer Google's scanner (Play services): native UI, no camera permission. Our own camera
-  // view is only the fallback for phones without it.
-  const nativeScan = useRef<{ remove: () => void } | null>(null);
-  useEffect(() => () => nativeScan.current?.remove(), []);
-
-  const startScan = async () => {
+  const startScan = () => {
+    scanSeq.current += 1;
     scanned.current = false;
-    if (CameraView.isModernBarcodeScannerAvailable) {
-      nativeScan.current?.remove();
-      nativeScan.current = CameraView.onModernBarcodeScanned(({ data }) => {
-        nativeScan.current?.remove();
-        nativeScan.current = null;
-        void CameraView.dismissScanner().catch(() => undefined);
-        void onScanned(data, true);
-      });
-      try {
-        await CameraView.launchScanner({ barcodeTypes: ['qr'] });
-        return;
-      } catch {
-        // Scanner module unavailable after all: fall back to the in-app camera.
-        nativeScan.current?.remove();
-        nativeScan.current = null;
-      }
-    }
-    const granted = permission?.granted || (await requestPermission()).granted;
-    if (!granted) {
-      setPhase({ name: 'error', message: 'D5 needs the camera to scan the code on your new phone. Allow it in Android settings.' });
-      return;
-    }
     setPhase({ name: 'scan' });
   };
 
-  const onScanned = async (data: string, final = false) => {
-    if (scanned.current) return;
-    const identityKey = Messenger.parseTransferQr(data);
-    if (!identityKey) {
-      // The live camera keeps looking; the native scanner has closed, so say what went wrong.
-      if (final) {
-        setPhase({ name: 'error', message: 'That is not a D5 move code. On the new phone, tap "Move from my old phone" and scan the code it shows.' });
-      }
-      return;
+  const validateTransferQr = (data: string): string | null => {
+    if (!Messenger.parseTransferQr(data)) {
+      return 'Not a phone-move code. No move was attempted — scan the code shown on your new phone.';
     }
+    return null;
+  };
+
+  const onScanned = async (data: string) => {
+    if (scanned.current) return;
+    const seq = scanSeq.current;
+    const target = Messenger.parseTransferQr(data);
+    if (!target) return;
     scanned.current = true;
     try {
-      const { safetyCode } = await Messenger.describeTransferKey(identityKey);
-      setPhase({ name: 'confirm', identityKey, safetyCode });
+      const { safetyCode } = await Messenger.describeTransferKey(target);
+      if (!mounted.current || scanSeq.current !== seq) return;
+      setPhase({ name: 'confirm', target, safetyCode });
     } catch (e) {
+      if (!mounted.current || scanSeq.current !== seq) return;
       setPhase({ name: 'error', message: errorText(e) });
     }
   };
 
-  const approve = async (identityKey: string, review?: Messenger.UnreadableEnvelopes) => {
+  const approve = async (target: TransferTarget, review?: Messenger.UnreadableEnvelopes) => {
     if (approving.current) return;
     approving.current = true;
     setPhase({ name: 'working', step: 'locking' });
     try {
-      const { expiresAt } = await Messenger.approveTransfer(identityKey, (step) => setPhase({ name: 'working', step }),
+      const approval = await Messenger.approveTransfer(target, (step) => setPhase({ name: 'working', step }),
         review?.ids, review?.previousPhoneIds);
-      setPhase({ name: 'waiting', expiresAt });
+      setNow(Date.now());
+      setWaitingError('');
+      setPhase({ name: 'waiting', approval });
     } catch (e) {
       setPhase(e instanceof Messenger.UnreadableEnvelopes
-        ? { name: 'review', identityKey, review: e }
+        ? { name: 'review', target, review: e }
         : { name: 'error', message: errorText(e) });
     } finally {
       approving.current = false;
@@ -164,273 +229,357 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
   };
 
   const cancelWaiting = async () => {
+    if (cancellingRef.current) return;
+    cancellingRef.current = true;
+    setCancelling(true);
+    setCancelNotice('');
+    let failed = false;
     try {
       await Messenger.cancelTransfer();
-      setPhase(current => current.name === 'waiting' ? { name: 'intro' } : current);
-    } catch (e) {
-      setPhase(current => current.name === 'waiting' ? { name: 'error', message: errorText(e) } : current);
+      setPhase(current => current.name === 'waiting'
+        ? { name: 'intro', notice: 'Move cancelled. Your account still works on this phone.' }
+        : current);
+    } catch {
+      failed = true;
+      setCancelNotice('Could not cancel. Checking whether your account has already moved.');
+    } finally {
+      cancellingRef.current = false;
+      setCancelling(false);
     }
+    if (failed) await checkWaitingRef.current?.(false, true);
   };
 
-  const secondsLeft = phase.name === 'waiting' ? Math.max(0, Math.round((phase.expiresAt - now) / 1000)) : 0;
+  const remainingMs = phase.name === 'waiting' ? Math.max(0, phase.approval.expiresAt - now) : 0;
+  const secondsLeft = Math.ceil(remainingMs / 1000);
+  const isExpired = phase.name === 'waiting' && remainingMs === 0;
+  const expiredUnreachable = isExpired && pollFailed;
 
   return (
-    <View style={styles.container}>
-      <View style={[styles.header, { paddingTop: insets.top + 8 }]}>
-        <TouchableOpacity
-          accessibilityLabel="Back"
-          accessibilityRole="button"
-          disabled={busy}
-          onPress={onBack}
-          style={[styles.backBtn, busy && styles.disabled]}
-        >
-          <Ionicons name="arrow-back" size={24} color={colors.onSurface} />
-        </TouchableOpacity>
-        <Text accessibilityRole="header" style={styles.title}>Move to a new phone</Text>
-      </View>
-
-      <ScrollView contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + 24 }]}>
-        {phase.name === 'intro' && (
-          <>
-            <Hero icon="phone-portrait-outline" title={`Take @${account.username} with you`}>
-              Your username and contacts' trust move to the new phone. It gets new keys, so your
-              contacts will see that your safety number changed.
-            </Hero>
-            <Steps
-              items={[
-                'On the new phone, install D5 and tap "Move from my old phone".',
-                'Scan the code it shows and check that both phones show the same safety code.',
-                'Keep both phones open until the move finishes. It takes a few seconds.',
-              ]}
-            />
-            <View style={styles.warning}>
-              <Ionicons name="alert-circle-outline" size={20} color={colors.errorText} />
-              <Text style={styles.warningText}>
-                Chat history does not move. Once the new phone has taken over, this phone is signed out
-                and its chats and keys are deleted.
-              </Text>
+    <TransferScreen title="Move to a new phone" onBack={onBack} disabled={busy} fullBleed={phase.name === 'scan'}>
+      {phase.name === 'intro' && (
+        <>
+          {phase.notice && (
+            <View style={[styles.card, styles.notice]}>
+              <View {...DECORATIVE_HIDE}>
+                <Icon name="info" size={20} color={colors.primary} />
+              </View>
+              <Text accessibilityLiveRegion="polite" style={styles.noticeText}>{phase.notice}</Text>
             </View>
-            <PrimaryButton icon="qr-code-outline" label="Scan code on new phone" onPress={() => void startScan()} />
-          </>
-        )}
+          )}
+          <Hero icon="move-account" title={`Move @${account.username}`}>
+            You keep your username. Your new phone gets new keys, so your contacts will see a new safety number.
+          </Hero>
+          <View style={styles.card}>
+            <Step number={1} title="On your new phone">
+              Open D5 and tap <Text style={styles.emphasis}>Move from my old phone</Text>.
+            </Step>
+            <Step number={2} title="On this phone">
+              Scan the QR code and compare the safety code on both phones.
+            </Step>
+          </View>
+          <MoveNotice isOldPhone />
+          <ActionButton icon="scan-code" label="Scan code on new phone" onPress={startScan} />
+        </>
+      )}
 
-        {phase.name === 'scan' && (
-          <>
-            <Text style={styles.body}>Point the camera at the QR code on your new phone.</Text>
-            <View style={styles.cameraFrame}>
-              <CameraView
-                style={StyleSheet.absoluteFill}
-                facing="back"
-                barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
-                onBarcodeScanned={({ data }) => void onScanned(data)}
-              />
-              <View pointerEvents="none" style={styles.cameraMarker} />
-            </View>
-            <SecondaryButton label="Cancel" onPress={() => setPhase({ name: 'intro' })} />
-          </>
-        )}
+      {phase.name === 'scan' && (
+        <QrScanner
+          hint="Scan the QR code on your new phone"
+          validate={validateTransferQr}
+          onScan={(data) => void onScanned(data)}
+          onCancel={returnToIntro}
+          cancelTestID="transfer-scan-cancel"
+          cancelLabel="Cancel"
+        />
+      )}
 
-        {phase.name === 'confirm' && (
-          <>
-            <Hero icon="shield-checkmark-outline" title="Compare the safety code">
-              Your new phone must show exactly this code. If it doesn't, cancel.
-            </Hero>
-            <SafetyCode code={phase.safetyCode} />
-            <PrimaryButton icon="swap-horizontal" label="Codes match, move account" onPress={() => void approve(phase.identityKey)} />
-            <SecondaryButton label="Cancel" onPress={() => setPhase({ name: 'intro' })} />
-          </>
-        )}
+      {phase.name === 'confirm' && (
+        <>
+          <Hero icon="verify" title="Compare the safety code">
+            Check every group against your new phone. If any group differs, cancel.
+          </Hero>
+          <SafetyCode code={phase.safetyCode} />
+          <MoveNotice isOldPhone />
+          <View style={styles.actions}>
+            <ActionButton icon="move-account" label="Codes match, move account" onPress={() => void approve(phase.target)} />
+            <ActionButton variant="secondary" label="Cancel" onPress={returnToIntro} />
+          </View>
+        </>
+      )}
 
-        {phase.name === 'working' && <Progress text={STEP_TEXT[phase.step]} />}
+      {phase.name === 'working' && <Progress text={STEP_TEXT[phase.step]} />}
 
-        {phase.name === 'review' && (
-          <>
-            <Hero icon="alert-circle-outline" title="Review unreadable messages">
-              This phone couldn't read the messages listed below. Retry or cancel to keep them in your inbox.
-              Discarding permanently removes these messages, even if the move doesn't finish.
-            </Hero>
-            <Text style={styles.body}>Envelope IDs: {phase.review.ids.join(', ')}</Text>
+      {phase.name === 'review' && (
+        <>
+          <Hero icon="warning" title="Review unreadable messages">
+            This phone couldn't read the messages listed below. Retry or cancel to keep them in your inbox.
+            Discarding permanently removes these messages, even if the move doesn't finish.
+          </Hero>
+          <View style={styles.card}>
+            <Text style={styles.emphasis}>Envelope IDs: {phase.review.ids.join(', ')}</Text>
             {phase.review.previousPhoneIds.length > 0 && (
               <Text style={styles.warningText}>
                 These messages came from a different phone than the one you verified: {phase.review.previousPhoneIds.join(', ')}.
                 Ask the sender to resend anything you need before discarding.
               </Text>
             )}
-            <PrimaryButton icon="refresh" label="Retry without discarding" onPress={() => void approve(phase.identityKey)} />
-            <SecondaryButton label="Cancel move" onPress={() => setPhase({ name: 'intro' })} />
-            <SecondaryButton label={`Discard ${phase.review.ids.length === 1 ? 'this message' : `these ${phase.review.ids.length} messages`} and continue`}
-              onPress={() => void approve(phase.identityKey, phase.review)} />
-          </>
-        )}
+          </View>
+          <View style={styles.actions}>
+            <ActionButton icon="refresh" label="Retry without discarding" onPress={() => void approve(phase.target)} />
+            <ActionButton variant="secondary" label="Cancel move" onPress={returnToIntro} />
+            <ActionButton variant="danger" label={`Discard ${phase.review.ids.length === 1 ? 'this message' : `these ${phase.review.ids.length} messages`} and continue`}
+              onPress={() => void approve(phase.target, phase.review)} />
+          </View>
+        </>
+      )}
 
-        {phase.name === 'waiting' && (
-          <>
-            <Progress text="Approved. Finishing on your new phone…" />
-            <Text style={styles.body}>
-              Keep D5 open on the new phone. This phone signs out automatically when it's done.
+      {phase.name === 'waiting' && (
+        <>
+          {!expiredUnreachable && <Progress text="Waiting for confirmation from your new phone…" />}
+          {!!waitingError && !expiredUnreachable && !cancelNotice && (
+            <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.waitingAlert}>
+              {waitingError}
             </Text>
+          )}
+          <Text style={styles.body}>
+            Keep D5 open on both phones. This phone signs out automatically when the move finishes.
+          </Text>
+          {expiredUnreachable ? (
+            <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.waitingAlert}>
+              Approval time ended. Check your connection to confirm whether your account moved.
+            </Text>
+          ) : isExpired ? (
             <Text style={styles.hint}>
-              If nothing happens, the approval expires in {Math.floor(secondsLeft / 60)}:{String(secondsLeft % 60).padStart(2, '0')} and
-              nothing changes.
+              Checking whether the move finished…
             </Text>
-            <SecondaryButton label="Cancel move" onPress={() => void cancelWaiting()} />
-          </>
-        )}
-
-        {phase.name === 'cleaning' && <Progress text="Removing this account from this phone…" />}
-        {phase.name === 'cleanupFailed' && (
-          <>
-            <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.warningText}>
-              Your account has moved. This phone could not finish removing its local chats and keys.
+          ) : (
+            <Text style={styles.hint}>
+              Approval expires in {Math.floor(secondsLeft / 60)}:{String(secondsLeft % 60).padStart(2, '0')}.
             </Text>
-            <PrimaryButton icon="refresh" label="Retry cleanup" onPress={() => setPhase({ name: 'cleaning' })} />
-          </>
-        )}
+          )}
+          {!!cancelNotice && !expiredUnreachable && (
+            <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.waitingAlert}>
+              {cancelNotice}
+            </Text>
+          )}
+          <View style={styles.actions}>
+            {expiredUnreachable && (
+              <ActionButton
+                icon="refresh"
+                label="Check now"
+                busy={checkingNow}
+                disabled={cancelling}
+                onPress={() => void checkWaitingRef.current?.(true)}
+              />
+            )}
+            <ActionButton variant="secondary" label="Cancel move" busy={cancelling} onPress={() => void cancelWaiting()} />
+          </View>
+        </>
+      )}
 
-        {phase.name === 'expired' && (
-          <>
-            <Hero icon="time-outline" title="The move expired">
-              The new phone didn't finish in time. Nothing changed: your account still works on this phone.
-            </Hero>
-            <PrimaryButton icon="refresh" label="Try again" onPress={() => setPhase({ name: 'intro' })} />
-          </>
-        )}
+      {phase.name === 'cleaning' && <Progress text="Removing this account from this phone…" />}
+      {phase.name === 'cleanupFailed' && (
+        <>
+          <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.warningText}>
+            Your account has moved. This phone could not finish removing its local chats and keys.
+          </Text>
+          <ActionButton icon="refresh" label="Retry cleanup" onPress={() => setPhase({ name: 'cleaning' })} />
+        </>
+      )}
 
-        {phase.name === 'error' && (
-          <>
-            <Hero icon="close-circle-outline" title="The move didn't work">
-              {phase.message}
-            </Hero>
-            <Text style={styles.hint}>Your account still works on this phone.</Text>
-            <PrimaryButton icon="refresh" label="Try again" onPress={() => setPhase({ name: 'intro' })} />
-          </>
-        )}
-      </ScrollView>
-    </View>
+      {phase.name === 'expired' && (
+        <>
+          <Hero icon="clock" title="The move expired" alert>
+            The new phone didn't finish in time. Your account still works on this phone.
+          </Hero>
+          <ActionButton icon="refresh" label="Try again" onPress={returnToIntro} />
+        </>
+      )}
+
+      {phase.name === 'error' && (
+        <>
+          <Hero icon="dismiss" title="The move didn't work">{phase.message}</Hero>
+          <Text style={styles.body}>Your account still works on this phone.</Text>
+          <ActionButton icon="refresh" label="Try again" onPress={returnToIntro} />
+        </>
+      )}
+    </TransferScreen>
   );
 }
 
 // --- small building blocks, shared with TransferReceiveView ---
 
-export function Hero({ icon, title, children }: {
-  icon: ComponentProps<typeof Ionicons>['name'];
+export function TransferScreen({ title, onBack, disabled, fullBleed = false, children }: {
   title: string;
+  onBack: () => void;
+  disabled?: boolean;
+  fullBleed?: boolean;
+  children: ReactNode;
+}) {
+  const styles = useStyles();
+  const insets = useSafeAreaInsets();
+  return (
+    <View style={[styles.container, { paddingLeft: insets.left ?? 0, paddingRight: insets.right ?? 0 }]}>
+      <ScreenHeader title={title} onBack={onBack} disabled={disabled} />
+      {fullBleed ? (
+        <View testID="transfer-scanner-host" style={styles.scannerHost}>{children}</View>
+      ) : (
+        <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: (insets.bottom ?? 0) + 24 }]}>
+          <View style={styles.content}>{children}</View>
+        </ScrollView>
+      )}
+    </View>
+  );
+}
+
+const DECORATIVE_HIDE = {
+  accessible: false,
+  'aria-hidden': true,
+  accessibilityElementsHidden: true,
+  importantForAccessibility: 'no-hide-descendants' as const,
+};
+
+function formatSpokenSafetyCode(code: string): string {
+  const trimmed = code.trim();
+  const groups = /\s/.test(trimmed)
+    ? trimmed.split(/\s+/).filter(Boolean)
+    : trimmed.replace(/(\d{4})/g, '$1, ').trim().replace(/,\s*$/, '').split(/,\s*/);
+  return groups.join(', ');
+}
+
+export function Hero({ icon, title, alert = false, children }: {
+  icon: IconName;
+  title: string;
+  alert?: boolean;
   children: ReactNode;
 }) {
   const colors = palettes[useTheme()];
   const styles = useStyles();
+  const isWarning = icon === 'warning' || icon === 'dismiss';
+  const isAlert = isWarning || alert;
   return (
     <View style={styles.hero}>
-      <LinearGradient colors={[colors.primary, colors.primaryDim]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={styles.heroIcon}>
-        <Ionicons name={icon} size={28} color="#fff" />
-      </LinearGradient>
-      <Text style={styles.heroTitle}>{title}</Text>
-      <Text style={styles.body}>{children}</Text>
+      <View style={styles.heroIcon} {...DECORATIVE_HIDE}>
+        <Icon name={icon} size={26} color={isWarning ? colors.errorText : colors.primary} />
+      </View>
+      <Text accessibilityRole="header" style={styles.heroTitle}>{title}</Text>
+      <Text accessibilityRole={isAlert ? 'alert' : undefined} accessibilityLiveRegion={isAlert ? 'polite' : 'none'} style={styles.body}>
+        {children}
+      </Text>
     </View>
   );
 }
 
 export function SafetyCode({ code }: { code: string }) {
   const styles = useStyles();
+  const { fontScale = 1 } = useWindowDimensions();
+  // Keep the four groups in two equal columns, or one whole group per line at large text sizes.
+  const groupWidth = { flexBasis: 96 * Math.max(1, fontScale) };
   return (
-    <View accessible accessibilityLabel={`Safety code ${code.split('').join(' ')}`} style={styles.safetyCode}>
-      {code.split(' ').map((group, i) => <Text key={i} style={styles.safetyGroup}>{group}</Text>)}
+    <View accessible accessibilityLabel={`Safety code ${formatSpokenSafetyCode(code)}`} style={styles.safetyCode}>
+      {code.split(' ').map((group, i) => <Text key={i} style={[styles.safetyGroup, groupWidth]}>{group}</Text>)}
     </View>
   );
 }
 
-function Steps({ items }: { items: string[] }) {
+export function Step({ number, title, children }: { number: number; title: string; children: ReactNode }) {
   const styles = useStyles();
   return (
-    <View style={styles.card}>
-      {items.map((item, i) => (
-        <View key={i} style={styles.stepRow}>
-          <View style={styles.stepNumber}><Text style={styles.stepNumberText}>{i + 1}</Text></View>
-          <Text style={styles.stepText}>{item}</Text>
-        </View>
-      ))}
+    <View style={styles.stepRow}>
+      <View style={styles.stepNumber} {...DECORATIVE_HIDE}>
+        <Text style={styles.stepNumberText}>{number}</Text>
+      </View>
+      <View style={styles.stepContent}>
+        <Text accessibilityRole="header" accessibilityLabel={`Step ${number}: ${title}`} style={styles.stepTitle}>{title}</Text>
+        <Text style={styles.stepText}>{children}</Text>
+      </View>
     </View>
   );
 }
 
-export function Progress({ text }: { text: string }) {
+export function MoveNotice({ isOldPhone = false }: { isOldPhone?: boolean }) {
   const colors = palettes[useTheme()];
   const styles = useStyles();
   return (
-    <View accessibilityLiveRegion="polite" style={styles.progress}>
-      <ActivityIndicator size="large" color={colors.primary} />
+    <View style={styles.notice}>
+      <View {...DECORATIVE_HIDE}>
+        <Icon name={isOldPhone ? 'warning' : 'info'} size={20} color={isOldPhone ? colors.errorText : colors.primary} />
+      </View>
+      <Text style={styles.noticeText}>
+        <Text style={styles.emphasis}>Chats move encrypted.</Text>{' '}
+        Includes contacts, texts and locally saved delivered photos, up to 8 MiB. Pending photos and verification checkmarks do not move.{' '}
+        {isOldPhone
+          ? 'After confirmation, D5 signs you out and deletes chats, contacts and keys from this phone.'
+          : 'Keep this code private. D5 removes the account from your old phone after confirmation.'}
+      </Text>
+    </View>
+  );
+}
+
+function ProgressFace({ text, reducedMotion }: { text: string; reducedMotion: boolean }) {
+  const colors = palettes[useTheme()];
+  const styles = useStyles();
+  return (
+    <View accessible accessibilityRole="progressbar" accessibilityLabel={text} accessibilityLiveRegion="polite" style={styles.progress}>
+      <View {...DECORATIVE_HIDE}>
+        {reducedMotion
+          ? <Icon name="clock" size={18} color={colors.primary} />
+          : <ActivityIndicator accessible={false} size="small" color={colors.primary} />}
+      </View>
       <Text style={styles.progressText}>{text}</Text>
     </View>
   );
 }
 
-export function PrimaryButton({ icon, label, onPress }: {
-  icon: ComponentProps<typeof Ionicons>['name'];
-  label: string;
-  onPress: () => void;
-}) {
-  const colors = palettes[useTheme()];
-  const styles = useStyles();
-  return (
-    <TouchableOpacity accessibilityRole="button" onPress={onPress} activeOpacity={0.85}>
-      <LinearGradient
-        colors={[colors.actionGradientStart, colors.primaryDim]}
-        start={{ x: 0, y: 0 }}
-        end={{ x: 1, y: 1 }}
-        style={styles.primaryBtn}
-      >
-        <Ionicons name={icon} size={18} color={colors.onAction} />
-        <Text style={styles.primaryText}>{label}</Text>
-      </LinearGradient>
-    </TouchableOpacity>
-  );
+function ReducedMotionProgress({ text }: { text: string }) {
+  const reducedMotion = useReducedMotion();
+  return <ProgressFace text={text} reducedMotion={reducedMotion} />;
 }
 
-export function SecondaryButton({ label, onPress }: { label: string; onPress: () => void }) {
-  const styles = useStyles();
-  return (
-    <TouchableOpacity accessibilityRole="button" onPress={onPress} style={styles.secondaryBtn}>
-      <Text style={styles.secondaryText}>{label}</Text>
-    </TouchableOpacity>
-  );
+export function Progress({ text }: { text: string }) {
+  if (!AccessibilityInfo) return <ProgressFace text={text} reducedMotion={false} />;
+  return <ReducedMotionProgress text={text} />;
 }
 
-export const useStyles = themedStyles((LucidColors) => StyleSheet.create({
-  container: { flex: 1, backgroundColor: LucidColors.surface },
-  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingBottom: 12, gap: 8 },
-  backBtn: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
-  disabled: { opacity: 0.4 },
-  title: { fontSize: 24, fontFamily: LucidFonts.manropeSemiBold, color: LucidColors.onSurface },
-  content: { paddingHorizontal: 20, gap: 16 },
-  hero: { alignItems: 'center', gap: 10, paddingVertical: 12 },
-  heroIcon: { width: 64, height: 64, borderRadius: 32, alignItems: 'center', justifyContent: 'center', marginBottom: 4 },
-  heroTitle: { fontSize: 20, fontFamily: LucidFonts.manropeBold, color: LucidColors.onSurface, textAlign: 'center' },
-  body: { fontSize: 14, lineHeight: 20, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant, textAlign: 'center' },
-  hint: { fontSize: 12, lineHeight: 17, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant, textAlign: 'center' },
-  card: { backgroundColor: LucidColors.surfaceContainerLow, borderRadius: 16, padding: 16, gap: 14 },
+export const useStyles = themedStyles(colors => StyleSheet.create({
+  container: { flex: 1, backgroundColor: colors.surface },
+  scannerHost: { flex: 1, width: '100%' },
+  scroll: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 20, paddingTop: 8 },
+  content: { width: '100%', maxWidth: 448, gap: 16 },
+  section: { gap: 12 },
+  actions: { gap: 8 },
+  hero: { width: '100%', alignItems: 'center', gap: 8 },
+  heroIcon: {
+    width: 52, height: 52, borderRadius: 26, backgroundColor: colors.surfaceContainerHigh,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  heroTitle: { ...LucidTypeScale.headlineSm, color: colors.onSurface, textAlign: 'center', maxWidth: '100%', flexShrink: 1 },
+  body: { ...LucidTypeScale.bodyMd, color: colors.onSurfaceVariant, textAlign: 'center', maxWidth: '100%', flexShrink: 1 },
+  hint: { ...LucidTypeScale.bodyMdMedium, fontVariant: ['tabular-nums'], color: colors.primary, textAlign: 'center' },
+  emphasis: { ...LucidTypeScale.bodyMdMedium, fontFamily: LucidFonts.interSemiBold, color: colors.onSurface },
+  card: { backgroundColor: colors.surfaceContainerLow, borderRadius: 16, padding: 16, gap: 16 },
   stepRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 12 },
   stepNumber: {
-    width: 24, height: 24, borderRadius: 12, alignItems: 'center', justifyContent: 'center',
-    backgroundColor: LucidColors.surfaceContainerHigh,
+    minWidth: 24, minHeight: 24, paddingHorizontal: 4, borderRadius: 24,
+    alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surfaceContainerHigh,
   },
-  stepNumberText: { fontSize: 12, fontFamily: LucidFonts.interSemiBold, color: LucidColors.primary },
-  stepText: { flex: 1, fontSize: 14, lineHeight: 20, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurface },
-  warning: {
-    flexDirection: 'row', gap: 10, padding: 14, borderRadius: 14,
-    backgroundColor: LucidColors.surfaceContainerLow, borderWidth: 1, borderColor: LucidColors.errorText,
-  },
-  warningText: { flex: 1, fontSize: 13, lineHeight: 18, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurface },
-  cameraFrame: { height: 320, borderRadius: 20, overflow: 'hidden', backgroundColor: '#000', alignItems: 'center', justifyContent: 'center' },
-  cameraMarker: { width: 220, height: 220, borderRadius: 20, borderWidth: 3, borderColor: LucidColors.primary },
+  stepNumberText: { ...LucidTypeScale.bodyMdMedium, color: colors.primary },
+  stepContent: { flex: 1, gap: 4 },
+  stepTitle: { ...LucidTypeScale.titleMd, color: colors.onSurface },
+  stepText: { ...LucidTypeScale.bodyMd, color: colors.onSurfaceVariant },
+  notice: { flexDirection: 'row', gap: 8, alignItems: 'flex-start' },
+  noticeText: { flex: 1, ...LucidTypeScale.bodyMd, color: colors.onSurfaceVariant },
+  warningText: { ...LucidTypeScale.bodyMd, color: colors.errorText },
+  waitingAlert: { ...LucidTypeScale.bodyMd, color: colors.errorText, textAlign: 'center' },
+  qrFrame: { alignSelf: 'center', borderRadius: 16, overflow: 'hidden', backgroundColor: colors.qrBackground },
   safetyCode: {
-    flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 12,
-    paddingVertical: 18, paddingHorizontal: 12, borderRadius: 16, backgroundColor: LucidColors.surfaceContainerHighest,
+    flexDirection: 'row', flexWrap: 'wrap', rowGap: 8, columnGap: 16,
+    padding: 16, borderRadius: 16, backgroundColor: colors.surfaceContainerLow,
   },
-  safetyGroup: { fontSize: 22, letterSpacing: 2, color: LucidColors.primary, fontFamily: 'monospace' },
-  progress: { alignItems: 'center', gap: 16, paddingVertical: 32 },
-  progressText: { fontSize: 16, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurface, textAlign: 'center' },
-  primaryBtn: { flexDirection: 'row', gap: 8, borderRadius: 14, paddingVertical: 15, alignItems: 'center', justifyContent: 'center' },
-  primaryText: { color: LucidColors.onAction, fontFamily: LucidFonts.interSemiBold, fontSize: 15 },
-  secondaryBtn: { borderRadius: 14, paddingVertical: 14, alignItems: 'center', backgroundColor: LucidColors.surfaceContainerHigh },
-  secondaryText: { color: LucidColors.onSurface, fontFamily: LucidFonts.interSemiBold, fontSize: 14 },
+  safetyGroup: {
+    ...LucidTypeScale.titleLg, letterSpacing: 1, fontVariant: ['tabular-nums'], color: colors.primary,
+    minWidth: '40%', flexGrow: 1, flexShrink: 1, textAlign: 'center',
+  },
+  progress: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
+  progressText: { ...LucidTypeScale.bodyMdMedium, flexShrink: 1, color: colors.onSurfaceVariant },
 }));

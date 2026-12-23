@@ -1,5 +1,5 @@
 import { fetch as expoFetch } from 'expo/fetch';
-import { ApiError } from '../src/service/api';
+import { ApiError, onAccountInactive, setRelayAccess } from '../src/service/api';
 import { ackPhoto, downloadPhoto, enablePhotos, photoStatus, uploadPhoto } from '../src/service/PhotoApi';
 
 jest.mock('expo/fetch', () => ({ fetch: jest.fn() }));
@@ -28,6 +28,21 @@ test('enables photo capability using the account token and no body', async () =>
   fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
   await expect(enablePhotos(token)).resolves.toBeUndefined();
   expect(expectRequest(`${base}/capability`, 'PUT').body).toBeUndefined();
+});
+
+test('an inactive account stops subsequent photo transfers and requests a fresh access check', async () => {
+  const denied = jest.fn();
+  const stop = onAccountInactive(denied);
+  try {
+    fetchMock.mockResolvedValueOnce(Response.json({ code: 'ACCOUNT_INACTIVE' }, { status: 403 }));
+    await expect(photoStatus(token, 'id')).rejects.toMatchObject({ code: 'ACCOUNT_INACTIVE' });
+    await expect(downloadPhoto(token, 'id')).rejects.toMatchObject({ code: 'ACCOUNT_INACTIVE' });
+    expect(denied).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  } finally {
+    stop();
+    setRelayAccess(true);
+  }
 });
 
 const queued = { expiresAt: 1800000000000, state: 'QUEUED', receipt: null };

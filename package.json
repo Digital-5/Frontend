@@ -39,6 +39,7 @@
     "expo-linear-gradient": "~15.0.8",
     "expo-media-library": "~18.2.1",
     "expo-notifications": "~0.32.15",
+    "expo-screen-capture": "~8.0.9",
     "expo-secure-store": "~15.0.8",
     "expo-sharing": "~14.0.8",
     "expo-splash-screen": "~31.0.12",
@@ -82,6 +83,13 @@
     "react-test-renderer": "19.1.0",
     "ts-jest": "^29.4.5",
     "typescript": "^5.1.3"
+  },
+  "expo": {
+    "autolinking": {
+      "android": {
+        "exclude": ["expo-screen-capture"]
+      }
+    }
   },
   "private": true
 }

@@ -13,11 +13,12 @@ export const LucidColors = {
   surfaceBright:            '#2b2848',   // Header bg (solid fallback)
   surfaceVariant:           '#25223f',   // Glass bg base color (#25223f @ 60%)
   surfaceTint:              '#b6a0ff',
-  glassSurface:             'rgba(37, 34, 63, 0.65)',
+  glassSurface:             'rgba(37, 34, 63, 0.90)',
 
   // ─── Background ───────────────────────────────────────────────────────────
   background:     '#0e0c20',
   onBackground:   '#e7e2ff',
+  privacyCover:   '#000000',
 
   // ─── Primary (violet) ─────────────────────────────────────────────────────
   primary:                '#b6a0ff',
@@ -30,11 +31,15 @@ export const LucidColors = {
   onPrimaryFixedVariant:  '#32008a',
   onPrimaryContainer:     '#280072',
   inversePrimary:         '#6834eb',
-  actionGradientStart:   '#b6a0ff',
+  actionGradientStart:   '#6834eb',
   onAction:              '#ffffff',
-  sentBubble:            '#0078fe',
+  qrBackground:          '#ffffff',
+  qrForeground:          '#000000',
+  sentBubble:            '#0045b5',   // White text also passes on the lightened reply quote
+  pendingSentBubble:     '#2155ae',   // Muted blue fill, without fading the bubble contents
   receivedBubble:        '#dedede',
   onReceivedBubble:      '#000000',
+  onReceivedReplyQuote:  '#6036c2',
 
   // ─── Secondary (blue) ─────────────────────────────────────────────────────
   secondary:                '#6e9bff',
@@ -111,7 +116,7 @@ export const palettes: Record<ThemeMode, ThemeColors> = {
     accentChipEnd: 'rgba(0, 212, 236, 0.16)',
     accentChipBorder: 'rgba(0, 87, 98, 0.3)',
     messageHighlight: 'rgba(96, 66, 188, 0.18)',
-    messageHighlightBorder: 'rgba(96, 66, 188, 0.45)',
+    messageHighlightBorder: 'rgba(96, 66, 188, 0.78)',
     receivedBubble: '#ebe6f8',
     onReceivedBubble: '#211a36',
     onSurface: '#211a36',

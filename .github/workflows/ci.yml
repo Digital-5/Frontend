@@ -31,7 +31,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Digital-5/SignalProtocolReactLib
-          ref: e24154517eb678297cc64abd29dd9480cc79b69a
+          ref: a447227707746becbd674508b67f4215f2c78c70
           path: SignalProtocolReactLib
           persist-credentials: false
 

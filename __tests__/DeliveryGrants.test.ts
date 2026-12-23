@@ -102,3 +102,81 @@ test('a generic success page cannot confirm a grant or a request', async () => {
   await expect(Messenger.setDeliveryGrant(senderId, true)).rejects.toThrow();
   await expect(Messenger.requestDelivery(senderId)).rejects.toThrow();
 });
+
+test('blocked contacts list and unblock use the authenticated wire contract and require 204 for unblock', async () => {
+  const blocked = [{ senderId, username: 'reader', extraIgnored: true }];
+  fetchMock.mockResolvedValueOnce(reply(200, blocked))
+    .mockResolvedValueOnce(reply(204))
+    .mockResolvedValueOnce(reply(200, {}));
+  await expect(Messenger.getBlockedContacts()).resolves.toEqual([{ senderId, username: 'reader' }]);
+  await expect(Messenger.unblockContact(senderId)).resolves.toBeUndefined();
+  await expect(Messenger.unblockContact(senderId)).rejects.toThrow();
+  expect(fetchMock.mock.calls.map(([url, init]) => [init.method, url.split('/api/v1')[1], init.body])).toEqual([
+    ['GET', '/delivery-requests/blocked', undefined],
+    ['DELETE', `/delivery-requests/${senderId}/block`, undefined],
+    ['DELETE', `/delivery-requests/${senderId}/block`, undefined],
+  ]);
+  for (const [, init] of fetchMock.mock.calls) {
+    expect(init.headers.Authorization).toBe('Bearer fixture');
+    expect(init.headers['Content-Type']).toBeUndefined();
+  }
+});
+
+test.each([
+  {},
+  [null],
+  [{ senderId: 'not-a-uuid', username: 'reader' }],
+  [{ senderId, username: null }],
+  [{ senderId, username: '   ' }],
+  [{ senderId }],
+].map(bad => ({ bad })))(
+  'a malformed blocked contacts payload is rejected',
+  async ({ bad }) => {
+    fetchMock.mockResolvedValueOnce(reply(200, bad));
+    await expect(Messenger.getBlockedContacts()).rejects.toThrow('Invalid blocked contacts.');
+  },
+);
+
+test('unblockContact serializes via orderGrantWrite and getBlockedContacts waits for pending block/unblock writes', async () => {
+  let finishBlock!: () => void;
+  let finishUnblock!: () => void;
+  fetchMock
+    .mockImplementationOnce(() => new Promise(resolve => { finishBlock = () => resolve(reply(204)); }))
+    .mockResolvedValueOnce(reply(200, { allowed: false }))
+    .mockImplementationOnce(() => new Promise(resolve => { finishUnblock = () => resolve(reply(204)); }))
+    .mockResolvedValueOnce(reply(200, { allowed: false }))
+    .mockResolvedValueOnce(reply(200, []));
+
+  const blocking = Messenger.blockDeliveryRequest(senderId);
+  const unblocking = Messenger.unblockContact(senderId);
+  const readingSameGrant = Messenger.getDeliveryGrant(senderId);
+  const readingBlocked = Messenger.getBlockedContacts();
+  // Unrelated peer reads do not wait for senderId's block/unblock queue.
+  await expect(Messenger.getDeliveryGrant('other-peer')).resolves.toBe(false);
+  expect(fetchMock.mock.calls.map(([url, init]) => [init.method, url.split('/api/v1')[1]])).toEqual([
+    ['PUT', `/delivery-requests/${senderId}/block`],
+    ['GET', '/delivery-grants/other-peer'],
+  ]);
+
+  finishBlock();
+  await blocking;
+  // DELETE runs only after PUT finished, and before same-peer GET or blocked-list GET.
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(fetchMock.mock.calls.map(([url, init]) => [init.method, url.split('/api/v1')[1]])).toEqual([
+    ['PUT', `/delivery-requests/${senderId}/block`],
+    ['GET', '/delivery-grants/other-peer'],
+    ['DELETE', `/delivery-requests/${senderId}/block`],
+  ]);
+
+  finishUnblock();
+  await unblocking;
+  await expect(readingSameGrant).resolves.toBe(false);
+  await expect(readingBlocked).resolves.toEqual([]);
+  expect(fetchMock.mock.calls.map(([url, init]) => [init.method, url.split('/api/v1')[1]])).toEqual([
+    ['PUT', `/delivery-requests/${senderId}/block`],
+    ['GET', '/delivery-grants/other-peer'],
+    ['DELETE', `/delivery-requests/${senderId}/block`],
+    ['GET', `/delivery-grants/${senderId}`],
+    ['GET', '/delivery-requests/blocked'],
+  ]);
+});

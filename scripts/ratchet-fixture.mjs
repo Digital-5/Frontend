@@ -1,3 +1,5 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, dirname } from 'node:path';
@@ -6,7 +8,14 @@ import { compileFunction } from 'node:vm';
 import ts from 'typescript';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-export const signal = createRequire(import.meta.url)('../../SignalProtocolReactLib/dist/index.js');
+const scriptRequire = createRequire(import.meta.url);
+let signalMod;
+try {
+  signalMod = scriptRequire('signal-protocol-react-lib');
+} catch {
+  signalMod = scriptRequire('../../SignalProtocolReactLib/dist/index.js');
+}
+export const signal = signalMod;
 export const jpeg = readFileSync(join(root, 'assets/profile.jpeg'), 'base64');
 
 // Metro normally resolves these TS modules. Keep each device's module singletons
@@ -35,11 +44,22 @@ export const { ops } = modules()('crypto/core');
 export const { CHUNK_SIZE } = modules()('service/ChunkedValue');
 export const { decodePhoto, openPhoto } = modules()('service/PhotoProtocol');
 
+// Synthetic, single-use codes belong only to this in-memory relay.
+export function testInvite(relay) {
+  const code = randomBytes(32).toString('base64url');
+  (relay.invitations ??= new Set()).add(code);
+  return code;
+}
+
 export function device(userId, publicKeys, relay, photos) {
   const local = new Map(), secure = new Map();
   const inbox = [], sent = [], receivedPhotos = [];
   const { ApiError, IDENTITY_CHANGED, hasCode, TRANSFER_IN_PROGRESS } = modules({ './config': {} })('service/api');
   const encryptions = [], faults = {};
+  const accountAccess = async token => {
+    assert(publicKeys.has(userId) && typeof token === 'string' && token.length > 0, 'Expected a member token');
+    return { status: 1, canUseApp: true, canInvite: true, canClaimInvite: false, mode: 'ENFORCED' };
+  };
   const launch = () => modules({
     '../crypto/engine': { call: async (op, args) => {
       const result = await ops[op](args);
@@ -63,7 +83,18 @@ export function device(userId, publicKeys, relay, photos) {
     './api': {
       ApiError, IDENTITY_CHANGED, hasCode, TRANSFER_IN_PROGRESS,
       textReplaySupported: async () => relay.probe ? relay.probe() : true, RETRY_WINDOW_SECONDS: 86400,
-      register: async (_name, upload) => { publicKeys.set(userId, upload); return userId; },
+      register: async (_name, upload, inviteCode, registrationId) => {
+        assert(/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(registrationId), 'Expected a registration UUID');
+        assert(relay.invitations?.delete(inviteCode), 'Expected an unused fixture invitation');
+        publicKeys.set(userId, upload);
+        return userId;
+      },
+      accountAccess,
+      createInvitation: async token => {
+        await accountAccess(token);
+        return { inviteCode: testInvite(relay), expiresAt: Date.now() + 86400_000,
+          revocationSecret: randomBytes(32).toString('base64url') };
+      },
       fetchBundle: async (_token, peer) => {
         const { identityKey, signedPreKey, oneTimePreKeys, oneTimeKemPreKeys } = publicKeys.get(peer);
         return { identityKey, signedPreKey, oneTimePreKey: oneTimePreKeys.shift(),

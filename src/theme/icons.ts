@@ -29,9 +29,18 @@ export type IconName =
   | 'edit'
   | 'delete'
   | 'copy'
+  | 'paste'
   | 'share'
+  | 'scan-code'
+  | 'move-account'
+  | 'phone'
+  | 'verify'
+  | 'warning'
+  | 'dismiss'
+  | 'chevron-right'
   | 'download'
   | 'search'
+  | 'block'
   
   // Common
   | 'heart'
@@ -49,7 +58,9 @@ export type IconName =
   | 'remove'
   | 'refresh'
   | 'filter'
-  | 'info';
+  | 'info'
+  | 'flashlight'
+  | 'flashlight-outline';
 
 type IconConfig = {
   library: 'Ionicons' | 'Entypo' | 'MaterialIcons' | 'AntDesign' | 'Feather' | 'MaterialCommunityIcons';
@@ -84,9 +95,18 @@ const iconMap: Record<IconName, IconConfig> = {
   'edit': { library: 'Ionicons', name: 'create-outline' },
   'delete': { library: 'Ionicons', name: 'trash-outline' },
   'copy': { library: 'Ionicons', name: 'copy-outline' },
+  'paste': { library: 'Ionicons', name: 'clipboard-outline' },
   'share': { library: 'Ionicons', name: 'share-social-outline' },
+  'scan-code': { library: 'Ionicons', name: 'qr-code-outline' },
+  'move-account': { library: 'Ionicons', name: 'swap-horizontal' },
+  'phone': { library: 'Ionicons', name: 'phone-portrait-outline' },
+  'verify': { library: 'Ionicons', name: 'shield-checkmark-outline' },
+  'warning': { library: 'Ionicons', name: 'alert-circle-outline' },
+  'dismiss': { library: 'Ionicons', name: 'close-circle-outline' },
+  'chevron-right': { library: 'Ionicons', name: 'chevron-forward' },
   'download': { library: 'Ionicons', name: 'download-outline' },
   'search': { library: 'Ionicons', name: 'search' },
+  'block': { library: 'Ionicons', name: 'ban-outline' },
   
   // Common
   'heart': { library: 'Ionicons', name: 'heart' },
@@ -105,6 +125,8 @@ const iconMap: Record<IconName, IconConfig> = {
   'refresh': { library: 'Ionicons', name: 'refresh' },
   'filter': { library: 'Ionicons', name: 'filter' },
   'info': { library: 'Ionicons', name: 'information-circle-outline' },
+  'flashlight': { library: 'Ionicons', name: 'flashlight' },
+  'flashlight-outline': { library: 'Ionicons', name: 'flashlight-outline' },
 };
 
 export const getIcon = (name: IconName): IconConfig => {

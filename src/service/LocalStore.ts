@@ -9,6 +9,7 @@ const legacyDir = `${FS.documentDirectory}vault/`;
 const dir = `${FS.documentDirectory}vault-v2/`;
 const tag = 'LocalStore:2:'; // deliberately not valid JSON in the legacy format
 const cache = new Map<string, { value: unknown }>();
+const pending = new Map<string, { value: unknown }>();
 const tails = new Map<string, Promise<unknown>>();
 let keyPromise: Promise<string> | undefined;
 let dirReady: Promise<void> | undefined;
@@ -121,33 +122,34 @@ async function load<T>(name: string, fallback: T): Promise<T> {
   return value;
 }
 
-/** Cached/optimistic, not a commit receipt. Do not mutate the result. */
+/** Committed value only; never returns an in-flight or rejected write. Do not mutate the result. */
 export async function read<T>(name: string, fallback: T): Promise<T> {
   validate(name);
   if (cache.has(name)) return cache.get(name)!.value as T;
   return ordered(name, async () => {
     if (!cache.has(name)) {
       const value = await load(name, fallback);
-      if (!cache.has(name)) cache.set(name, { value });
+      cache.set(name, { value });
     }
     return cache.get(name)!.value as T;
   });
 }
 
 export function peek<T>(name: string): T | undefined {
-  return cache.get(name)?.value as T | undefined;
+  return (pending.get(name) ?? cache.get(name))?.value as T | undefined;
 }
 
-/** Publish to memory immediately; await this promise before acknowledging a job. */
+/** Publish to `peek()` immediately; `read()` sees the new value only after commit. */
 export async function write(name: string, value: unknown): Promise<void> {
   validate(name);
   const entry = { value };
-  cache.set(name, entry);
+  pending.set(name, entry);
   return ordered(name, async () => {
-    try { await replace(name, value); }
-    catch (e) {
-      if (cache.get(name) === entry) cache.delete(name);
-      throw e;
+    try {
+      await replace(name, value);
+      cache.set(name, entry);
+    } finally {
+      if (pending.get(name) === entry) pending.delete(name);
     }
   });
 }
@@ -159,6 +161,7 @@ export async function write(name: string, value: unknown): Promise<void> {
 export async function wipe(): Promise<void> {
   await Promise.allSettled([...tails.values()]);
   cache.clear();
+  pending.clear();
   for (const folder of [dir, legacyDir]) await FS.deleteAsync(folder, { idempotent: true });
   await Store.deleteValue(VAULT_KEY);
   keyPromise = undefined;

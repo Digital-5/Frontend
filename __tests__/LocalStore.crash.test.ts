@@ -232,3 +232,21 @@ test('same-key retries wait for a failed write but independent peers can commit'
   await Promise.all([rejected, retry]);
   expect(await launch().read('a', null)).toBe('second');
 });
+
+test('in-flight and failed writes do not leak uncommitted values through read()', async () => {
+  const local = launch(), entered = gate(), resume = gate();
+  await local.write('contacts', 'committed-bob');
+  mockWrite.mockImplementationOnce(async () => { entered.release(); await resume.wait; throw Error('disk full'); });
+
+  const failed = expect(local.write('contacts', 'ghost-alias')).rejects.toThrow('disk full');
+  await entered.wait;
+
+  // Concurrent read() while write is in flight must return the committed value, never the uncommitted one.
+  expect(await local.read('contacts', null)).toBe('committed-bob');
+
+  resume.release();
+  await failed;
+  expect(await local.read('contacts', null)).toBe('committed-bob');
+  expect(local.peek('contacts')).toBe('committed-bob');
+  expect(await launch().read('contacts', null)).toBe('committed-bob');
+});

@@ -36,7 +36,10 @@ def run(args):
     with TemporaryDirectory(dir=HERE, prefix='.run-') as tmp:
         stage = Path(tmp)
         qa['stage_sources'](backend, stage)
-        (stage / 'scripts/test-protocol-http.mjs').write_text(f"import '{(HERE / 'journey.mjs').as_uri()}';\n")
+        # Resolve the invitation helper from the same staged Backend as ProtocolInteropTest.
+        for name in ('journey.mjs', 'device.mjs', 'host.mjs'):
+            shutil.copyfile(HERE / name, stage / 'scripts' / name)
+        (stage / 'scripts/test-protocol-http.mjs').write_text("import './journey.mjs';\n", encoding='utf-8')
         settings = stage / 'settings.xml'
         settings.write_text('<settings><mirrors><mirror><id>' + escape(args.maven_mirror_id) + '</id>'
                             '<mirrorOf>*</mirrorOf><url>https://repo.maven.apache.org/maven2</url>'
@@ -59,7 +62,7 @@ def run(args):
                 raise SystemExit(label)
             raise SystemExit('FAIL: Maven or relay startup (check prerequisites)')
         require_pass(stage, method)
-    print('PASS: cold Messenger retry, one recipient copy (1 relay test, 0 skipped)')
+    print('PASS: cold Messenger retry, one recipient copy, encrypted phone move and cold restore (1 relay test, 0 skipped)')
 
 
 if __name__ == '__main__':

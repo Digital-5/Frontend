@@ -1,4 +1,5 @@
 import { useCallback, useEffect } from 'react';
+import { Platform } from 'react-native';
 import * as SplashScreen from 'expo-splash-screen';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import {
@@ -32,10 +33,10 @@ import CryptoHost from './src/crypto/CryptoHost';
 
 
 // Prevent the splash screen from auto-hiding until fonts are ready
-SplashScreen.preventAutoHideAsync();
+void SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
 export default function App() {
-  const [fontsLoaded] = useFonts({
+  const [fontsLoaded, fontError] = useFonts({
     Roboto_100Thin,
     Roboto_100Thin_Italic,
     Roboto_300Light,
@@ -56,24 +57,25 @@ export default function App() {
     Inter_600SemiBold,
     Inter_700Bold,
   });
+  const fontsReady = fontsLoaded || Boolean(fontError);
 
   const onLayoutRootView = useCallback(async () => {
-    if (fontsLoaded) {
-      await SplashScreen.hideAsync();
+    if (fontsReady) {
+      await SplashScreen.hideAsync().catch(() => undefined);
     }
-  }, [fontsLoaded]);
+  }, [fontsReady]);
 
   useEffect(() => {
-    if (fontsLoaded) {
-      onLayoutRootView();
+    if (fontsReady) {
+      void onLayoutRootView();
     }
-  }, [fontsLoaded, onLayoutRootView]);
+  }, [fontsReady, onLayoutRootView]);
 
   // The crypto engine starts immediately so it is warm before the first screen needs it.
   return (
     <>
-      <CryptoHost />
-      {fontsLoaded && (
+      {Platform.OS !== 'web' && <CryptoHost />}
+      {fontsReady && (
         <SafeAreaProvider>
           <AppShell />
         </SafeAreaProvider>

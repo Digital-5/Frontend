@@ -1,13 +1,16 @@
 // Run offline: node --test scripts/test-text-outbox.mjs
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { CHUNK_SIZE, device, ops } from './ratchet-fixture.mjs';
+import { CHUNK_SIZE, device, ops, testInvite } from './ratchet-fixture.mjs';
 
 async function textFixture() {
   const keys = new Map(), relay = { inboxes: new Map(), sequence: 0, attempts: [], accepted: new Map() };
   const photos = { enablePhotos: async () => {} };
   const alice = device('alice', keys, relay, photos), bob = device('bob', keys, relay, photos);
-  await alice.messenger.register('alice'); await bob.messenger.register('bobby');
+  await alice.messenger.register('alice', testInvite(relay));
+  const invitation = await alice.messenger.createInvitation();
+  assert(!Object.hasOwn(invitation, 'revocationSecret'));
+  await bob.messenger.register('bobby', invitation.inviteCode);
   return { alice, bob, relay, keys, photos };
 }
 
@@ -136,7 +139,8 @@ test('relay rejection of pinned replay after recipient rotation never re-encrypt
   const { alice, bob, keys, relay, photos } = await textFixture(); relay.drop = true;
   await assert.rejects(alice.messenger.sendText('bob', 'old phone only'), /lost response/);
   await bob.messenger.pollMessages();
-  const replacement = device('bob', keys, relay, photos); await replacement.messenger.register('bobby');
+  const replacement = device('bob', keys, relay, photos);
+  await replacement.messenger.register('bobby', testInvite(relay));
   alice.messenger = alice.restart(); await alice.messenger.pollMessages();
   const m = (await alice.messenger.getMessages('bob'))[0];
   await alice.messenger.retryMessage('bob', m.id); await alice.messenger.pollMessages();

@@ -1,8 +1,9 @@
 import { call } from '../crypto/engine';
 import type { StoredKey } from '../crypto/core';
-import type { PublicKeyUpload } from 'signal-protocol-react-lib';
+import type { PublicKeyUpload, SafetyNumberQrResult } from 'signal-protocol-react-lib';
 import * as api from './api';
 import { DeliveryDeniedError } from './DeliveryDenied';
+import { PROFILE_LIMITS } from './profileLimits';
 import { textOutbox, entries as textEntries, identityTag, type Outcome } from './TextOutbox';
 import { DEVICE_ID, getApiUrl } from './config';
 import * as Local from './LocalStore';
@@ -10,10 +11,13 @@ import * as Store from './StoreKeys';
 import * as Protocol from './PhotoProtocol';
 import * as Reply from './ReplyProtocol';
 import * as Photos from './PhotoApi';
+import { exportHistory, importHistory } from './TransferHistory';
+import { newTransferSecret, openHistory, safetyCode, sealHistory, transferQr, type TransferTarget } from './TransferProtocol';
 import { committed, updateFile, readMedia, writeMedia, matches, wipeChatFiles } from './ChatFiles';
 import { jobs, editJobs, putOut, mediaKey, uploadKey, pack, unpack, scope, type Incoming, type Outgoing, type PhotoView } from './PhotoJobs';
 
-export type { ReplyRef } from './ReplyProtocol';
+export type { ReplyOwner, ReplyRef } from './ReplyProtocol';
+export type { SafetyNumberQrResult } from 'signal-protocol-react-lib';
 
 const ONE_TIME_TARGET = 10;
 // Refill to ONE_TIME_TARGET once the server-side pool drops below this.
@@ -26,13 +30,20 @@ export type Account = { userId: string; username: string };
 
 /** Editable profile details, kept only on this device. The username is not part of it and cannot change. */
 export type Profile = { displayName: string; status: string };
-export const PROFILE_LIMITS = { displayName: 60, status: 140 };
+export { PROFILE_LIMITS };
 
 export type Contact = {
   userId: string;
   name: string;
   username?: string;
+  /** Legacy per-key fingerprint used internally for identity-change pinning. */
   fingerprint?: string;
+  /** Peer's base64 EncodeEC public identity key for computing the symmetric safety number. */
+  remoteIdentityKey?: string;
+  /** Cached symmetric 60-digit (12x5) decimal safety number for this conversation. */
+  safetyNumber?: string;
+  /** Cached privacy-preserving QR URI ("D5:sn:1:...") for this conversation. */
+  safetyNumberQr?: string;
   /** A replacement identity always requires an explicit match before sending. */
   trustRequired?: boolean;
   trustRevision?: number; // invalidates a comparison across a mismatch or another rotation
@@ -51,6 +62,8 @@ type StoredContact = Contact & { sessionOnly?: true; lastInboxId?: number };
 
 export type ChatMessage = {
   id: string;
+  /** Relay-assigned envelope ID (as string), shared between sender and recipient for cross-device references. */
+  wireId?: string;
   text: string;
   isSent: boolean;
   timestamp: number;
@@ -63,8 +76,10 @@ export type ChatMessage = {
   cancelled?: boolean;
   /** System notice instead of a chat message. */
   kind?: 'identity-changed';
-  /** For identity-changed notices: the contact's new safety number. */
+  /** For identity-changed notices: internal peer fingerprint for pinning/deduplication. */
   fingerprint?: string;
+  /** For identity-changed notices: symmetric 60-digit decimal safety number at the time of the change. */
+  safetyNumber?: string;
   failureReason?: 'deliveryDenied' | 'prekeyUnavailable' | 'inboxFull';
   /** A denied prekey lookup allocated neither an envelope nor a ratchet step. */
   prekeyDenied?: boolean;
@@ -93,7 +108,10 @@ const K = {
   archived: (peer: string, i: number) => `sessionold_${peer}_${i}`,
   outbox: 'outbox',
   profile: 'profile',
+  pendingRegistration: 'pendingRegistration',
+  invitation: 'invitation',
   pendingTransfer: 'pendingTransfer',
+  outgoingMove: 'outgoingMove',
   chat: (peer: string) => `chat_${peer}`,
 };
 
@@ -208,21 +226,130 @@ async function createKeys() {
   return keys;
 }
 
-// Saves the keys locally first and only then registers the public half.
-export async function register(username: string): Promise<Account> {
-  if (await erasurePending()) throw new Error('Erasing local account');
-  // These keys replace any half-finished move from an old phone.
-  await Local.write(K.pendingTransfer, null);
-  const keys = await createKeys();
-  const userId = await api.register(username, keys.upload);
-  const account = { userId, username };
-  await Store.saveValue(K.account, JSON.stringify(account));
-  identityCache = keys.identity;
-  accountCache = account;
-  return account;
+type Signup = { username: string; inviteCode: string };
+type PendingRegistration = Signup & { registrationId: string; relay: string; upload: PublicKeyUpload };
+const readRegistration = () => Local.read<PendingRegistration | null>(K.pendingRegistration, null);
+
+export async function getPendingUsername(): Promise<string | undefined> {
+  const pending = await readRegistration();
+  if (!pending) return undefined;
+  if (!await getAccount()) return pending.username;
+  // A crash after saving the UUID must not send a second registration.
+  await Local.write(K.pendingRegistration, null);
 }
 
-const loadContacts = () => Local.read<StoredContact[]>(K.contacts, []);
+export class SignupServerChanged extends Error {}
+
+function submitRegistration(input?: Signup): Promise<Account> {
+  return enqueue(async () => {
+    if (await erasurePending()) throw new Error('Erasing local account');
+    if (await getAccount()) throw new Error('This phone already has an account.');
+    let pending = await readRegistration();
+    if (!pending) {
+      if (!input) throw new Error('No pending registration.');
+      if ((await readTransfer())?.staged) throw new Error('Finish the pending phone move first.');
+      const relay = getApiUrl();
+      await Local.write(K.pendingTransfer, null);
+      const { upload } = await createKeys();
+      pending = { ...input, upload, registrationId: Protocol.newPhotoId(), relay };
+      // LocalStore commits the entire encrypted upload and code before the first POST.
+      await Local.write(K.pendingRegistration, pending);
+    } else if (input && (input.username !== pending.username || input.inviteCode !== pending.inviteCode)) {
+      throw new Error('Finish the pending registration first.');
+    }
+    const identity = await Store.getValue(K.identity);
+    if (!identity) throw new Error('Missing registration identity.');
+    if (pending.relay !== getApiUrl()) throw new SignupServerChanged('Restore the original server in Settings.');
+    const { username, upload, inviteCode, registrationId } = pending;
+    let userId: string;
+    try {
+      userId = await api.register(username, upload, inviteCode, registrationId);
+    } catch (error) {
+      // Only a definite rejection allows different account data on the next attempt.
+      if (error instanceof api.ApiError && (error.status === 400 || error.status === 409)) {
+        await Local.write(K.pendingRegistration, null);
+      }
+      throw error;
+    }
+    const account = { userId, username };
+    await Store.saveValue(K.account, JSON.stringify(account));
+    identityCache = identity;
+    accountCache = account;
+    tokenCache = null;
+    await Local.write(K.pendingRegistration, null);
+    return account;
+  });
+}
+
+export const register = (username: string, inviteCode: string) => submitRegistration({ username, inviteCode });
+export const retryRegistration = () => submitRegistration();
+export const refreshAccess = async () => api.accountAccess(await authToken());
+
+export async function claimInvite(inviteCode: string): Promise<api.AccountAccess> {
+  // A previous claim may have succeeded even if this phone missed the response.
+  const before = await refreshAccess();
+  if (!before.canClaimInvite) return before;
+  try {
+    await api.claimInvite(await authToken(), inviteCode);
+  } catch (error) {
+    if (error instanceof api.ApiError && (error.status === 400 || error.status === 429)) throw error;
+    const current = await refreshAccess();
+    if (!current.canClaimInvite) return current;
+    throw error;
+  }
+  return refreshAccess();
+}
+
+type DeviceInvitation = api.Invitation & { relay: string; owner: string };
+const visibleInvitation = ({ inviteCode, expiresAt }: api.Invitation) => ({ inviteCode, expiresAt });
+
+async function deviceInvitation() {
+  const raw = await Store.getValue(K.invitation);
+  if (!raw) return null;
+  const invite: DeviceInvitation = JSON.parse(raw);
+  if (invite.owner !== await selfId() || invite.relay !== getApiUrl()) return null;
+  if (invite.expiresAt > Date.now()) return invite;
+  await Store.deleteValue(K.invitation);
+  return null;
+}
+
+export function loadInvitation() {
+  return enqueue(async () => {
+    const invite = await deviceInvitation();
+    return invite && visibleInvitation(invite);
+  });
+}
+
+export function createInvitation() {
+  return enqueue(async () => {
+    const owner = await selfId();
+    const token = await authToken();
+    const relay = getApiUrl();
+    const invite = await api.createInvitation(token);
+    try {
+      await Store.saveValue(K.invitation, JSON.stringify({ ...invite, relay, owner } satisfies DeviceInvitation));
+    } catch (error) {
+      if (relay === getApiUrl()) await api.revokeInvitation(token, invite.revocationSecret);
+      throw error;
+    }
+    if (relay !== getApiUrl() || erasingAccount) throw new Error('The active account changed.');
+    return visibleInvitation(invite);
+  });
+}
+
+export function cancelInvitation() {
+  return enqueue(async () => {
+    const token = await authToken();
+    const invite = await deviceInvitation();
+    if (!invite) throw new Error('No current invitation on this device.');
+    await api.revokeInvitation(token, invite.revocationSecret);
+    await Store.deleteValue(K.invitation);
+  });
+}
+
+let contactEdits: Promise<unknown> = Promise.resolve();
+let pendingContactsSnapshot: StoredContact[] | null = null;
+const loadContacts = async () => pendingContactsSnapshot ?? Local.read<StoredContact[]>(K.contacts, []);
 const loadContact = async (peer: string) => (await loadContacts()).find(c => c.userId === peer);
 
 export async function getContacts(): Promise<Contact[]> {
@@ -268,23 +395,35 @@ async function failInterruptedSends(peer: string, self: string, generation: numb
   });
 }
 
-// Publish edits against the latest list without waiting for the ratchet queue.
-// Callers still need the actual write result, especially before changing a pin.
-async function editContact<T extends StoredContact | undefined>(peer: string, edit: (current?: Readonly<StoredContact>) => T) {
+// Serialize contact edits without waiting for the ratchet queue, and keep
+// uncommitted writes invisible to concurrent readers until storage commits.
+function editContact<T extends StoredContact | undefined>(
+  peer: string,
+  edit: (current?: Readonly<StoredContact>) => T,
+): Promise<T> {
   const generation = accountGeneration;
-  await loadContacts();
-  checkAccount(generation);
-  const contacts = Local.peek<StoredContact[]>(K.contacts) ?? [];
-  const index = contacts.findIndex(c => c.userId === peer);
-  const updated = edit(contacts[index]);
-  if (updated) {
-    const next = [...contacts];
-    next[index < 0 ? next.length : index] = updated;
-    const saved = Local.write(K.contacts, next);
-    notify();
-    await saved;
-  }
-  return updated;
+  const run = async (): Promise<T> => {
+    checkAccount(generation);
+    const contacts = await Local.read<StoredContact[]>(K.contacts, []);
+    checkAccount(generation);
+    const index = contacts.findIndex(c => c.userId === peer);
+    const updated = edit(contacts[index]);
+    if (updated) {
+      const next = [...contacts];
+      next[index < 0 ? next.length : index] = updated;
+      pendingContactsSnapshot = contacts;
+      try {
+        await Local.write(K.contacts, next);
+      } finally {
+        pendingContactsSnapshot = null;
+      }
+      notify();
+    }
+    return updated;
+  };
+  const nextEdit = contactEdits.then(run, run);
+  contactEdits = nextEdit.catch(() => undefined);
+  return nextEdit;
 }
 
 export async function markRead(peer: string) {
@@ -313,10 +452,46 @@ export async function startChat(username: string): Promise<Contact> {
 // A profile can be closed and reopened before its PUT/DELETE completes. Order
 // same-sender reads after that edit; unrelated contacts and ratchets need not wait.
 const grantWrites = new Map<string, Promise<void>>();
+const autoGrantedPeers = new Set<string>();
+const autoGrantPending = new Set<string>();
+const grantEpoch = new Map<string, number>();
+
+const bumpGrantEpoch = (peer: string) => grantEpoch.set(peer, (grantEpoch.get(peer) ?? 0) + 1);
+function clearAutoGrant(peer: string) {
+  for (const entry of autoGrantedPeers) {
+    if (entry.endsWith(`\0${peer}`)) autoGrantedPeers.delete(entry);
+  }
+}
+
+function autoGrantReply(peer: string, generation: number) {
+  if (typeof api.getInboxProtection !== 'function' || typeof api.setDeliveryGrant !== 'function') return;
+  const epoch = grantEpoch.get(peer) ?? 0;
+  void (async () => {
+    checkAccount(generation);
+    const account = await getAccount();
+    if (!account) return;
+    const key = `${account.userId}\0${getApiUrl()}\0${peer}`;
+    if (autoGrantedPeers.has(key) || autoGrantPending.has(key)) return;
+    autoGrantPending.add(key);
+    try {
+      const protectedInbox = await getInboxProtection();
+      checkAccount(generation);
+      if (!protectedInbox || (grantEpoch.get(peer) ?? 0) !== epoch) return;
+      await setDeliveryGrant(peer, true);
+      checkAccount(generation);
+      if ((grantEpoch.get(peer) ?? 0) === epoch) autoGrantedPeers.add(key);
+    } finally {
+      autoGrantPending.delete(key);
+    }
+  })().catch(() => undefined);
+}
+
 export async function getDeliveryGrant(senderId: string): Promise<boolean> {
   const writing = grantWrites.get(senderId);
   if (writing) await writing.catch(() => undefined);
-  return api.getDeliveryGrant(await authToken(), senderId);
+  const allowed = await api.getDeliveryGrant(await authToken(), senderId);
+  if (!allowed) clearAutoGrant(senderId);
+  return allowed;
 }
 
 function orderGrantWrite(senderId: string, save: () => Promise<void>): Promise<void> {
@@ -328,18 +503,52 @@ function orderGrantWrite(senderId: string, save: () => Promise<void>): Promise<v
   return write.finally(() => { if (grantWrites.get(senderId) === write) grantWrites.delete(senderId); });
 }
 
-export const setDeliveryGrant = (senderId: string, allowed: boolean) =>
-  orderGrantWrite(senderId, async () => api.setDeliveryGrant(await authToken(), senderId, allowed));
+export const setDeliveryGrant = (senderId: string, allowed: boolean) => {
+  if (!allowed) {
+    bumpGrantEpoch(senderId);
+    clearAutoGrant(senderId);
+  }
+  return orderGrantWrite(senderId, async () => {
+    await api.setDeliveryGrant(await authToken(), senderId, allowed);
+    if (!allowed) clearAutoGrant(senderId);
+  });
+};
 export const acceptDeliveryRequest = (senderId: string, requestId: string) =>
   orderGrantWrite(senderId, async () => api.acceptDeliveryRequest(await authToken(), senderId, requestId));
-export const blockDeliveryRequest = (senderId: string) =>
-  orderGrantWrite(senderId, async () => api.blockDeliveryRequest(await authToken(), senderId));
-export const declineDeliveryRequest = (senderId: string) =>
-  orderGrantWrite(senderId, async () => api.declineDeliveryRequest(await authToken(), senderId));
+export const blockDeliveryRequest = (senderId: string) => {
+  bumpGrantEpoch(senderId);
+  clearAutoGrant(senderId);
+  return orderGrantWrite(senderId, async () => {
+    await api.blockDeliveryRequest(await authToken(), senderId);
+    clearAutoGrant(senderId);
+  });
+};
+export const declineDeliveryRequest = (senderId: string) => {
+  bumpGrantEpoch(senderId);
+  clearAutoGrant(senderId);
+  return orderGrantWrite(senderId, async () => {
+    await api.declineDeliveryRequest(await authToken(), senderId);
+    clearAutoGrant(senderId);
+  });
+};
+export const unblockContact = (senderId: string) => {
+  bumpGrantEpoch(senderId);
+  clearAutoGrant(senderId);
+  return orderGrantWrite(senderId, async () => {
+    await api.unblockContact(await authToken(), senderId);
+    clearAutoGrant(senderId);
+  });
+};
 export const requestDelivery = async (recipientId: string) => api.requestDelivery(await authToken(), recipientId);
 export const getDeliveryRequests = async () => {
   await Promise.allSettled([...grantWrites.values()]); // Reopening Settings during a decision must not show the old list.
   return api.getDeliveryRequests(await authToken());
+};
+export const getBlockedContacts = async () => {
+  const generation = accountGeneration;
+  await Promise.allSettled([...grantWrites.values()]); // Reopening Settings or a chat during a block/unblock must not show stale state.
+  checkAccount(generation);
+  return api.getBlockedContacts(await authToken());
 };
 
 let enablingProtection: Promise<void> | undefined;
@@ -460,10 +669,18 @@ async function forgetPeerSessions(peer: string) {
 
 // Persist the barrier first: recovery must stop queued sends even if cancellation is interrupted.
 async function pauseDelivery(peer: string, rejectedFingerprint?: string, definitelyRejectedId?: string) {
-  await editContact(peer, current => ({
-    ...visibleContact(peer, current), trustRequired: true, trustRevision: (current?.trustRevision ?? 0) + 1,
-    verifiedFingerprint: undefined, rejectedFingerprint: rejectedFingerprint ?? current?.rejectedFingerprint,
-  }));
+  await editContact(peer, current => {
+    const nextRejected = rejectedFingerprint ?? current?.rejectedFingerprint;
+    const hideCurrentCode = !!nextRejected && current?.fingerprint === nextRejected;
+    return {
+      ...visibleContact(peer, current),
+      trustRequired: true,
+      trustRevision: (current?.trustRevision ?? 0) + 1,
+      verifiedFingerprint: undefined,
+      rejectedFingerprint: nextRejected,
+      ...(hideCurrentCode ? { safetyNumber: undefined, safetyNumberQr: undefined } : {}),
+    };
+  });
   const self = await selfId();
   await texts.invalidate(self, peer, definitelyRejectedId);
   await cancelPhotos(self, peer);
@@ -474,40 +691,97 @@ async function retireIdentity(peer: string, fingerprint: string | undefined, def
   await forgetPeerSessions(peer);
 }
 
-// Complete invalidation before publishing the new fingerprint. The inbox journal
-// may replay after any write, including between the notice and contact commit.
-async function recordIdentity(peer: string, fingerprint: string, username?: string | null, previous?: string) {
-  const known = (await loadContact(peer))?.fingerprint ?? previous;
-  if (known && known !== fingerprint) await retireIdentity(peer, known);
-  return publishIdentity(peer, known, fingerprint, username);
+async function computeSymmetricSafety(peer: string, remoteIdentityKey?: string) {
+  if (!remoteIdentityKey) return undefined;
+  try {
+    const [localId, identity] = await Promise.all([selfId(), getIdentity()]);
+    const [safetyNumber, safetyNumberQr] = await Promise.all([
+      call('safetyNumber', { identity, localId, remoteId: peer, remoteIdentityKey }),
+      call('safetyNumberQr', { identity, localId, remoteId: peer, remoteIdentityKey }),
+    ]);
+    return { safetyNumber, safetyNumberQr };
+  } catch {
+    return undefined;
+  }
 }
 
-async function publishIdentity(peer: string, known: string | undefined, fingerprint: string, username?: string | null) {
-  if (known === fingerprint) return false;
+// Complete invalidation before publishing the new fingerprint. The inbox journal
+// may replay after any write, including between the notice and contact commit.
+async function recordIdentity(
+  peer: string,
+  fingerprint: string,
+  username?: string | null,
+  previous?: string,
+  remoteIdentityKey?: string,
+) {
+  const known = (await loadContact(peer))?.fingerprint ?? previous;
+  if (known && known !== fingerprint) await retireIdentity(peer, known);
+  return publishIdentity(peer, known, fingerprint, username, remoteIdentityKey);
+}
+
+async function publishIdentity(
+  peer: string,
+  known: string | undefined,
+  fingerprint: string,
+  username?: string | null,
+  remoteIdentityKey?: string,
+) {
+  if (known === fingerprint) {
+    if (remoteIdentityKey) {
+      const current = await loadContact(peer);
+      if (current && !current.remoteIdentityKey) {
+        const symmetric = await computeSymmetricSafety(peer, remoteIdentityKey);
+        await upsertContact(peer, { remoteIdentityKey, ...(symmetric ?? {}) });
+      }
+    }
+    return false;
+  }
+  const symmetric = await computeSymmetricSafety(peer, remoteIdentityKey);
   if (!known) {
-    await upsertContact(peer, { fingerprint, ...(username && { username }) });
+    await upsertContact(peer, {
+      fingerprint,
+      ...(remoteIdentityKey && { remoteIdentityKey }),
+      ...(symmetric ?? {}),
+      ...(username && { username }),
+    });
     return false;
   }
   const now = Date.now();
   await editMessages(peer, messages => {
     const latest = messages.findLast(m => m.kind === 'identity-changed');
-    if (latest?.fingerprint !== fingerprint) messages.push({ id: newId(), kind: 'identity-changed', text: '',
-      isSent: false, timestamp: now, fingerprint });
+    if (latest?.fingerprint !== fingerprint) {
+      messages.push({
+        id: newId(),
+        kind: 'identity-changed',
+        text: '',
+        isSent: false,
+        timestamp: now,
+        fingerprint,
+        ...(symmetric ? { safetyNumber: symmetric.safetyNumber } : {}),
+      });
+    }
   });
-  await upsertContact(peer, { fingerprint, identityChangedAt: now, rejectedFingerprint: undefined });
+  await upsertContact(peer, {
+    fingerprint,
+    remoteIdentityKey,
+    safetyNumber: symmetric?.safetyNumber,
+    safetyNumberQr: symmetric?.safetyNumberQr,
+    identityChangedAt: now,
+    rejectedFingerprint: undefined,
+  });
   return true;
 }
 
-async function lookupFingerprint(peer: string) {
+async function lookupPeerIdentity(peer: string) {
   const { identityKey } = await api.fetchBundle(await authToken(), peer, DEVICE_ID);
-  return (await call('bundlePeer', { identityKey })).fingerprint;
+  return call('bundlePeer', { identityKey });
 }
 
 // This lookup is optional: the persistent hold stays visible and comparison
 // fetches the code again if offline. Failures saving the new pin must propagate.
 async function refreshRetiredIdentity(peer: string, known: string | undefined) {
-  const fingerprint = await lookupFingerprint(peer).catch(() => undefined);
-  if (fingerprint) await publishIdentity(peer, known, fingerprint);
+  const peerId = await lookupPeerIdentity(peer).catch(() => undefined);
+  if (peerId) await publishIdentity(peer, known, peerId.fingerprint, undefined, peerId.remoteIdentityKey);
 }
 
 async function rejectIdentity(peer: string, definitelyRejectedId?: string) {
@@ -516,28 +790,118 @@ async function rejectIdentity(peer: string, definitelyRejectedId?: string) {
   await refreshRetiredIdentity(peer, known);
 }
 
-export type IdentityComparison = { peer: string; fingerprint: string; ownFingerprint: string; revision: number; heldIds: string[] };
+export type IdentityComparison = {
+  peer: string;
+  fingerprint: string;
+  safetyNumber: string;
+  qrPayload: string;
+  revision: number;
+  heldIds: string[];
+};
+
+async function sessionRemoteKey(peer: string, expectedFingerprint: string): Promise<string | undefined> {
+  const session = await loadSession(peer);
+  if (!session) return undefined;
+  const sp = await call('sessionPeer', { session });
+  return sp.fingerprint === expectedFingerprint && sp.remoteIdentityKey ? sp.remoteIdentityKey : undefined;
+}
+
+async function resolvePeerIdentity(peer: string, contact: StoredContact) {
+  if (!contact.fingerprint || contact.rejectedFingerprint) {
+    return lookupPeerIdentity(peer);
+  }
+  if (contact.remoteIdentityKey) {
+    return { fingerprint: contact.fingerprint, remoteIdentityKey: contact.remoteIdentityKey };
+  }
+  const fromSession = await sessionRemoteKey(peer, contact.fingerprint);
+  if (fromSession) {
+    return { fingerprint: contact.fingerprint, remoteIdentityKey: fromSession };
+  }
+  return lookupPeerIdentity(peer);
+}
 
 /** Never infer trust from a lookup, a displayed code, or the receipt of an INITIAL. */
 export function compareIdentity(peer: string): Promise<IdentityComparison> {
   return exclusive(async () => {
     const contact = await loadContact(peer);
     if (!contact) throw new Error('Contact not found.');
-    const fingerprint = !contact.fingerprint || contact.rejectedFingerprint ? await lookupFingerprint(peer) : contact.fingerprint;
+    const { fingerprint, remoteIdentityKey } = await resolvePeerIdentity(peer, contact);
     if (fingerprint === contact.rejectedFingerprint) throw new Error('Replacement security code unavailable.');
-    if (fingerprint !== contact.fingerprint) await recordIdentity(peer, fingerprint);
+    if (fingerprint !== contact.fingerprint) {
+      await recordIdentity(peer, fingerprint, undefined, undefined, remoteIdentityKey);
+    }
+    const [localId, identity] = await Promise.all([selfId(), getIdentity()]);
+    const [safetyNumber, qrPayload] = await Promise.all([
+      call('safetyNumber', { identity, localId, remoteId: peer, remoteIdentityKey }),
+      call('safetyNumberQr', { identity, localId, remoteId: peer, remoteIdentityKey }),
+    ]);
+    const latest = await loadContact(peer);
+    if (
+      latest &&
+      (latest.remoteIdentityKey !== remoteIdentityKey ||
+        latest.safetyNumber !== safetyNumber ||
+        latest.safetyNumberQr !== qrPayload)
+    ) {
+      await upsertContact(peer, { remoteIdentityKey, safetyNumber, safetyNumberQr: qrPayload });
+    }
     const current = await loadContact(peer);
-    return { peer, fingerprint, revision: current?.trustRevision ?? 0, ownFingerprint: await getOwnSafetyNumber(),
-      heldIds: (await getMessages(peer)).filter(m => m.held).map(m => m.id) };
+    return {
+      peer,
+      fingerprint,
+      safetyNumber,
+      qrPayload,
+      revision: current?.trustRevision ?? 0,
+      heldIds: (await getMessages(peer)).filter(m => m.held).map(m => m.id),
+    };
   });
 }
 
-async function checkComparison({ peer, fingerprint, ownFingerprint, revision }: IdentityComparison) {
+async function checkComparison({ peer, fingerprint, safetyNumber, qrPayload, revision }: IdentityComparison) {
   const contact = await loadContact(peer);
-  if (!fingerprint || fingerprint !== contact?.fingerprint || fingerprint === contact.rejectedFingerprint ||
-      revision !== (contact.trustRevision ?? 0) || ownFingerprint !== await getOwnSafetyNumber()) {
+  if (
+    !fingerprint ||
+    !safetyNumber ||
+    !qrPayload ||
+    fingerprint !== contact?.fingerprint ||
+    fingerprint === contact.rejectedFingerprint ||
+    revision !== (contact.trustRevision ?? 0)
+  ) {
     throw new Error('The security code changed. Compare again.');
   }
+  const remoteIdentityKey = contact.remoteIdentityKey ?? await sessionRemoteKey(peer, fingerprint);
+  if (!remoteIdentityKey) {
+    throw new Error('The security code changed. Compare again.');
+  }
+  const [localId, identity] = await Promise.all([selfId(), getIdentity()]);
+  const [currentSafetyNumber, currentQrPayload] = await Promise.all([
+    call('safetyNumber', { identity, localId, remoteId: peer, remoteIdentityKey }),
+    call('safetyNumberQr', { identity, localId, remoteId: peer, remoteIdentityKey }),
+  ]);
+  if (safetyNumber !== currentSafetyNumber || qrPayload !== currentQrPayload) {
+    throw new Error('The security code changed. Compare again.');
+  }
+  return { localId, identity, remoteIdentityKey };
+}
+
+/** Verifies a scanned bidirectional safety number QR payload against the currently reviewed snapshot. */
+export function verifySafetyNumberQr(
+  peer: string,
+  scannedQr: string,
+  review: IdentityComparison,
+): Promise<SafetyNumberQrResult> {
+  return exclusive(async () => {
+    if (review.peer !== peer) {
+      throw new Error('The security code changed. Compare again.');
+    }
+    const { localId, identity, remoteIdentityKey } = await checkComparison(review);
+    return call('verifySafetyNumberQr', {
+      scanned: scannedQr,
+      identity,
+      localId,
+      remoteId: peer,
+      remoteIdentityKey,
+    });
+  });
 }
 
 export function confirmIdentity(review: IdentityComparison) {
@@ -557,6 +921,19 @@ export function confirmIdentity(review: IdentityComparison) {
       if ((await chatRow(peer, message.id))?.held) return;
     }
     await upsertContact(peer, { verifiedFingerprint: fingerprint, trustRequired: false, rejectedFingerprint: undefined });
+  });
+}
+
+/** Clears the local verified mark without setting a mismatch send-block. Nothing here touches the network. */
+export function clearIdentityVerification(review: IdentityComparison) {
+  return exclusive(async () => {
+    const { peer } = review;
+    await checkComparison(review);
+    await editContact(peer, current => current && ({
+      ...current,
+      verifiedFingerprint: undefined,
+      trustRevision: (current.trustRevision ?? 0) + 1,
+    }));
   });
 }
 
@@ -585,13 +962,29 @@ export function cancelHeldTexts(peer: string, heldIds: string[]) {
 
 const newId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
+function sanitizeReply(
+  replyTo: Reply.ReplyRef,
+  ownUsername?: string | null,
+  peerUsername?: string | null,
+): Reply.ReplyRef {
+  if (!replyTo.owner) return replyTo;
+  return {
+    ...replyTo,
+    author: Reply.formatReplyFallbackAuthor(replyTo.owner === 'self' ? ownUsername : peerUsername),
+  };
+}
+
 // Shows the message immediately, then encrypts and sends it in the background.
 // The first message to a peer runs the PQXDH handshake against its prekey bundle.
 export async function sendText(peer: string, text: string, replyTo?: Reply.ReplyRef): Promise<void> {
   const generation = accountGeneration;
-  if (!await getAccount()) throw new Error('Not registered');
+  const account = await getAccount();
+  if (!account) throw new Error('Not registered');
   checkAccount(generation);
-  const entry: ChatMessage = { id: Protocol.newPhotoId(), text, replyTo, isSent: true, timestamp: Date.now(), pending: true };
+  const contact = replyTo?.owner ? await loadContact(peer) : undefined;
+  checkAccount(generation);
+  const safeReply = replyTo ? sanitizeReply(replyTo, account.username, contact?.username) : undefined;
+  const entry: ChatMessage = { id: Protocol.newPhotoId(), text, replyTo: safeReply, isSent: true, timestamp: Date.now(), pending: true };
   sending.add(entry.id);
   try {
     // A durable visible bubble precedes the journal. A crash in that gap never
@@ -644,10 +1037,14 @@ const texts = textOutbox({
   },
   install: saveSession,
   changed: rejectIdentity,
-  show: async (peer, id, outcome) => {
+  show: async (peer, id, outcome, wireId) => {
     if (outcome === 'held') return showText(peer, id, { held: true });
     if (outcome === 'retryable') return showText(peer, id, { failed: true });
-    if (outcome === 'sent') return showText(peer, id, {});
+    if (outcome === 'sent') {
+      await showText(peer, id, wireId ? { wireId } : {});
+      autoGrantReply(peer, accountGeneration);
+      return;
+    }
     if (outcome === 'not sent' || outcome === 'delivery uncertain') return showText(peer, id, { textOutcome: outcome });
 
     // Recovery revisits these manual retries on every poll. Don't rewrite an unchanged chat.
@@ -727,9 +1124,9 @@ export function deleteChat(peer: string): Promise<void> {
     // Keep only what the retained ratchet and eventual account erasure need.
     await editContact(peer, current => {
       if (!current) return;
-      const { fingerprint, rejectedFingerprint, trustRequired, trustRevision } = current;
+      const { fingerprint, remoteIdentityKey, rejectedFingerprint, trustRequired, trustRevision } = current;
       return { userId: peer, sessionOnly: true, name: '', lastMessage: '', updatedAt: 0, unread: 0,
-        fingerprint, rejectedFingerprint, trustRequired, trustRevision: (trustRevision ?? 0) + 1 };
+        fingerprint, remoteIdentityKey, rejectedFingerprint, trustRequired, trustRevision: (trustRevision ?? 0) + 1 };
     });
   });
 }
@@ -742,7 +1139,26 @@ async function stageText(peer: string, entry: ChatMessage, matchedFingerprint?: 
   const relay = getApiUrl();
   const sender = identityTag(await getIdentity());
   const existing = await loadSession(peer);
-  const wire = entry.replyTo ? Reply.encodeReply(entry.text, entry.replyTo) : Reply.escapeReplyText(entry.text);
+  let replyForWire = entry.replyTo;
+  if (replyForWire) {
+    const resolvedId = replyForWire.id
+      ? ((await chatRows(peer)).find((m) => m.id === replyForWire!.id)?.wireId ?? replyForWire.id)
+      : undefined;
+    const account = await getAccount();
+    replyForWire = sanitizeReply(
+      resolvedId ? { ...replyForWire, id: resolvedId } : replyForWire,
+      account?.username,
+      contact?.username,
+    );
+    if (replyForWire.id !== entry.replyTo?.id || replyForWire.author !== entry.replyTo?.author) {
+      const updatedReply = replyForWire;
+      await editMessages(peer, (messages) => {
+        const i = messages.findIndex((m) => m.id === entry.id);
+        if (i >= 0) messages[i] = { ...messages[i], replyTo: updatedReply };
+      });
+    }
+  }
+  const wire = replyForWire ? Reply.encodeReply(entry.text, replyForWire) : Reply.escapeReplyText(entry.text);
   const text = Protocol.escapePhotoText(wire);
   let out;
   try {
@@ -754,9 +1170,9 @@ async function stageText(peer: string, entry: ChatMessage, matchedFingerprint?: 
       await hold();
       return refreshRetiredIdentity(peer, contact.fingerprint);
     }
-    if (await recordIdentity(peer, out.fingerprint)) return hold();
+    if (await recordIdentity(peer, out.fingerprint, undefined, undefined, out.remoteIdentityKey)) return hold();
   } catch (error) {
-    if (!existing && error instanceof api.ApiError && error.status === 403) {
+    if (!existing && error instanceof api.ApiError && error.status === 403 && error.code !== 'ACCOUNT_INACTIVE') {
       await showText(peer, entry.id, { prekeyDenied: true, failed: true, failureReason: 'deliveryDenied' });
       throw new DeliveryDeniedError();
     }
@@ -911,7 +1327,7 @@ async function advanceOutgoing(self: string, token: string, job: Outgoing, recip
     recipient ??= await photoRecipient(token, peer);
     if (recipient.remoteIdentityKey !== job.recipientIdentityKey) {
       await cancelPhotos(self, peer);
-      await recordIdentity(peer, recipient.fingerprint);
+      await recordIdentity(peer, recipient.fingerprint, undefined, undefined, recipient.remoteIdentityKey);
       throw new Error('Photo recipient changed');
     }
   }
@@ -946,6 +1362,7 @@ async function advanceOutgoing(self: string, token: string, job: Outgoing, recip
     await photoView(peer, id, { state: 'queued', transfer, expiresAt: job.descriptor.expiresAt });
     await putOut(self, { ...job, phase: 'status', envelope: undefined });
     defer(transfer);
+    autoGrantReply(peer, accountGeneration);
     return;
   }
   if (job.phase === 'status' || job.phase === 'expired') {
@@ -964,6 +1381,7 @@ async function advanceOutgoing(self: string, token: string, job: Outgoing, recip
 async function driveOutgoing(self: string, token: string, job: Outgoing, recipient?: PhotoRecipient, resume = false) {
   try { await advanceOutgoing(self, token, job, recipient, resume); }
   catch (error) {
+    if (api.hasCode(error, 'ACCOUNT_INACTIVE')) throw error;
     if (api.hasCode(error, api.IDENTITY_CHANGED)) {
       await rejectIdentity(job.peer);
       throw new Error('Photo recipient changed');
@@ -994,10 +1412,10 @@ async function driveOutgoing(self: string, token: string, job: Outgoing, recipie
 async function stagePhoto(self: string, peer: string, id: string, jpeg: string, previous?: Outgoing) {
   const token = await authToken();
   const identity = await photoRecipient(token, peer).catch(error => {
-    if (error instanceof api.ApiError && error.status === 403) throw new DeliveryDeniedError();
+    if (error instanceof api.ApiError && error.status === 403 && error.code !== 'ACCOUNT_INACTIVE') throw new DeliveryDeniedError();
     throw error;
   });
-  const changed = await recordIdentity(peer, identity.fingerprint);
+  const changed = await recordIdentity(peer, identity.fingerprint, undefined, undefined, identity.remoteIdentityKey);
   if (changed || (await loadContact(peer))?.trustRequired ||
       (previous && previous.recipientIdentityKey !== identity.remoteIdentityKey)) {
     throw new Error('Recipient changed. Choose the photo again.');
@@ -1071,7 +1489,7 @@ export function retryPhoto(peer: string, id: string): Promise<void> {
 }
 
 type Received = {
-  session: string; text: string; fingerprint: string; usedOneTimePreKeyId?: number; usedOneTimeKemPreKeyId?: number;
+  session: string; text: string; fingerprint: string; remoteIdentityKey?: string; usedOneTimePreKeyId?: number; usedOneTimeKemPreKeyId?: number;
   secondary?: boolean; archive?: string; archived?: string[]; previousFingerprint?: string;
 };
 
@@ -1143,7 +1561,7 @@ const writeJournal = (self: string, record: InboxRecord | null) =>
 // bubble, media job, contact, dedupe marker and new private state are all durable.
 async function finishReceive(self: string, record: InboxRecord) {
   const { peer, result, descriptor, localId, envelopeId, timestamp, duplicate } = record;
-  const changed = await recordIdentity(peer, result.fingerprint, record.username, result.previousFingerprint);
+  const changed = await recordIdentity(peer, result.fingerprint, record.username, result.previousFingerprint, result.remoteIdentityKey);
   if (!changed && result.archived) await saveArchived(peer, result.archived);
   if (result.archive) await Store.saveValue(K.crossed(peer), result.archive);
   if (result.secondary) await Store.saveValue(K.crossed(peer), result.session);
@@ -1166,9 +1584,10 @@ async function finishReceive(self: string, record: InboxRecord) {
   }
   const prior = (await getMessages(peer)).find(m => m.id === localId)?.photo;
   const stale = descriptor && prior?.expiresAt && prior.expiresAt > descriptor.expiresAt;
+  const wireId = !descriptor && Number.isSafeInteger(envelopeId) && envelopeId > 0 ? String(envelopeId) : undefined;
   await editMessages(peer, msgs => {
     const i = msgs.findIndex(m => m.id === localId);
-    if (i < 0) msgs.push({ id: localId, isSent: false, timestamp, text, ...(replyTo && { replyTo }), ...(photo && { photo }) });
+    if (i < 0) msgs.push({ id: localId, ...(wireId && { wireId }), isSent: false, timestamp, text, ...(replyTo && { replyTo }), ...(photo && { photo }) });
     else if (!stale && photo && msgs[i].photo?.state !== 'delivered') msgs[i] = { ...msgs[i], photo };
   });
   if (descriptor) {
@@ -1330,7 +1749,7 @@ export async function pollMessages(): Promise<number> {
         // Never prepare another envelope while this session update is in doubt.
         // Non-ratchet failures remain independently retryable.
         const remaining = await jobs(self);
-        if (remaining.out.some(j => j.phase === 'commit')) throw error;
+        if (api.hasCode(error, 'ACCOUNT_INACTIVE') || remaining.out.some(j => j.phase === 'commit')) throw error;
         // Cancellation itself may have failed partway. Don't run sibling
         // jobs or superseded POSTs before re-entering the recovery barrier.
         const unfinished = remaining.out.some(j => j.peer === job.peer) ||
@@ -1345,6 +1764,7 @@ export async function pollMessages(): Promise<number> {
         await editJobs(self, old => ({ ...old, pendingPosts: old.pendingPosts.filter(p => p.transfer !== post.transfer) }));
         nextCheck.delete(post.transfer);
       } catch (error) {
+        if (api.hasCode(error, 'ACCOUNT_INACTIVE')) throw error;
         if (api.hasCode(error, api.IDENTITY_CHANGED)) await rejectIdentity(post.envelope.recipientUserId);
         else if (error instanceof api.ApiError && error.status === 403) {
           // The logical photo has already been superseded. Don't replay this old
@@ -1403,29 +1823,25 @@ async function replenish(): Promise<void> {
   await api.uploadOneTimes(token, keys.upload);
 }
 // --- moving the account to a new phone ---------------------------------------------------------
-// New phone: generates keys and shows its public identity key as a QR code, then polls
-// /account/transfer/complete. Old phone: scans the code, locks the account, fetches the last
-// messages, signs the approval with its identity key and waits until the new phone took over.
+export { parseTransferQr, type TransferTarget } from './TransferProtocol';
 
-const TRANSFER_QR_PREFIX = 'd5-transfer:1:';
-const TRANSFER_CONTEXT = 'D5-ACCOUNT-TRANSFER-v1';
+type StagedTransfer = { account: Account; transferId: string; receipt?: string };
+type PendingTransfer = {
+  identity: string; upload: PublicKeyUpload; secret: string; relay: string; staged?: StagedTransfer;
+};
+const readTransfer = () => Local.read<PendingTransfer | null>(K.pendingTransfer, null);
 
-type PendingTransfer = { identity: string; upload: PublicKeyUpload };
+/** Resume receipt checks even if the app was closed after uploading the archive. */
+export async function pendingPhoneMove(): Promise<'receiving' | TransferApproval | undefined> {
+  const account = await getAccount();
+  if (!account) return (await readTransfer())?.staged ? 'receiving' : undefined;
+  const move = await Local.read<(TransferApproval & { relay: string; userId: string }) | null>(K.outgoingMove, null);
+  if (move && move.relay === getApiUrl() && move.userId === account.userId &&
+      Date.now() < move.expiresAt + 24 * 60 * 60_000) return move;
+}
 
 /** What the new phone shows: the QR payload and a safety code to compare on both screens. */
 export type TransferOffer = { qr: string; identityKey: string; safetyCode: string };
-
-/** First four fingerprint groups: easy to compare by eye, enough to catch a wrong scan. */
-const safetyCodeOf = async (identityKey: string) =>
-  (await call('bundlePeer', { identityKey })).fingerprint.split(' ').slice(0, 4).join(' ');
-
-/** Returns the new phone's identity key from a scanned QR code, or null if it isn't one of ours. */
-export function parseTransferQr(data: string): string | null {
-  if (!data.startsWith(TRANSFER_QR_PREFIX)) return null;
-  const key = data.slice(TRANSFER_QR_PREFIX.length);
-  // EncodeEC: 33 bytes (0x05 prefix) in canonical base64, i.e. 44 characters without padding.
-  return /^B[A-Za-z0-9+/]{43}$/.test(key) ? key : null;
-}
 
 /** This phone's safety number. Contacts see the same number for us, e.g. after a phone switch. */
 export async function getOwnSafetyNumber(): Promise<string> {
@@ -1433,36 +1849,95 @@ export async function getOwnSafetyNumber(): Promise<string> {
 }
 
 /** Old phone: validates a scanned key and computes the safety code to compare with the new phone. */
-export async function describeTransferKey(identityKey: string): Promise<{ safetyCode: string }> {
-  return { safetyCode: await safetyCodeOf(identityKey) };
+export async function describeTransferKey(target: TransferTarget): Promise<{ safetyCode: string }> {
+  await call('bundlePeer', { identityKey: target.identityKey });
+  return { safetyCode: safetyCode(target) };
 }
 
 /** New phone: creates (or resumes) the keys it will take the account over with. */
-export async function startReceivingTransfer(): Promise<TransferOffer> {
-  if (await erasurePending() || await getAccount()) throw new Error('This phone already has an account.');
-  let pending = await Local.read<PendingTransfer | null>(K.pendingTransfer, null);
-  if (!pending) {
-    const keys = await createKeys();
-    pending = { identity: keys.identity, upload: keys.upload };
-    await Local.write(K.pendingTransfer, pending);
-  }
-  const identityKey = pending.upload.identityKey;
-  return { qr: TRANSFER_QR_PREFIX + identityKey, identityKey, safetyCode: await safetyCodeOf(identityKey) };
+export function startReceivingTransfer(): Promise<TransferOffer> {
+  // Transfer and signup must not write two different identities to the same phone.
+  return enqueue(prepareReceivingTransfer);
 }
 
-/** New phone: takes over the account once the old phone approved it; null while still waiting. */
-export async function completeReceivingTransfer(): Promise<Account | null> {
-  if (await erasurePending()) throw new Error('Erasing local account');
-  const pending = await Local.read<PendingTransfer | null>(K.pendingTransfer, null);
-  if (!pending) throw new Error('No transfer in progress.');
-  let moved: { userId: string; username: string };
-  try {
-    moved = await api.completeTransfer(pending.upload);
-  } catch (e) {
-    if (e instanceof api.ApiError && e.status === 404) return null;
-    throw e;
+async function prepareReceivingTransfer(): Promise<TransferOffer> {
+  if (await erasurePending() || await getAccount()) throw new Error('This phone already has an account.');
+  if (await readRegistration()) throw new Error('Finish the pending registration first.');
+  let pending = await readTransfer();
+  if (!pending?.secret) {
+    const keys = await createKeys();
+    pending = { identity: keys.identity, upload: keys.upload, secret: newTransferSecret(), relay: getApiUrl() };
+    await Local.write(K.pendingTransfer, pending);
   }
-  const account = { userId: moved.userId, username: moved.username };
+  if (pending.relay !== getApiUrl()) throw new Error('Restore the original server in Settings.');
+  const target = { identityKey: pending.upload.identityKey, secret: pending.secret };
+  return { qr: transferQr(target), identityKey: target.identityKey, safetyCode: safetyCode(target) };
+}
+
+export class TransferRestoreError extends Error {}
+
+export function completeReceivingTransfer(onRestore?: () => void): Promise<Account | null> {
+  return enqueue(() => finishReceivingTransfer(onRestore));
+}
+
+async function finishReceivingTransfer(onRestore?: () => void): Promise<Account | null> {
+  if (await erasurePending()) throw new Error('Erasing local account');
+  const pending = await readTransfer();
+  if (!pending?.secret || pending.relay !== getApiUrl()) throw new Error('No transfer on this server.');
+  if (await Store.getValue(K.identity) !== pending.identity) throw new TransferRestoreError('Missing local transfer keys.');
+  let staged = pending.staged;
+  if (!staged?.receipt) {
+    let archive: Awaited<ReturnType<typeof api.transferHistory>>;
+    try {
+      archive = await api.transferHistory(pending.upload.identityKey);
+    } catch (e) {
+      if (!(e instanceof api.ApiError && e.status === 404)) throw e;
+      if (!staged) return null;
+      throw new TransferRestoreError('This move ended. Cancel and start a new move on both phones.');
+    }
+    onRestore?.();
+    const { userId, username, transferId } = archive;
+    if (staged && staged.transferId !== transferId) {
+      throw new TransferRestoreError('Cancel the previous move before starting another.');
+    }
+    try {
+      const { history, receipt } = openHistory({ identityKey: pending.upload.identityKey, secret: pending.secret }, archive);
+      staged = { account: { userId, username }, transferId };
+      // Block signup before the first file write. Only release the proof after all files commit.
+      await Local.write(K.pendingTransfer, { ...pending, staged });
+      await importHistory(userId, history);
+      staged = { ...staged, receipt };
+      await Local.write(K.pendingTransfer, { ...pending, staged });
+    } catch (cause) {
+      throw new TransferRestoreError('Could not verify or save your chats. Check free space and retry.', { cause });
+    }
+  } else {
+    onRestore?.();
+  }
+  const { account, transferId, receipt } = staged;
+  if (!receipt) throw new Error('Missing chat transfer receipt.');
+  try {
+    const moved = await api.completeTransfer(pending.upload, transferId, receipt);
+    if (moved?.userId !== account.userId || moved.username !== account.username) {
+      throw new Error('Unexpected account transfer response.');
+    }
+  } catch (e) {
+    if (!(e instanceof api.ApiError && e.status === 404)) throw e;
+    // Completion may have committed before a timeout or process death. Never infer success
+    // from the missing archive, and never discard the new identity on an ambiguous response.
+    const confirmed = await api.transferReceipt(transferId);
+    if (confirmed !== null && confirmed !== receipt) throw new TransferRestoreError('The move could not be verified.');
+    if (!confirmed) {
+      const token = await call('authToken', { identity: pending.identity, userId: account.userId, ttlSeconds: TOKEN_TTL_SECONDS });
+      try {
+        await api.accountAccess(token);
+      } catch (error) {
+        if (!(error instanceof api.ApiError && (error.status === 400 || error.status === 401))) throw error;
+        await Local.write(K.pendingTransfer, { ...pending, staged: { account, transferId } });
+        throw new TransferRestoreError('This move ended. Cancel and start again on both phones.');
+      }
+    }
+  }
   await Store.saveValue(K.account, JSON.stringify(account));
   await Local.write(K.pendingTransfer, null);
   identityCache = pending.identity;
@@ -1472,12 +1947,22 @@ export async function completeReceivingTransfer(): Promise<Account | null> {
   return account;
 }
 
-/** New phone: gives up waiting. The generated keys are simply replaced by the next attempt. */
-export async function cancelReceivingTransfer(): Promise<void> {
-  await Local.write(K.pendingTransfer, null);
+export function cancelReceivingTransfer(): Promise<Account | undefined> {
+  return enqueue(async () => {
+    const account = await getAccount();
+    if (account) return account;
+    const pending = await readTransfer();
+    if (pending?.staged?.receipt) {
+      throw new TransferRestoreError('Finish restoring your account before leaving this screen.');
+    }
+    if (pending?.staged) await wipeChatFiles();
+    else await Local.write(K.pendingTransfer, null);
+    return undefined;
+  });
 }
 
-export type TransferStep = 'locking' | 'fetching' | 'approving';
+export type TransferStep = 'locking' | 'fetching' | 'encrypting' | 'approving';
+export type TransferApproval = { expiresAt: number; transferId: string; receipt: string };
 
 /** Review only this page of IDs. No discard permission is persisted across attempts. */
 export class UnreadableEnvelopes extends Error {
@@ -1487,34 +1972,55 @@ export class UnreadableEnvelopes extends Error {
 }
 
 /**
- * Old phone: locks the account, fetches every waiting message and approves `newIdentityKey`.
- * Returns when the approval expires; the new phone has to complete before then.
- * On any failure the transfer is cancelled and the account unlocked again.
+ * Old phone: drain pending messages before signing the snapshot and the new identity together.
+ * Keep watching for completion if neither the approval nor its cancellation can be confirmed.
  */
 export async function approveTransfer(
-  newIdentityKey: string,
+  target: TransferTarget,
   onStep: (step: TransferStep) => void = () => {},
   discardIds: readonly number[] = [],
   previousPhoneIds: readonly number[] = [],
-): Promise<{ expiresAt: number }> {
+): Promise<TransferApproval> {
   const account = await getAccount();
   if (!account) throw new Error('Not registered');
   const generation = accountGeneration;
   onStep('locking');
   const token = await authToken();
   const challenge = await api.transferChallenge(token);
+  let submitted: TransferApproval | undefined;
   try {
     onStep('fetching');
     await drainInbox(account.userId, token, discardIds, previousPhoneIds, generation);
+    onStep('encrypting');
+    const { transferId, nonce, expiresAt } = challenge;
+    const newIdentityKey = target.identityKey;
+    const history = await exclusive(async () => {
+      if ((await jobs(account.userId)).incoming.some(job => !job.saved)) {
+        throw new Error('Waiting for incoming photos. Let them finish downloading, then try again.');
+      }
+      return exportHistory(account.userId);
+    }, generation);
+    const { ciphertext, digest, receipt, receiptHash } = sealHistory(target, { ...account, transferId }, history);
     onStep('approving');
-    const payload = [TRANSFER_CONTEXT, account.userId, challenge.transferId, challenge.nonce, newIdentityKey].join('\n');
+    const payload = ['D5-ACCOUNT-TRANSFER-v2', account.userId, transferId, nonce, newIdentityKey, receiptHash, digest].join('\n');
     const signature = await call('signTransfer', { identity: await getIdentity(), payload });
-    await api.approveTransfer(token, { transferId: challenge.transferId, newIdentityKey, signature });
+    const approval = { expiresAt, transferId, receipt };
+    await Local.write(K.outgoingMove, { ...approval, userId: account.userId, relay: getApiUrl() });
+    submitted = approval;
+    await api.approveTransfer(token, { transferId, newIdentityKey, signature, ciphertext, receiptHash });
+    return approval;
   } catch (e) {
-    await api.cancelTransfer(token).catch(() => undefined);
+    try {
+      await api.cancelTransfer(token);
+    } catch (cause) {
+      if (submitted) return submitted;
+      throw new Error('Could not cancel the move. Your account may stay paused for up to ten minutes.', { cause });
+    }
+    if (submitted) await Local.write(K.outgoingMove, null);
+    if (e instanceof api.ApiError && e.status === 404) throw new Error('Update the server and both phones to move chats.');
+    if (e instanceof api.ApiError && e.status === 413) throw new Error('The server rejected the size of this chat archive.');
     throw e;
   }
-  return { expiresAt: challenge.expiresAt };
 }
 
 async function drainInbox(self: string, token: string, discardIds: readonly number[], previousPhoneIds: readonly number[], generation: number) {
@@ -1560,21 +2066,17 @@ async function drainInbox(self: string, token: string, discardIds: readonly numb
 /** Old phone: aborts an approved transfer that the new phone hasn't completed yet. */
 export async function cancelTransfer(): Promise<void> {
   await api.cancelTransfer(await authToken());
+  await Local.write(K.outgoingMove, null);
 }
 
-/**
- * Old phone, after approving: 'moved' once the new phone took over (our keys stop working),
- * 'expired' if it never did (nothing changed), otherwise 'waiting'.
- */
-export async function transferState(expiresAt: number): Promise<'waiting' | 'moved' | 'expired'> {
-  try {
-    await api.accountStatus(await authToken());
-  } catch (e) {
-    // The server rejects our signature once it holds the new phone's identity key.
-    if (e instanceof api.ApiError && (e.status === 400 || e.status === 401)) return 'moved';
-    throw e;
-  }
-  return Date.now() > expiresAt ? 'expired' : 'waiting';
+export async function transferState(approval: TransferApproval): Promise<'waiting' | 'moved' | 'expired'> {
+  const receipt = await api.transferReceipt(approval.transferId);
+  if (receipt === approval.receipt) return 'moved';
+  if (receipt !== null) throw new Error('Invalid transfer receipt.');
+  if (Date.now() <= approval.expiresAt) return 'waiting';
+  await api.accountStatus(await authToken());
+  await Local.write(K.outgoingMove, null);
+  return 'expired';
 }
 
 /** Finish an interrupted move before the app reads profile data or starts polling. */
@@ -1587,11 +2089,13 @@ export function forgetMovedAccount(): Promise<void> {
   if (erasure) return erasure;
   erasingAccount = true;
   erasure = enqueue(async () => {
+    await contactEdits;
     const phase = await erasurePhase();
     if (phase !== 'files') {
       if (phase === null) await Store.saveValue(K.erasure, 'keys');
       const contacts = await loadContacts();
       const counters = await Local.read<Counters>(K.counters, { ec: 2 + ONE_TIME_TARGET, kem: 2 + ONE_TIME_TARGET });
+      await Store.deleteValue(K.invitation);
       await Store.deleteValue(K.identity);
       await Store.deleteValue(K.signed(1));
       await Store.deleteValue(K.kem(1));
@@ -1610,6 +2114,9 @@ export function forgetMovedAccount(): Promise<void> {
     replenishing = null;
     capability = undefined;
     grantWrites.clear();
+    autoGrantedPeers.clear();
+    autoGrantPending.clear();
+    grantEpoch.clear();
     sessionCache.clear();
     recovered.clear();
     sending.clear();

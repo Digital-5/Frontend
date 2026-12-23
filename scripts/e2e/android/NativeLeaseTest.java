@@ -5,6 +5,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.flyway.autoconfigure.FlywayConfigurationCustomizer;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -33,7 +34,10 @@ class NativeLeaseTest {
         @Bean FlywayConfigurationCustomizer useStagingPool(DataSource ds) { return f -> f.dataSource(ds); }
     }
     @LocalServerPort int port;
+    @Autowired BootstrapConsole setup;
     @Test void serveUntilReleased() throws Exception {
+        assertTrue(setup.offer(false, BootstrapConsole.localTerminal(System.console(), System.getenv())),
+                "Fresh relay and private local setup console required");
         Path ready=Path.of("bound-port"), stop=Path.of("released");
         Files.writeString(ready.resolveSibling("bound.tmp"), Integer.toString(port));
         Files.move(ready.resolveSibling("bound.tmp"),ready,java.nio.file.StandardCopyOption.ATOMIC_MOVE);

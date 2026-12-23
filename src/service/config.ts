@@ -15,24 +15,41 @@ export const POLL_INTERVAL_MS = 3000;
 const API_URL_KEY = 'settings.apiUrl';
 const THEME_KEY = 'settings.theme';
 const THEME_FILE = `${FS.documentDirectory}settings.theme`;
+const VERBOSE_DELIVERY_KEY = 'settings.verboseDeliveryLabels';
+const VERBOSE_DELIVERY_FILE = `${FS.documentDirectory}settings.verboseDeliveryLabels`;
 let currentApiUrl = DEFAULT_API_URL;
 
+async function readSetting(key: string, file: string): Promise<string | null> {
+  if (Platform.OS === 'web') return localStorage.getItem(key);
+  const info = await FS.getInfoAsync(file);
+  return info.exists ? await FS.readAsStringAsync(file) : null;
+}
+
+async function writeSetting(key: string, file: string, value: string): Promise<void> {
+  if (Platform.OS === 'web') localStorage.setItem(key, value);
+  else await FS.writeAsStringAsync(file, value);
+}
+
 export async function loadThemePreference(): Promise<ThemePreference> {
-  let saved: string | null;
-  if (Platform.OS === 'web') {
-    saved = localStorage.getItem(THEME_KEY);
-  } else {
-    const info = await FS.getInfoAsync(THEME_FILE);
-    saved = info.exists ? await FS.readAsStringAsync(THEME_FILE) : null;
-  }
+  const saved = await readSetting(THEME_KEY, THEME_FILE);
   if (saved === 'system' || saved === 'light' || saved === 'dark') return saved;
   if (saved !== null) throw new Error('Invalid saved appearance setting.');
   return 'system';
 }
 
 export async function saveThemePreference(preference: ThemePreference): Promise<void> {
-  if (Platform.OS === 'web') localStorage.setItem(THEME_KEY, preference);
-  else await FS.writeAsStringAsync(THEME_FILE, preference);
+  await writeSetting(THEME_KEY, THEME_FILE, preference);
+}
+
+export async function loadVerboseDeliveryLabels(): Promise<boolean> {
+  const saved = await readSetting(VERBOSE_DELIVERY_KEY, VERBOSE_DELIVERY_FILE);
+  if (saved === 'true') return true;
+  if (saved === 'false' || saved === null) return false;
+  throw new Error('Invalid saved delivery labels setting.');
+}
+
+export async function saveVerboseDeliveryLabels(enabled: boolean): Promise<void> {
+  await writeSetting(VERBOSE_DELIVERY_KEY, VERBOSE_DELIVERY_FILE, enabled ? 'true' : 'false');
 }
 
 export const getApiUrl = () => currentApiUrl;

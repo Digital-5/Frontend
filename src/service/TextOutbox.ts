@@ -12,7 +12,7 @@ import { scope } from './PhotoJobs';
 type Envelope = Parameters<typeof api.sendEnvelope>[1];
 type Binding = { sender: string; relay: string; fingerprint: string; envelope: Envelope };
 type State = { phase: 'commit'; session: string; previous: string | null } | { phase: 'ready' } |
-  { phase: 'attempted'; keyed: boolean } | { phase: 'denied'; reason?: 'inbox full' } | { phase: 'finished'; outcome: Outcome };
+  { phase: 'attempted'; keyed: boolean } | { phase: 'denied'; reason?: 'inbox full' } | { phase: 'finished'; outcome: Outcome; wireId?: string };
 type Entry = api.TextRetry & Binding & { state: State; manualOnly?: boolean; operationId?: string };
 export type Outcome = 'sent' | 'not sent' | 'delivery uncertain' | 'held';
 type Ports = {
@@ -21,7 +21,7 @@ type Ports = {
   session: (peer: string) => Promise<string | null>;
   sessionKey: (peer: string) => Promise<string | null>;
   install: (peer: string, session: string) => Promise<void>;
-  show: (peer: string, id: string, outcome: Outcome | 'retryable' | 'denied' | 'inbox full' | 'manual uncertain') => Promise<void>;
+  show: (peer: string, id: string, outcome: Outcome | 'retryable' | 'denied' | 'inbox full' | 'manual uncertain', wireId?: string) => Promise<void>;
   changed: (peer: string, definitelyRejectedId?: string) => Promise<void>;
   token: () => Promise<string>;
 };
@@ -34,13 +34,13 @@ const put = (self: string, item: Entry) => updateFile<Entry[]>(key(self), [], ol
 const expired = (item: Entry) => Date.now() < item.createdAt || Date.now() - item.createdAt >= api.RETRY_WINDOW_SECONDS * 1000;
 
 export function textOutbox(ports: Ports) {
-  async function publish(self: string, item: Entry, outcome: Outcome) {
-    await ports.show(item.envelope.recipientUserId, item.id, outcome);
+  async function publish(self: string, item: Entry, outcome: Outcome, wireId?: string) {
+    await ports.show(item.envelope.recipientUserId, item.id, outcome, wireId);
     await updateFile<Entry[]>(key(self), [], old => old.filter(e => e.id !== item.id));
   }
-  async function finish(self: string, item: Entry, outcome: Outcome) {
-    await put(self, { ...item, state: { phase: 'finished', outcome } });
-    await publish(self, item, outcome);
+  async function finish(self: string, item: Entry, outcome: Outcome, wireId?: string) {
+    await put(self, { ...item, state: { phase: 'finished', outcome, ...(wireId ? { wireId } : {}) } });
+    await publish(self, item, outcome, wireId);
   }
   async function boundContact(item: Entry) {
     if (item.relay !== getApiUrl() || item.sender !== await ports.sender()) return;
@@ -66,7 +66,7 @@ export function textOutbox(ports: Ports) {
       } else if (item.state.phase === 'denied') {
         if (expired(item)) await finish(self, item, 'not sent');
         else await ports.show(item.envelope.recipientUserId, item.id, item.state.reason ?? 'denied');
-      } else if (item.state.phase === 'finished') await publish(self, item, item.state.outcome);
+      } else if (item.state.phase === 'finished') await publish(self, item, item.state.outcome, item.state.wireId);
       else if (item.state.phase === 'commit') await commit(self, item);
     }
   }
@@ -93,14 +93,17 @@ export function textOutbox(ports: Ports) {
     // Publish before entering fetch: a cold start cannot tell whether it ran.
     if (!uncertain) await put(self, { ...item, state: { phase: 'attempted', keyed } });
     if (expired(item) || item.relay !== getApiUrl()) return stop();
+    let accepted: Awaited<ReturnType<typeof api.sendEnvelope>>;
     try {
-      if (keyed) await api.sendEnvelope(token, envelope, { id: item.operationId ?? id, createdAt });
-      else await api.sendEnvelope(token, envelope);
+      accepted = keyed
+        ? await api.sendEnvelope(token, envelope, { id: item.operationId ?? id, createdAt })
+        : await api.sendEnvelope(token, envelope);
     } catch (error) {
-      if (api.hasCode(error, api.TRANSFER_IN_PROGRESS)) {
+      if (api.hasCode(error, api.TRANSFER_IN_PROGRESS) || api.hasCode(error, 'ACCOUNT_INACTIVE')) {
         // Only a definite first-attempt rejection proves no enqueue; a later
         // lock must not erase uncertainty about an earlier accepted request.
         if (!uncertain) await put(self, item);
+        if (api.hasCode(error, 'ACCOUNT_INACTIVE')) throw error;
         return;
       }
       if (api.hasCode(error, api.IDENTITY_CHANGED)) {
@@ -126,7 +129,10 @@ export function textOutbox(ports: Ports) {
       else await ports.show(envelope.recipientUserId, id, unknown);
       throw error;
     }
-    await finish(self, item, 'sent');
+    const wireId = accepted && Number.isSafeInteger(accepted.id) && accepted.id > 0
+      ? String(accepted.id)
+      : undefined;
+    await finish(self, item, 'sent', wireId);
   }
   async function retry(self: string, peer: string, id: string) {
     const item = (await entries(self)).find(e => e.id === id && e.envelope.recipientUserId === peer);
@@ -151,12 +157,14 @@ export function textOutbox(ports: Ports) {
         // Rejecting one POST must not starve unrelated peers or inbox fetch.
         // All commit records were drained by the exclusive() barrier.
         if (item.manualOnly || item.state.phase === 'denied') continue; // only a user action resumes it
-        await retry(self, item.envelope.recipientUserId, item.id).catch(() => undefined);
+        await retry(self, item.envelope.recipientUserId, item.id).catch(error => {
+          if (api.hasCode(error, 'ACCOUNT_INACTIVE')) throw error;
+        });
       }
     },
     async invalidate(self: string, peer: string, definitelyRejectedId?: string) {
       for (const item of await entries(self)) if (item.envelope.recipientUserId === peer) {
-        if (item.state.phase === 'finished') await publish(self, item, item.state.outcome);
+        if (item.state.phase === 'finished') await publish(self, item, item.state.outcome, item.state.wireId);
         else if (item.state.phase === 'attempted' && item.id !== definitelyRejectedId) await finish(self, item, 'delivery uncertain');
         else if (item.manualOnly || item.state.phase === 'denied' || expired(item) || item.relay !== getApiUrl() || item.sender !== await ports.sender()) await finish(self, item, 'not sent');
         else await finish(self, item, 'held'); // positively unaccepted, never an ambiguous replay

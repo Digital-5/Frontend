@@ -24,6 +24,8 @@ import {
   messageType,
   pqxdhInitiate,
   pqxdhRespond,
+  safetyNumber,
+  safetyNumberQr,
   serializeIdentity,
   serializeKemPreKey,
   serializeMessage,
@@ -33,8 +35,9 @@ import {
   signBytes,
   toPublicUpload,
   UInt8ArrayToHexString,
+  verifySafetyNumberQr,
 } from 'signal-protocol-react-lib';
-import type { InitialMessage, PreKeyBundle, RatchetMessage, Session } from 'signal-protocol-react-lib';
+import type { InitialMessage, PreKeyBundle, RatchetMessage, SafetyNumberQrResult, Session } from 'signal-protocol-react-lib';
 
 export type StoredKey = { id: number; value: string };
 
@@ -54,6 +57,14 @@ function fromB64(b64: string): Uint8Array {
   const out = new Uint8Array(s.length);
   for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
   return out;
+}
+
+function decodeIdentityKey(identityKey: string): Uint8Array {
+  const bytes = fromB64(identityKey);
+  if (bytes.length !== ENCODE_EC_LENGTH || bytes[0] !== ENCODE_EC_PREFIX || toB64(bytes) !== identityKey) {
+    throw new Error('Invalid recipient identity key');
+  }
+  return bytes.subarray(1);
 }
 
 function peerIdentity(raw: Uint8Array) {
@@ -89,11 +100,7 @@ export const ops = {
   },
 
   async bundlePeer({ identityKey }: { identityKey: string }) {
-    const bytes = fromB64(identityKey);
-    if (bytes.length !== ENCODE_EC_LENGTH || bytes[0] !== ENCODE_EC_PREFIX || toB64(bytes) !== identityKey) {
-      throw new Error('Invalid recipient identity key');
-    }
-    return peerIdentity(bytes.subarray(1));
+    return peerIdentity(decodeIdentityKey(identityKey));
   },
   async register({ oneTimeCount }: { oneTimeCount: number }) {
     const identity = generateIdentity();
@@ -127,9 +134,36 @@ export const ops = {
     };
   },
 
-  // This phone's own safety number: the same fingerprint contacts see for us.
+  // Legacy per-key hex fingerprint kept internally for identity-change pinning.
   async ownFingerprint(p: { identity: string }) {
     return fingerprint(deserializeIdentity(p.identity).publicKey);
+  },
+
+  // Symmetric 60-digit (12x5) decimal safety number shared by both endpoints.
+  async safetyNumber(p: { identity: string; localId: string; remoteId: string; remoteIdentityKey: string }) {
+    const localPk = deserializeIdentity(p.identity).publicKey;
+    const remotePk = decodeIdentityKey(p.remoteIdentityKey);
+    return safetyNumber(p.localId, localPk, p.remoteId, remotePk);
+  },
+
+  // Privacy-preserving bidirectional QR payload ("D5:sn:1:<hashA>:<hashB>") with zero PII.
+  async safetyNumberQr(p: { identity: string; localId: string; remoteId: string; remoteIdentityKey: string }) {
+    const localPk = deserializeIdentity(p.identity).publicKey;
+    const remotePk = decodeIdentityKey(p.remoteIdentityKey);
+    return safetyNumberQr(p.localId, localPk, p.remoteId, remotePk);
+  },
+
+  // Constant-time verification of a scanned safety number QR payload.
+  async verifySafetyNumberQr(p: {
+    scanned: string;
+    identity: string;
+    localId: string;
+    remoteId: string;
+    remoteIdentityKey: string;
+  }): Promise<SafetyNumberQrResult> {
+    const localPk = deserializeIdentity(p.identity).publicKey;
+    const remotePk = decodeIdentityKey(p.remoteIdentityKey);
+    return verifySafetyNumberQr(p.scanned, p.localId, localPk, p.remoteId, remotePk);
   },
 
   // Approves moving the account to a new phone: XEdDSA over the server's exact payload.
@@ -175,7 +209,7 @@ export const ops = {
     return {
       session: serializeSession(result.session),
       text: decoder.decode(result.plaintext),
-      fingerprint: fingerprint(result.session.remoteIdentityKey),
+      ...peerIdentity(result.session.remoteIdentityKey),
     };
   },
 
@@ -195,7 +229,7 @@ export const ops = {
     return {
       session: serializeSession(result.session),
       text: decoder.decode(result.plaintext),
-      fingerprint: fingerprint(result.session.remoteIdentityKey),
+      ...peerIdentity(result.session.remoteIdentityKey),
       usedOneTimePreKeyId: result.usedOneTimePreKeyId,
       usedOneTimeKemPreKeyId: result.usedOneTimeKemPreKeyId,
     };

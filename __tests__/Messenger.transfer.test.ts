@@ -1,4 +1,6 @@
+import { createHash, webcrypto } from 'node:crypto';
 import * as api from '../src/service/api';
+import { openHistory, sealHistory, safetyCode, type TransferTarget } from '../src/service/TransferProtocol';
 import * as Local from '../src/service/LocalStore';
 import * as Messenger from '../src/service/Messenger';
 import { editJobs } from '../src/service/PhotoJobs';
@@ -33,6 +35,8 @@ jest.mock('../src/service/api', () => {
     approveTransfer: jest.fn(),
     cancelTransfer: jest.fn(),
     completeTransfer: jest.fn(),
+    transferReceipt: jest.fn(),
+    transferHistory: jest.fn(),
     accountStatus: jest.fn(),
     keyCount: jest.fn(),
     uploadOneTimes: jest.fn(),
@@ -40,11 +44,21 @@ jest.mock('../src/service/api', () => {
   };
 });
 jest.mock('../src/service/StoreKeys', () => ({ getValue: jest.fn(), saveValue: jest.fn(), deleteValue: jest.fn() }));
-jest.mock('../src/service/config', () => ({ DEVICE_ID: 1 }));
+jest.mock('../src/service/config', () => ({ DEVICE_ID: 1, getApiUrl: () => 'https://example.test/api/v1' }));
 
 const localValues = (Local as unknown as { values: Map<string, unknown> }).values;
 // A real EncodeEC identity key from the protocol library (33 bytes: base64 without padding).
 const NEW_KEY = 'BdOhvewjq6Z6Vj09bIFkwvjy3a7PaQ4faWkSAMaJnTFy';
+const target = { identityKey: NEW_KEY, secret: Buffer.alloc(32).toString('base64') };
+beforeAll(() => Object.defineProperty(globalThis, 'crypto', { configurable: true, value: webcrypto }));
+
+function archive(receiver: TransferTarget, account: Messenger.Account) {
+  const context = { ...account, transferId: 't1' };
+  const data = new TextEncoder().encode(JSON.stringify({ version: 1, userId: account.userId, chats: [{
+    userId: 'peer', name: 'Friend', updatedAt: 42, messages: [{ id: 'm1', text: 'Hello', timestamp: 42, isSent: false }],
+  }] }));
+  return { ...context, ...sealHistory(receiver, context, data) };
+}
 let store: Map<string, string>;
 
 const upload = {
@@ -83,8 +97,10 @@ beforeEach(() => {
   }) as typeof call);
 });
 
-test('only accepts transfer QR codes with a well-formed identity key', () => {
-  expect(Messenger.parseTransferQr(`d5-transfer:1:${NEW_KEY}`)).toBe(NEW_KEY);
+test('only accepts paired move codes and never silently downgrades to an account-only move', () => {
+  expect(Messenger.parseTransferQr(`d5-transfer:1:${NEW_KEY}`)).toBeNull();
+  expect(Messenger.parseTransferQr(`d5-transfer:2:${NEW_KEY}:${target.secret}`)).toEqual(target);
+  expect(Messenger.parseTransferQr(`d5-transfer:2:${NEW_KEY}:x`)).toBeNull();
   expect(Messenger.parseTransferQr(NEW_KEY)).toBeNull();
   expect(Messenger.parseTransferQr('d5-transfer:1:not-a-key')).toBeNull();
   expect(Messenger.parseTransferQr(`d5-transfer:1:${NEW_KEY}=`)).toBeNull();
@@ -94,26 +110,43 @@ test('only accepts transfer QR codes with a well-formed identity key', () => {
 
 describe('new phone', () => {
   beforeAll(() => localValues.clear());
+  let receiver: TransferTarget;
 
   test('shows its new key with a short safety code and keeps the same keys when reopened', async () => {
     useStore([]);
     const offer = await Messenger.startReceivingTransfer();
-    expect(offer).toEqual({ qr: `d5-transfer:1:${NEW_KEY}`, identityKey: NEW_KEY, safetyCode: '11111 22222 33333 44444' });
+    receiver = Messenger.parseTransferQr(offer.qr)!;
+    expect(receiver.identityKey).toBe(NEW_KEY);
+    expect(offer.safetyCode).toMatch(/^\d{5}( \d{5}){3}$/);
+    expect(offer.safetyCode).toBe(safetyCode(receiver));
+    expect(offer.safetyCode).not.toBe(safetyCode(target));
     expect(store.get('identity')).toBe('new-identity');
     expect(store.get('opk_2')).toBe('otk-private');
 
-    await Messenger.startReceivingTransfer();
+    expect(await Messenger.startReceivingTransfer()).toEqual(offer);
     // Reopening the screen resumes; new keys would invalidate a QR code that was already scanned.
     expect(jest.mocked(call).mock.calls.filter(([op]) => op === 'register')).toHaveLength(1);
   });
 
-  test('keeps waiting until the old phone approved, then owns the account', async () => {
-    jest.mocked(api.completeTransfer).mockRejectedValueOnce(new api.ApiError(404, 'No matching account transfer.'));
+  test('does not complete before durable import, and recovers a lost completion response', async () => {
+    const account = { userId: 'u1', username: 'alice' };
+    const saved = archive(receiver, account);
+    jest.mocked(api.transferHistory).mockRejectedValueOnce(new api.ApiError(404, 'No matching account transfer.'))
+      .mockResolvedValueOnce({ ...saved, username: 'other' }).mockResolvedValue(saved);
     await expect(Messenger.completeReceivingTransfer()).resolves.toBeNull();
-
-    jest.mocked(api.completeTransfer).mockResolvedValueOnce({ userId: 'u1', username: 'alice' });
-    await expect(Messenger.completeReceivingTransfer()).resolves.toEqual({ userId: 'u1', username: 'alice' });
-    expect(api.completeTransfer).toHaveBeenLastCalledWith(upload);
+    await expect(Messenger.completeReceivingTransfer()).rejects.toThrow(/verify or save/);
+    expect(api.completeTransfer).not.toHaveBeenCalled();
+    jest.mocked(api.completeTransfer).mockRejectedValueOnce(new api.ApiError(0, 'offline'))
+      .mockRejectedValueOnce(new api.ApiError(404, 'gone'));
+    await expect(Messenger.completeReceivingTransfer()).rejects.toThrow('offline');
+    expect(localValues.get('chat_peer')).toMatchObject([{ text: 'Hello' }]);
+    expect(store.has('account')).toBe(false);
+    await expect(Messenger.register('different', 'unused')).rejects.toThrow('pending phone move');
+    await expect(Messenger.cancelReceivingTransfer()).rejects.toThrow('Finish restoring');
+    jest.mocked(api.transferReceipt).mockResolvedValueOnce(saved.receipt);
+    await expect(Messenger.completeReceivingTransfer()).resolves.toEqual(account);
+    expect(api.completeTransfer).toHaveBeenLastCalledWith(upload, saved.transferId, saved.receipt);
+    expect(await Messenger.getMessages('peer')).toMatchObject([{ text: 'Hello' }]);
     expect(JSON.parse(store.get('account')!)).toEqual({ userId: 'u1', username: 'alice' });
     await expect(Messenger.getAccount()).resolves.toEqual({ userId: 'u1', username: 'alice' });
     expect(localValues.get('pendingTransfer')).toBeNull();
@@ -135,13 +168,18 @@ describe('old phone', () => {
 
   test('locks, drains the inbox and signs exactly the payload the server checks', async () => {
     const steps: string[] = [];
-    await Messenger.approveTransfer(NEW_KEY, (step) => steps.push(step));
-    expect(steps).toEqual(['locking', 'fetching', 'approving']);
-    expect(api.approveTransfer).toHaveBeenCalledWith('auth', {
-      transferId: 't1',
-      newIdentityKey: NEW_KEY,
-      signature: `signed(D5-ACCOUNT-TRANSFER-v1\nu1\nt1\nn1\n${NEW_KEY})`,
-    });
+    const approval = await Messenger.approveTransfer(target, (step) => steps.push(step));
+    expect(steps).toEqual(['locking', 'fetching', 'encrypting', 'approving']);
+    const [auth, body] = jest.mocked(api.approveTransfer).mock.calls[0];
+    const digest = createHash('sha256').update(Buffer.from(body.ciphertext, 'base64')).digest('hex');
+    expect(auth).toBe('auth');
+    expect(body.receiptHash).toBe(createHash('sha256').update(Buffer.from(approval.receipt, 'hex')).digest('hex'));
+    expect(body.signature).toBe(`signed(D5-ACCOUNT-TRANSFER-v2\nu1\nt1\nn1\n${NEW_KEY}\n${body.receiptHash}\n${digest})`);
+    expect(JSON.stringify(body)).not.toContain(target.secret);
+    expect(JSON.stringify(body)).not.toContain(approval.receipt);
+    const context = { ...body, userId: 'u1', username: 'alice' };
+    expect(new TextDecoder().decode(openHistory(target, context).history)).toContain('Hello');
+    expect(() => openHistory(target, { ...context, transferId: 't2' })).toThrow();
     expect(api.cancelTransfer).not.toHaveBeenCalled();
   });
 
@@ -150,7 +188,7 @@ describe('old phone', () => {
 
   test('stops for review without ACK or approval; cancel needs no further action', async () => {
     jest.mocked(api.pendingEnvelopes).mockResolvedValue([stuck]);
-    await expect(Messenger.approveTransfer(NEW_KEY)).rejects.toMatchObject({ ids: [9] });
+    await expect(Messenger.approveTransfer(target)).rejects.toMatchObject({ ids: [9] });
     expect(api.cancelTransfer).toHaveBeenCalledWith('auth');
     expect(api.acknowledge).not.toHaveBeenCalled();
     expect(api.approveTransfer).not.toHaveBeenCalled();
@@ -159,7 +197,7 @@ describe('old phone', () => {
   test('an interrupted inspect cannot authorize discard, even for previously reviewed IDs', async () => {
     jest.mocked(api.pendingEnvelopes).mockResolvedValueOnce([stuck]);
     jest.mocked(call).mockRejectedValueOnce(new Error('Crypto engine stopped'));
-    await expect(Messenger.approveTransfer(NEW_KEY, undefined, [stuck.id])).rejects.toThrow('retry');
+    await expect(Messenger.approveTransfer(target, undefined, [stuck.id])).rejects.toThrow('retry');
     expect(api.acknowledge).not.toHaveBeenCalled();
     expect(api.approveTransfer).not.toHaveBeenCalled();
     expect(api.cancelTransfer).toHaveBeenCalled();
@@ -167,7 +205,7 @@ describe('old phone', () => {
 
   test('same count but different unreadable IDs require fresh consent', async () => {
     jest.mocked(api.pendingEnvelopes).mockResolvedValue([{ ...stuck, id: 10 }]);
-    await expect(Messenger.approveTransfer(NEW_KEY, undefined, [9])).rejects.toMatchObject({ ids: [10] });
+    await expect(Messenger.approveTransfer(target, undefined, [9])).rejects.toMatchObject({ ids: [10] });
     expect(api.acknowledge).not.toHaveBeenCalled();
     expect(api.approveTransfer).not.toHaveBeenCalled();
   });
@@ -176,7 +214,7 @@ describe('old phone', () => {
     let page = [stuck];
     jest.mocked(api.pendingEnvelopes).mockImplementation(async () => [...page]);
     jest.mocked(api.acknowledge).mockImplementationOnce(async () => { page = [{ ...stuck, id: 11 }]; });
-    await expect(Messenger.approveTransfer(NEW_KEY, undefined, [9])).rejects.toMatchObject({ ids: [11] });
+    await expect(Messenger.approveTransfer(target, undefined, [9])).rejects.toMatchObject({ ids: [11] });
     expect(jest.mocked(api.acknowledge).mock.calls).toEqual([['auth', 9]]);
     expect(api.approveTransfer).not.toHaveBeenCalled();
   });
@@ -184,7 +222,7 @@ describe('old phone', () => {
   test('never ACKs an ID that JSON numbers cannot represent reliably, even on confirmation', async () => {
     const id = Number.MAX_SAFE_INTEGER + 1;
     jest.mocked(api.pendingEnvelopes).mockResolvedValue([{ ...stuck, id }]);
-    await expect(Messenger.approveTransfer(NEW_KEY, undefined, [id])).rejects.toThrow('envelope ID');
+    await expect(Messenger.approveTransfer(target, undefined, [id])).rejects.toThrow('envelope ID');
     expect(api.acknowledge).not.toHaveBeenCalled();
     expect(api.approveTransfer).not.toHaveBeenCalled();
   });
@@ -194,28 +232,30 @@ describe('old phone', () => {
     let page = [{ ...stuck, id: 8 }, stuck];
     jest.mocked(api.pendingEnvelopes).mockImplementation(async () => [...page]);
     jest.mocked(api.acknowledge).mockImplementation(async (_token, id) => { page = page.filter(e => e.id !== id); });
-    await expect(Messenger.approveTransfer(NEW_KEY)).rejects.toMatchObject({ ids: [9] });
+    await expect(Messenger.approveTransfer(target)).rejects.toMatchObject({ ids: [9] });
     expect(jest.mocked(api.acknowledge).mock.calls).toEqual([['auth', 8]]);
-    await Messenger.approveTransfer(NEW_KEY, undefined, [9]);
+    await Messenger.approveTransfer(target, undefined, [9]);
     expect(jest.mocked(api.acknowledge).mock.calls).toEqual([['auth', 8], ['auth', 9]]);
     expect(api.approveTransfer).toHaveBeenCalledTimes(1);
   });
 
   test('unlocks the account again if approving fails', async () => {
     jest.mocked(api.approveTransfer).mockRejectedValueOnce(new api.ApiError(400, 'Invalid transfer signature.'));
-    await expect(Messenger.approveTransfer(NEW_KEY)).rejects.toThrow('Invalid transfer signature.');
+    await expect(Messenger.approveTransfer(target)).rejects.toThrow('Invalid transfer signature.');
     expect(api.cancelTransfer).toHaveBeenCalledWith('auth');
   });
 
-  test('notices when the new phone took over, or when the approval expired', async () => {
-    jest.mocked(api.accountStatus).mockResolvedValueOnce(0);
-    await expect(Messenger.transferState(Date.now() + 60_000)).resolves.toBe('waiting');
-    jest.mocked(api.accountStatus).mockResolvedValueOnce(0);
-    await expect(Messenger.transferState(Date.now() - 1)).resolves.toBe('expired');
-    jest.mocked(api.accountStatus).mockRejectedValueOnce(new api.ApiError(400, 'Invalid JWT token format.'));
-    await expect(Messenger.transferState(Date.now() + 60_000)).resolves.toBe('moved');
-    jest.mocked(api.accountStatus).mockRejectedValueOnce(new api.ApiError(0, 'offline'));
-    await expect(Messenger.transferState(Date.now() + 60_000)).rejects.toThrow('offline');
+  test('requires the exact receipt for cleanup, never a transient authorization failure', async () => {
+    const approval = { transferId: 't1', receipt: 'proof', expiresAt: Date.now() + 60_000 };
+    jest.mocked(api.transferReceipt).mockResolvedValue(null);
+    await expect(Messenger.transferState(approval)).resolves.toBe('waiting');
+    const expired = { ...approval, expiresAt: Date.now() - 1 };
+    jest.mocked(api.accountStatus).mockRejectedValueOnce(new api.ApiError(401, 'offline')).mockResolvedValueOnce(0);
+    await expect(Messenger.transferState(expired)).rejects.toThrow('offline');
+    await expect(Messenger.transferState(expired)).resolves.toBe('expired');
+    jest.mocked(api.transferReceipt).mockResolvedValueOnce('wrong').mockResolvedValueOnce('proof');
+    await expect(Messenger.transferState(approval)).rejects.toThrow(/receipt/);
+    await expect(Messenger.transferState(approval)).resolves.toBe('moved');
   });
 
   test('after the move, forgets the account, its keys, sessions and local data', async () => {
@@ -227,6 +267,7 @@ describe('old phone', () => {
     store.set('opk_3', 'k');
     store.set('kem_3', 'k');
     store.set('spk_1', 'k');
+    store.set('invitation', 'local invitation');
 
     await Messenger.forgetMovedAccount();
 
@@ -250,14 +291,39 @@ test("shows this phone's own safety number, computed from its identity key", asy
 describe('two accounts on the same phone without restarting', () => {
   const peer = 'shared-peer';
   const key = `chat_${peer}`;
+  const secondCode = 'b'.repeat(43);
   let account: Messenger.Account;
   beforeEach(async () => {
     useStore([]);
     jest.mocked(api.register).mockReset().mockResolvedValueOnce('account-a').mockResolvedValueOnce('account-b');
-    account = await Messenger.register('first');
+    account = await Messenger.register('first', 'a'.repeat(43));
   });
 
   afterEach(() => Messenger.forgetMovedAccount());
+
+  test('failed chat storage withholds the receipt and cancellation clears staged files before signup', async () => {
+    await Messenger.forgetMovedAccount();
+    const offer = await Messenger.startReceivingTransfer();
+    jest.mocked(api.transferHistory).mockResolvedValueOnce(archive(Messenger.parseTransferQr(offer.qr)!, account));
+    const write = jest.mocked(Local.write).getMockImplementation()!;
+    jest.mocked(Local.write).mockImplementation(async (name, value) => {
+      if (name === 'contacts') throw new Error('disk full');
+      return write(name, value);
+    });
+    try {
+      await expect(Messenger.completeReceivingTransfer()).rejects.toThrow(/verify or save/);
+    } finally {
+      jest.mocked(Local.write).mockImplementation(write);
+    }
+    expect(api.completeTransfer).not.toHaveBeenCalled();
+    expect(await Messenger.pendingPhoneMove()).toBe('receiving');
+    expect(localValues.has('chat_peer')).toBe(true);
+    await Messenger.cancelReceivingTransfer();
+    expect(localValues.has('chat_peer')).toBe(false);
+    expect(await Messenger.pendingPhoneMove()).toBeUndefined();
+    await Messenger.register('second', secondCode);
+    expect(await Messenger.getMessages('peer')).toEqual([]);
+  });
 
   test('a failed erasure marker leaves all data intact, locks access and permits a single shared retry', async () => {
     jest.mocked(Store.saveValue).mockRejectedValueOnce(new Error('storage unavailable'));
@@ -265,10 +331,10 @@ describe('two accounts on the same phone without restarting', () => {
     expect(Store.deleteValue).not.toHaveBeenCalled();
     expect(Local.wipe).not.toHaveBeenCalled();
     await expect(Messenger.getAccount()).resolves.toBeNull();
-    await expect(Messenger.register('second')).rejects.toThrow(/erasing/i);
+    await expect(Messenger.register('second', secondCode)).rejects.toThrow(/erasing/i);
     await Promise.all([Messenger.forgetMovedAccount(), Messenger.forgetMovedAccount()]);
     expect(Local.wipe).toHaveBeenCalledTimes(1);
-    await expect(Messenger.register('second')).resolves.toMatchObject({ userId: 'account-b' });
+    await expect(Messenger.register('second', secondCode)).resolves.toMatchObject({ userId: 'account-b' });
   });
 
   test('a late prekey refill cannot write the previous account’s keys after a move', async () => {
@@ -279,7 +345,7 @@ describe('two accounts on the same phone without restarting', () => {
     const refill = Messenger.replenishPreKeys();
     await started;
     await Messenger.forgetMovedAccount();
-    await Messenger.register('second');
+    await Messenger.register('second', secondCode);
     finish({ oneTimePreKeys: 0, oneTimeKemPreKeys: 0 });
     await expect(refill).rejects.toThrow('Account no longer active');
     expect(api.uploadOneTimes).not.toHaveBeenCalled();
@@ -290,7 +356,7 @@ describe('two accounts on the same phone without restarting', () => {
     await Local.write(key, [row]);
     expect(await Messenger.getMessages(peer)).toEqual([row]); // warm the confirmed cache
     await Messenger.forgetMovedAccount();
-    await Messenger.register('second');
+    await Messenger.register('second', secondCode);
 
     const own = { ...row, id: 'b', text: 'second account' };
     await Local.write(key, [{ ...own, pending: true }]);
@@ -303,7 +369,8 @@ describe('two accounts on the same phone without restarting', () => {
       envelope: { recipientUserId: peer, recipientDeviceId: 1, recipientIdentityKey: 'old', type: 'RATCHET', content: 'old' },
     }] }));
     await Messenger.forgetMovedAccount();
-    await Messenger.startReceivingTransfer();
+    const offer = await Messenger.startReceivingTransfer();
+    jest.mocked(api.transferHistory).mockResolvedValueOnce(archive(Messenger.parseTransferQr(offer.qr)!, account));
     jest.mocked(api.completeTransfer).mockResolvedValueOnce(account);
     await expect(Messenger.completeReceivingTransfer()).resolves.toEqual(account);
     jest.mocked(api.pendingEnvelopes).mockResolvedValueOnce([]);
@@ -319,7 +386,7 @@ describe('two accounts on the same phone without restarting', () => {
     const poll = Messenger.pollMessages();
     await started;
     await Messenger.forgetMovedAccount();
-    await Messenger.register('second');
+    await Messenger.register('second', secondCode);
     jest.mocked(call).mockImplementation((async (op: string) => {
       if (op === 'inspect') return { initial: true };
       if (op === 'respond') return { session: 'fixture', fingerprint: 'fp', text: 'first account' };
@@ -346,7 +413,7 @@ describe('two accounts on the same phone without restarting', () => {
     const erase = Messenger.forgetMovedAccount();
     await new Promise(r => setTimeout(r, 0)); // let erasure proceed up to any pending-write barrier
     release(); await erase;
-    await Messenger.register('second');
+    await Messenger.register('second', secondCode);
     await sends;
     expect(localValues.has(key)).toBe(false);
     expect(await Messenger.getMessages(peer)).toEqual([]);
