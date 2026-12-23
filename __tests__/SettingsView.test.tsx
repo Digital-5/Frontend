@@ -426,10 +426,16 @@ describe('SettingsView account access', () => {
     expect(screen.getByLabelText('Check now')).toBeEnabled();
   });
 
-  it('keeps the URL editor and authenticated controls mounted while saving and confirms save and reset inline', async () => {
+  it('keeps the URL editor and authenticated controls mounted while saving without cascading disabled to unrelated cards', async () => {
     const { actions, props, invite } = invitationSettings();
     actions.onLoad.mockResolvedValue(invite);
-    const { rerender } = render(<SettingsView {...props} />);
+    const onActivateAccount = jest.fn();
+    const { rerender } = render(
+      <SettingsView
+        {...props}
+        notifications={{ enabled: false, error: '', onEnable: jest.fn() }}
+      />,
+    );
     const code = await screen.findByText(invite.inviteCode);
     const editor = screen.getByDisplayValue('https://example.com');
     let finish!: (url: string) => void;
@@ -437,10 +443,14 @@ describe('SettingsView account access', () => {
     fireEvent.changeText(editor, 'https://example.test');
     await press('Save');
     expect(screen.getByText(invite.inviteCode)).toBe(code);
-    expect(screen.getByLabelText('Copy code')).toBeDisabled();
-    expect(screen.getByLabelText('Refresh requests')).toBeDisabled();
-    expect(screen.getByLabelText('Refresh blocked contacts')).toBeDisabled();
+    expect(editor.props.editable).toBe(false);
+    expect(screen.getByLabelText('Save')).toBeDisabled();
     expect(screen.getByLabelText('Reset')).toBeDisabled();
+    // Unrelated cards must stay interactive while Server URL writes.
+    expect(screen.getByLabelText('Copy code')).toBeEnabled();
+    expect(screen.getByLabelText('Refresh requests')).toBeEnabled();
+    expect(screen.getByLabelText('Refresh blocked contacts')).toBeEnabled();
+    expect(screen.getByLabelText('Enable notifications')).toBeEnabled();
     expect(screen.queryByText('Server URL saved.')).toBeNull();
     await act(async () => {
       finish('https://example.test');
@@ -455,6 +465,55 @@ describe('SettingsView account access', () => {
     expect(screen.getByText('Default URL restored.')).toBeTruthy();
     fireEvent.changeText(editor, '');
     expect(screen.queryByText('Default URL restored.')).toBeNull();
+
+    // Activate account also stays enabled during Server URL save.
+    let finishActivate!: (url: string) => void;
+    jest.mocked(setApiUrl).mockImplementationOnce(() => new Promise(resolve => { finishActivate = resolve; }));
+    rerender(<SettingsView {...props} invitationActions={undefined} onActivateAccount={onActivateAccount} />);
+    await press('Save');
+    expect(screen.getByLabelText('Activate account')).toBeEnabled();
+    await act(async () => { finishActivate('https://example.com'); });
+  });
+
+  it('places Inbox protection and Blocked contacts near the top right under Appearance and Privacy (Screen security)', async () => {
+    const { props } = invitationSettings();
+    const { rerender } = render(
+      <SettingsView {...props} screenSecurity={{ enabled: true, busy: false, onChange: jest.fn() }} />,
+    );
+    await screen.findByText('Reachable');
+
+    const headerNames = () => screen.getAllByRole('header')
+      .map(node => node.props.children)
+      .filter((name): name is string => typeof name === 'string');
+
+    expect(headerNames().slice(0, 6)).toEqual([
+      'Settings',
+      'Appearance',
+      'Privacy',
+      'Inbox protection',
+      'Blocked contacts',
+      'Server',
+    ]);
+
+    // Without screenSecurity (e.g. web), Inbox protection and Blocked contacts sit directly under Appearance.
+    rerender(<SettingsView {...props} />);
+    expect(headerNames().slice(0, 5)).toEqual([
+      'Settings',
+      'Appearance',
+      'Inbox protection',
+      'Blocked contacts',
+      'Server',
+    ]);
+
+    // Without blockedActions, Inbox protection sits directly above Server.
+    rerender(<SettingsView {...props} blockedActions={undefined} screenSecurity={{ enabled: true, busy: false, onChange: jest.fn() }} />);
+    expect(headerNames().slice(0, 5)).toEqual([
+      'Settings',
+      'Appearance',
+      'Privacy',
+      'Inbox protection',
+      'Server',
+    ]);
   });
 
   it('leaves URL selection alone inside the editor and releases it on an outside tap even without a soft keyboard', async () => {
@@ -573,7 +632,7 @@ describe('SettingsView account access', () => {
       expect(notifications.onEnable).not.toHaveBeenCalled();
     });
 
-    it('ignores changes while busy and allows retry after a failed save without exposing details', async () => {
+    it('updates optimistically without busy-disabling, deduplicates same-tick value, and rolls back on failure without exposing details', async () => {
       const { props } = invitationSettings();
       let rejectSave!: (reason: Error) => void;
       const onChange = jest.fn(async (_enabled: boolean) => {})
@@ -581,9 +640,9 @@ describe('SettingsView account access', () => {
       const view = (busy: boolean) => <SettingsView {...props} account={null} screenSecurity={{ enabled: false, busy, onChange }} />;
       const { rerender } = render(view(true));
       await act(async () => {});
-      expect(screen.getByRole('switch', { name: 'Screen security', busy: true })).toBeDisabled();
-      fireEvent(toggle(), 'valueChange', true);
-      expect(onChange).not.toHaveBeenCalled();
+      // Fast local switch must never disable or show Saving… even when background persistence reports busy.
+      expect(toggle()).toBeEnabled();
+      expect(screen.queryByText(/Saving/)).toBeNull();
 
       rerender(view(false));
       act(() => {
@@ -591,7 +650,10 @@ describe('SettingsView account access', () => {
         fireEvent(toggle(), 'valueChange', true);
       });
       expect(onChange).toHaveBeenCalledTimes(1);
-      expect(toggle()).toBeDisabled();
+      expect(toggle()).toBeChecked();
+      expect(toggle()).toBeEnabled();
+      expect(screen.queryByText(/Saving/)).toBeNull();
+
       await act(async () => rejectSave(new Error('not-for-display')));
       expect(screen.getByRole('alert')).toHaveTextContent('Could not save screen security. Try again.');
       expect(screen.queryByText(/not-for-display/)).toBeNull();
@@ -604,7 +666,7 @@ describe('SettingsView account access', () => {
       expect(screen.queryByRole('alert')).toBeNull();
     });
 
-    it('mentions app-switcher previews in hint, account settings in explanation, and keeps a polite live status mounted', async () => {
+    it('mentions app-switcher previews in hint, account settings in explanation, and keeps a polite live status mounted without Saving…', async () => {
       const { props } = invitationSettings();
       let resolveSave!: () => void;
       let rejectSave!: (err: Error) => void;
@@ -618,20 +680,25 @@ describe('SettingsView account access', () => {
       expect(toggle().props.accessibilityHint).toMatch(/app-switcher previews/i);
       expect(screen.getByText(/account settings/i)).toBeTruthy();
 
-      // Always-mounted polite status region updates in place from idle -> Saving… -> error -> Saving… -> idle.
+      // Always-mounted polite status region stays silent during save and only announces failures.
       const statusBefore = screen.getByTestId('screen-security-status');
       expect(statusBefore.props.accessibilityLiveRegion).toBe('polite');
       expect(statusBefore).toHaveTextContent('');
 
       act(() => { fireEvent(toggle(), 'valueChange', true); });
-      expect(screen.getByText('Saving…')).toBe(statusBefore);
+      expect(toggle()).toBeChecked();
+      expect(screen.queryByText(/Saving/)).toBeNull();
+      expect(statusBefore).toHaveTextContent('');
 
       await act(async () => { rejectSave(new Error('disk')); });
+      expect(toggle()).not.toBeChecked();
       expect(screen.getByText('Could not save screen security. Try again.')).toBe(statusBefore);
       expect(statusBefore.props.accessibilityRole).toBe('alert');
 
       act(() => { fireEvent(toggle(), 'valueChange', true); });
-      expect(screen.getByText('Saving…')).toBe(statusBefore);
+      expect(toggle()).toBeChecked();
+      expect(screen.queryByText(/Saving/)).toBeNull();
+      expect(statusBefore).toHaveTextContent('');
       expect(statusBefore.props.accessibilityRole).toBeUndefined();
 
       await act(async () => { resolveSave(); });
@@ -788,7 +855,7 @@ describe('SettingsView account access', () => {
     expect(props.onServerChange).toHaveBeenCalledTimes(2);
   });
 
-  it('renders the Issue #73 verbose delivery labels switch off by default and persists changes via callback', async () => {
+  it('renders the Issue #73 verbose delivery labels switch off by default, updates optimistically without busy-disabling, and rolls back on failure', async () => {
     const { props } = invitationSettings();
     let finishSave!: () => void;
     const onChangeVerboseDeliveryLabels = jest.fn<Promise<void>, [boolean]>()
@@ -807,8 +874,10 @@ describe('SettingsView account access', () => {
 
     act(() => { fireEvent(toggle(), 'valueChange', true); });
     expect(onChangeVerboseDeliveryLabels).toHaveBeenCalledWith(true);
-    expect(toggle()).toBeDisabled();
-    expect(toggle().props.accessibilityState).toEqual({ checked: false, disabled: true, busy: true });
+    expect(toggle()).toBeChecked();
+    expect(toggle()).toBeEnabled();
+    expect(toggle().props.accessibilityState).toEqual({ checked: true, disabled: false });
+    expect(screen.queryByText(/Saving/)).toBeNull();
 
     await act(async () => finishSave());
     rerender(
@@ -824,10 +893,11 @@ describe('SettingsView account access', () => {
     await act(async () => { fireEvent(toggle(), 'valueChange', false); });
     expect(onChangeVerboseDeliveryLabels).toHaveBeenLastCalledWith(false);
     expect(props.onError).toHaveBeenCalledWith('Save diagnostics setting', expect.any(Error));
+    expect(toggle()).toBeChecked();
     expect(toggle()).toBeEnabled();
   });
 
-  it('disables verbose delivery switch without onChange and shows polite Saving… and inline alert on save rejection', async () => {
+  it('disables verbose delivery switch without onChange and shows silent optimistic toggle with inline alert rollback on save rejection', async () => {
     const { props } = invitationSettings();
     let rejectSave!: (err: Error) => void;
     let resolveRetry!: () => void;
@@ -839,7 +909,7 @@ describe('SettingsView account access', () => {
     await screen.findByText('Reachable');
     const toggle = () => screen.getByRole('switch', { name: 'Show verbose delivery status labels' });
     expect(toggle()).toBeDisabled();
-    expect(toggle().props.accessibilityState).toEqual({ checked: false, disabled: true, busy: false });
+    expect(toggle().props.accessibilityState).toEqual({ checked: false, disabled: true });
 
     rerender(<SettingsView {...props} onChangeVerboseDeliveryLabels={onChangeVerboseDeliveryLabels} />);
     expect(toggle()).toBeEnabled();
@@ -850,17 +920,22 @@ describe('SettingsView account access', () => {
     expect(statusBefore.props.accessibilityRole).toBeUndefined();
 
     act(() => { fireEvent(toggle(), 'valueChange', true); });
-    expect(screen.getByText('Saving…')).toBe(statusBefore);
+    expect(toggle()).toBeChecked();
+    expect(screen.queryByText(/Saving/)).toBeNull();
+    expect(statusBefore).toHaveTextContent('');
     expect(statusBefore.props.accessibilityRole).toBeUndefined();
 
     await act(async () => { rejectSave(new Error('Storage full')); });
+    expect(toggle()).not.toBeChecked();
     expect(screen.getByText('Could not save diagnostics setting.')).toBe(statusBefore);
     expect(screen.getByRole('alert')).toBe(statusBefore);
     expect(props.onError).toHaveBeenCalledWith('Save diagnostics setting', expect.any(Error));
     expect(toggle()).toBeEnabled();
 
     act(() => { fireEvent(toggle(), 'valueChange', true); });
-    expect(screen.getByText('Saving…')).toBe(statusBefore);
+    expect(toggle()).toBeChecked();
+    expect(screen.queryByText(/Saving/)).toBeNull();
+    expect(statusBefore).toHaveTextContent('');
     expect(statusBefore.props.accessibilityRole).toBeUndefined();
 
     await act(async () => { resolveRetry(); });
@@ -896,7 +971,7 @@ describe('SettingsView account access', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
-  it('omits focusable, accessible, and accessibilityRole on RN Web Switches, sets aria-busy, and dims disabled switchFace', async () => {
+  it('omits focusable, accessible, and accessibilityRole on RN Web Switches, never dims during fast local saves, and dims only semantically disabled switchFace', async () => {
     const platformMock = jest.replaceProperty(Platform, 'OS', 'web');
     try {
       const { props } = invitationSettings();
@@ -922,20 +997,21 @@ describe('SettingsView account access', () => {
         expect(sw.props.accessibilityRole).toBeUndefined();
         expect(sw.props.accessibilityLabel).toBeTruthy();
         expect(sw.props.accessibilityState).toBeDefined();
-        expect(sw.props['aria-busy']).toBe(false);
+        expect(sw.props['aria-busy']).toBeUndefined();
       }
 
-      // Trigger saving on both switches: aria-busy becomes true and switchFace dims to opacity 0.5.
+      // Trigger saving on both switches: neither sets aria-busy nor dims switchFace.
       act(() => {
         fireEvent(switches[0], 'valueChange', true);
         fireEvent(switches[1], 'valueChange', true);
       });
-      const busySwitches = screen.UNSAFE_getAllByType(Switch);
-      for (const sw of busySwitches) {
-        expect(sw.props['aria-busy']).toBe(true);
+      const activeSwitches = screen.UNSAFE_getAllByType(Switch);
+      for (const sw of activeSwitches) {
+        expect(sw.props.value).toBe(true);
+        expect(sw.props['aria-busy']).toBeUndefined();
         const face = sw.parent?.children[1];
         const faceStyle = StyleSheet.flatten((face as { props: { style: ViewStyle } }).props.style);
-        expect(faceStyle.opacity).toBe(0.5);
+        expect(faceStyle.opacity).toBeUndefined();
       }
 
       await act(async () => {
@@ -943,30 +1019,33 @@ describe('SettingsView account access', () => {
         resolveVerbose();
       });
 
-      // Externally disabled verbose switch (no onChange) also dims switchFace.
+      // Semantically disabled verbose switch (no onChange) dims switchFace, while screenSecurity busy stays undimmed.
       rerender(
         <SettingsView
           {...props}
           screenSecurity={{ enabled: false, busy: true, onChange: onChangeSec }}
         />,
       );
-      for (const sw of screen.UNSAFE_getAllByType(Switch)) {
-        const face = sw.parent?.children[1];
-        const faceStyle = StyleSheet.flatten((face as { props: { style: ViewStyle } }).props.style);
-        expect(faceStyle.opacity).toBe(0.5);
-      }
+      const rerendered = screen.UNSAFE_getAllByType(Switch);
+      const secFaceStyle = StyleSheet.flatten((rerendered[0].parent?.children[1] as { props: { style: ViewStyle } }).props.style);
+      const verboseFaceStyle = StyleSheet.flatten((rerendered[1].parent?.children[1] as { props: { style: ViewStyle } }).props.style);
+      expect(secFaceStyle.opacity).toBeUndefined();
+      expect(verboseFaceStyle.opacity).toBe(0.5);
     } finally {
       platformMock.restore();
     }
   });
 
-  it('prevents same-tick rapid double-taps on enableNotifications, changeTheme, and clearCrash via synchronous ref guards', async () => {
+  it('prevents same-tick rapid double-taps on enableNotifications and clearCrash, deduplicates same-option theme tap, and allows instant theme switching', async () => {
     const { props } = invitationSettings();
     let resolveEnable!: () => void;
-    let resolveTheme!: () => void;
+    let resolveLight!: () => void;
+    let resolveSystem!: () => void;
     let resolveCrash!: () => void;
     const onEnable = jest.fn(() => new Promise<void>(resolve => { resolveEnable = resolve; }));
-    const onChangeTheme = jest.fn(() => new Promise<void>(resolve => { resolveTheme = resolve; }));
+    const onChangeTheme = jest.fn<Promise<void>, [ThemePreference]>()
+      .mockImplementationOnce(() => new Promise<void>(resolve => { resolveLight = resolve; }))
+      .mockImplementationOnce(() => new Promise<void>(resolve => { resolveSystem = resolve; }));
     jest.mocked(loadCrashReport).mockResolvedValueOnce('Fatal uncaught error: 1');
     jest.mocked(clearCrashReport).mockImplementationOnce(() => new Promise<void>(resolve => { resolveCrash = resolve; }));
 
@@ -988,19 +1067,20 @@ describe('SettingsView account access', () => {
       fireEvent.press(notifBtn);
       fireEvent.press(notifBtn);
       fireEvent.press(lightBtn);
+      fireEvent.press(lightBtn);
       fireEvent.press(systemBtn);
       fireEvent.press(crashBtn);
       fireEvent.press(crashBtn);
     });
 
     expect(onEnable).toHaveBeenCalledTimes(1);
-    expect(onChangeTheme).toHaveBeenCalledTimes(1);
-    expect(onChangeTheme).toHaveBeenCalledWith('light');
+    expect(onChangeTheme.mock.calls).toEqual([['light'], ['system']]);
     expect(clearCrashReport).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       resolveEnable();
-      resolveTheme();
+      resolveLight();
+      resolveSystem();
       resolveCrash();
     });
   });
@@ -1027,7 +1107,7 @@ describe('SettingsView account access', () => {
     }
   });
 
-  it('aligns VerboseDeliveryCard typography with ScreenSecurityCard, reserves switch status height, and shows inline theme error instead of Alert.alert', async () => {
+  it('aligns VerboseDeliveryCard typography with ScreenSecurityCard, collapses idle switch status height, and shows inline theme error instead of Alert.alert', async () => {
     const { props } = invitationSettings();
     const onChangeTheme = jest.fn<Promise<void>, [ThemePreference]>()
       .mockRejectedValueOnce(new Error('Disk full'))
@@ -1054,9 +1134,9 @@ describe('SettingsView account access', () => {
     expect(verboseCard.gap).toBe(secCard.gap);
     expect(verboseCard.gap).toBe(8);
 
-    // Reserved status slot height prevents 20px 0ms layout shift when toggling switches.
-    expect(StyleSheet.flatten(screen.getByTestId('screen-security-status').props.style).minHeight).toBeGreaterThanOrEqual(20);
-    expect(StyleSheet.flatten(screen.getByTestId('verbose-delivery-status').props.style).minHeight).toBeGreaterThanOrEqual(20);
+    // Idle switch status rows collapse without reserving 20px dead height since Saving… is gone.
+    expect(StyleSheet.flatten(screen.getByTestId('screen-security-status').props.style).height).toBe(0);
+    expect(StyleSheet.flatten(screen.getByTestId('verbose-delivery-status').props.style).height).toBe(0);
 
     // Theme save rejection shows inline alert feedback instead of Web-no-op Alert.alert.
     await act(async () => { fireEvent.press(screen.getByText('Light')); });
@@ -1093,9 +1173,15 @@ describe('SettingsView Appearance Color mode buttons', () => {
     jest.useRealTimers();
   });
 
-  it('wraps Color mode radios in a labeled radiogroup and exposes busy state while saving', async () => {
-    let finishTheme!: () => void;
-    const onChangeTheme = jest.fn(() => new Promise<void>(resolve => { finishTheme = resolve; }));
+  it('wraps Color mode radios in a labeled radiogroup, updates optimistically without busy-disabling, and rolls back only on latest failure', async () => {
+    let rejectLight!: (err: Error) => void;
+    let resolveSystem!: () => void;
+    let rejectRetry!: (err: Error) => void;
+    const onChangeTheme = jest.fn<Promise<void>, [ThemePreference]>()
+      .mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectLight = reject; }))
+      .mockImplementationOnce(() => new Promise<void>(resolve => { resolveSystem = resolve; }))
+      .mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectRetry = reject; }));
+    const onError = jest.fn();
 
     render(
       <ThemeContext.Provider value="dark">
@@ -1105,7 +1191,7 @@ describe('SettingsView Appearance Color mode buttons', () => {
             onAccept: jest.fn(), onDecline: jest.fn(), onBlock: jest.fn() }}
           lastError=""
           onClearError={() => {}}
-          onError={() => {}}
+          onError={onError}
           themePreference="dark"
           onChangeTheme={onChangeTheme}
           onBack={() => {}}
@@ -1119,27 +1205,39 @@ describe('SettingsView Appearance Color mode buttons', () => {
 
     const radios = () => screen.UNSAFE_getAllByProps({ accessibilityRole: 'radio' });
     for (const radio of radios()) {
-      expect(radio.props.accessibilityState.busy).toBe(false);
+      expect(radio.props.disabled).toBeUndefined();
+      expect(radio.props['aria-busy']).toBeUndefined();
     }
 
+    // Immediate optimistic selection without disabling any radio.
     act(() => { fireEvent.press(screen.getByText('Light')); });
     expect(onChangeTheme).toHaveBeenCalledWith('light');
     for (const [index, option] of THEME_OPTIONS.entries()) {
       expect(radios()[index].props.accessibilityState).toEqual({
-        checked: option === 'dark',
-        disabled: true,
-        busy: true,
+        checked: option === 'light',
       });
+      expect(radios()[index].props.disabled).toBeUndefined();
     }
 
-    await act(async () => finishTheme());
-    for (const [index, option] of THEME_OPTIONS.entries()) {
-      expect(radios()[index].props.accessibilityState).toEqual({
-        checked: option === 'dark',
-        disabled: false,
-        busy: false,
-      });
-    }
+    // Switching to System while Light is still pending stays interruptible; superseded Light failure must not clobber System.
+    act(() => { fireEvent.press(screen.getByText('System')); });
+    expect(onChangeTheme).toHaveBeenLastCalledWith('system');
+    expect(radios()[0].props.accessibilityState).toEqual({ checked: true });
+
+    await act(async () => rejectLight(new Error('stale failure')));
+    expect(radios()[0].props.accessibilityState).toEqual({ checked: true });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(onError).not.toHaveBeenCalled();
+
+    await act(async () => resolveSystem());
+
+    // Failure on the latest tap rolls back to confirmed themePreference ('dark') and surfaces an inline alert.
+    act(() => { fireEvent.press(screen.getByText('Light')); });
+    expect(radios()[1].props.accessibilityState).toEqual({ checked: true });
+    await act(async () => rejectRetry(new Error('Disk full')));
+    expect(radios()[2].props.accessibilityState).toEqual({ checked: true });
+    expect(screen.getByRole('alert')).toHaveTextContent(/Could not save appearance/i);
+    expect(onError).toHaveBeenCalledWith('Save appearance', expect.any(Error));
   });
 
   it('keeps consistent equal-flex centered styling and single-line labels across themePreference switches', async () => {

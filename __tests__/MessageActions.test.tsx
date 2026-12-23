@@ -1,13 +1,15 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import { Alert, Platform, StyleSheet } from 'react-native';
+import { Alert, Keyboard, Platform, StyleSheet } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import ChatView from '../src/views/ChatView';
 import ChatOverview, { type Chat } from '../src/views/ChatOverview';
 import { ScreenPrivacy } from '../src/components/ScreenPrivacy';
 import { ApiError } from '../src/service/api';
 import type { ChatMessage } from '../src/service/Messenger';
-import { palettes } from '../src/theme/lucidColors';
+import { PROFILE_LIMITS } from '../src/service/profileLimits';
+import { palettes, type ThemeMode } from '../src/theme/lucidColors';
 import { ThemeContext } from '../src/theme/useTheme';
+import { INPUT_WARNING_COLORS } from '../src/views/profileInputLimit';
 import { chatProps } from '../test/chatProps';
 
 const mockInputFocus = jest.fn();
@@ -291,7 +293,52 @@ describe('ChatView message actions', () => {
     expect(onDeleteMessage).toHaveBeenCalledWith('peer-1', 'p1');
   });
 
-  it('provides a focusable Message options button on text rows without triggering retry', async () => {
+  it('hides permanent 3-dots options button on mobile while supporting long-press on bubble and row gutter', async () => {
+    for (const os of ['android', 'ios'] as const) {
+      Platform.OS = os;
+      const { unmount } = render(
+        <ChatView
+          {...chatProps}
+          chatPartnerName="Alice"
+          messages={[
+            textMsg({ id: 'm-mob', text: 'Mobile msg', isSent: true }),
+            photoMsg({ id: 'p-mob' }),
+          ]}
+          peer="peer-1"
+          onDeleteMessage={jest.fn(async () => {})}
+        />,
+      );
+      await act(async () => {});
+
+      expect(screen.queryByTestId('message-options-m-mob')).toBeNull();
+      expect(screen.queryByTestId('message-options-p-mob')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Message options' })).toBeNull();
+      expect(screen.UNSAFE_queryAllByProps({ name: 'ellipsis-vertical' })).toHaveLength(0);
+
+      // Row gutters are hidden from assistive technology yet open the action sheet on long-press.
+      const textGutter = screen.getByTestId('message-gutter-m-mob', { includeHiddenElements: true });
+      expect(textGutter.props.accessible).toBe(false);
+      expect(textGutter.props.accessibilityElementsHidden).toBe(true);
+      expect(textGutter.props.importantForAccessibility).toBe('no-hide-descendants');
+      expect(textGutter.props['aria-hidden']).toBe(true);
+      expect(textGutter.props.focusable).toBe(false);
+      expect(textGutter.props.tabIndex).toBe(-1);
+
+      await longPress(textGutter);
+      expect(screen.getByText('Copy text')).toBeTruthy();
+      expect(screen.getByText('Delete locally')).toBeTruthy();
+      await tap(screen.getByText('Cancel'));
+
+      await longPress(screen.getByTestId('message-gutter-p-mob', { includeHiddenElements: true }));
+      expect(screen.queryByText('Copy text')).toBeNull();
+      expect(screen.getByText('Reply')).toBeTruthy();
+      expect(screen.getByText('Delete locally')).toBeTruthy();
+      unmount();
+    }
+  });
+
+  it('provides a focusable Message options button on web text rows without triggering retry', async () => {
+    Platform.OS = 'web';
     const onRetry = jest.fn(async () => {});
     renderChat([textMsg({ id: 'm-opt', text: 'Failed msg', isSent: true, failed: true })], { onRetry });
 
@@ -301,10 +348,11 @@ describe('ChatView message actions', () => {
     expect(onRetry).not.toHaveBeenCalled();
     expect(screen.getByText('Copy text')).toBeTruthy();
     expect(screen.getByText('Reply')).toBeTruthy();
-    expect(screen.getByText('Delete locally')).toBeTruthy();
+    expect(screen.getByText('Delete unsent message')).toBeTruthy();
   });
 
-  it('provides a focusable Message options button on photo rows without opening the photo viewer', async () => {
+  it('provides a focusable Message options button on web photo rows without opening the photo viewer', async () => {
+    Platform.OS = 'web';
     const onLoadPhoto = jest.fn(async () => '/9j/4AAQ==');
     renderChat([photoMsg({ id: 'p-opt' })], { onLoadPhoto });
     await screen.findByLabelText('Sent photo');
@@ -320,7 +368,7 @@ describe('ChatView message actions', () => {
 
   it('opens message options and starts reply via accessibilityActions on the text bubble Pressable', async () => {
     renderChat([textMsg({ id: 'm-a11y', text: 'Accessible text' })]);
-    const bubble = screen.getByTestId('message-row-m-a11y').findByType('Pressable' as any);
+    const bubble = screen.getByTestId('message-body-m-a11y');
     expect(bubble.props.accessibilityActions).toEqual([
       { name: 'options', label: 'Message options' },
       { name: 'reply', label: 'Reply' },
@@ -345,7 +393,7 @@ describe('ChatView message actions', () => {
       textMsg({ id: 'm-a11y-held', text: 'Regular text' }),
       textMsg({ id: 'm-held', text: 'Held text', isSent: true, held: true }),
     ]);
-    const bubble = screen.getByTestId('message-row-m-a11y-held').findByType('Pressable' as any);
+    const bubble = screen.getByTestId('message-body-m-a11y-held');
     expect(bubble.props.accessibilityActions).toEqual([{ name: 'options', label: 'Message options' }]);
 
     await act(async () => {
@@ -359,7 +407,7 @@ describe('ChatView message actions', () => {
     const onRetry = jest.fn(() => new Promise<void>((_resolve, reject) => { rejectRetry = reject; }));
     renderChat([textMsg({ id: 'm-retry', text: 'Retry me', isSent: true, failed: true })], { onRetry });
 
-    const bubble = () => screen.getByTestId('message-row-m-retry').findByType('Pressable' as any);
+    const bubble = () => screen.getByTestId('message-body-m-retry');
     expect(screen.UNSAFE_queryAllByProps({ name: 'alert-circle' })).toHaveLength(1);
     expect(screen.UNSAFE_queryAllByProps({ name: 'time-outline' })).toHaveLength(0);
 
@@ -406,7 +454,7 @@ describe('ChatView message actions', () => {
 
     expect(screen.getByText(/delivery uncertain — tap to retry/)).toBeTruthy();
 
-    const bubble = () => screen.getByTestId('message-row-m-exact').findByType('Pressable' as any);
+    const bubble = () => screen.getByTestId('message-body-m-exact');
     fireEvent.press(bubble());
     expect(onRetry).toHaveBeenCalledWith('peer-1', 'm-exact');
 
@@ -788,7 +836,7 @@ describe('ChatView message actions', () => {
       { onRetry, onReadProtection: async () => false, onReadGrant: async () => false },
     );
 
-    const bubble = () => screen.getByTestId('message-row-m-dec').findByType('Pressable' as any);
+    const bubble = () => screen.getByTestId('message-body-m-dec');
     expect(bubble().props['aria-busy']).toBe(false);
     fireEvent.press(bubble());
     expect(bubble().props['aria-busy']).toBe(true);
@@ -799,7 +847,7 @@ describe('ChatView message actions', () => {
     await longPress(screen.getByText(/Retry icon check/));
     await tap(screen.getByText('Reply'));
 
-    for (const iconName of ['ellipsis-vertical', 'send', 'close']) {
+    for (const iconName of ['send', 'close']) {
       const icon = screen.UNSAFE_getByProps({ name: iconName });
       expect(icon.props.accessible).toBe(false);
       expect(icon.props.accessibilityElementsHidden).toBe(true);
@@ -814,9 +862,25 @@ describe('ChatView message actions', () => {
     expect(pencil.props.accessibilityElementsHidden).toBe(true);
     expect(pencil.props.importantForAccessibility).toBe('no-hide-descendants');
     expect(pencil.props['aria-hidden']).toBe(true);
+
+    // On web, ellipsis-vertical options icon is rendered and hidden from assistive technology.
+    Platform.OS = 'web';
+    render(
+      <ChatView
+        {...chatProps}
+        chatPartnerName="Alice"
+        messages={[textMsg({ id: 'm-web-dec', text: 'Web icon check' })]}
+        peer="peer-1"
+      />,
+    );
+    const ellipsis = screen.UNSAFE_getByProps({ name: 'ellipsis-vertical' });
+    expect(ellipsis.props.accessible).toBe(false);
+    expect(ellipsis.props.accessibilityElementsHidden).toBe(true);
+    expect(ellipsis.props.importantForAccessibility).toBe('no-hide-descendants');
+    expect(ellipsis.props['aria-hidden']).toBe(true);
   });
 
-  it('hardens Profile rename modal with savingRef double-submit guard, error clear on edit, safe-area insets, header role, and busy states', async () => {
+  it('hardens Profile rename modal with savingRef double-submit guard, error clear on edit, safe-area insets, header role, and no Saving... swap', async () => {
     mockSafeAreaInsets = { top: 28, bottom: 34 };
     let rejectFirst!: (err: Error) => void;
     let resolveSecond!: () => void;
@@ -850,12 +914,15 @@ describe('ChatView message actions', () => {
     expect(saveBtn().props.accessibilityState).toEqual({ disabled: false, busy: false });
     expect(cancelBtn().props.accessibilityState).toEqual({ disabled: false, busy: false });
 
-    // Two synchronous presses in the same tick must invoke onRename only once (savingRef guard)
+    // Two synchronous presses in the same tick must invoke onRename only once (savingRef guard),
+    // and never swap "Save" to "Saving...".
     act(() => {
       fireEvent.press(saveBtn());
       fireEvent.press(saveBtn());
     });
     expect(onRename).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Save')).toBeTruthy();
+    expect(screen.queryByText(/Saving/i)).toBeNull();
     expect(saveBtn().props.accessibilityState).toEqual({ disabled: true, busy: true });
     expect(cancelBtn().props.accessibilityState).toEqual({ disabled: true, busy: true });
     expect(saveBtn().props['aria-busy']).toBe(true);
@@ -873,6 +940,363 @@ describe('ChatView message actions', () => {
     expect(onRename).toHaveBeenCalledTimes(2);
     await act(async () => { resolveSecond(); });
     expect(screen.getByText('Safety number')).toBeTruthy();
+  });
+
+  it('applies soft grapheme limits with progressive disclosure, reserved supporting row, and 4-state ladder to Contact Rename', async () => {
+    const onRename = jest.fn(async () => {});
+    renderChat([textMsg()], {
+      onRename,
+      onReadProtection: async () => false,
+      onReadGrant: async () => false,
+    });
+
+    await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+    await tap(screen.getByLabelText('Edit display name'));
+
+    const input = screen.getByLabelText('Contact name');
+    const saveBtn = () => screen.getByRole('button', { name: 'Save' });
+    expect(input.props.maxLength).toBeUndefined();
+    expect(input.props.accessibilityHint).toBe(`Maximum ${PROFILE_LIMITS.displayName} characters`);
+    expect(input.props['aria-invalid']).toBe(false);
+
+    // Reserved supporting row below input with tabular-nums counter hidden from assistive tech when silent.
+    const supportingRow = screen.getByTestId('contact-name-supporting-row');
+    expect(StyleSheet.flatten(supportingRow.props.style).minHeight).toBeGreaterThanOrEqual(20);
+    const field = supportingRow.parent!;
+    let inputBranch = input;
+    while (inputBranch.parent && inputBranch.parent !== field) {
+      inputBranch = inputBranch.parent;
+    }
+    expect(inputBranch.parent).toBe(field);
+    expect(field.children.indexOf(supportingRow)).toBeGreaterThan(field.children.indexOf(inputBranch));
+    const hiddenCounter = screen.getByTestId('contact-name-counter', { includeHiddenElements: true });
+    expect(StyleSheet.flatten(hiddenCounter.props.style).fontVariant).toEqual(['tabular-nums']);
+    expect(hiddenCounter.props.accessibilityLiveRegion).toBeUndefined();
+    expect(hiddenCounter.props['aria-live']).toBeUndefined();
+    expect(hiddenCounter.props['aria-hidden']).toBe(true);
+    expect(hiddenCounter.props.accessibilityElementsHidden).toBe(true);
+
+    // 44 chars (<75% / 16 left): stays hidden while focused.
+    fireEvent(input, 'focus');
+    fireEvent.changeText(input, 'a'.repeat(44));
+    expect(screen.queryByText(/left/)).toBeNull();
+    expect(StyleSheet.flatten(input.props.style).borderColor).toBe(palettes.dark.primary);
+    expect(saveBtn().props.disabled).toBe(false);
+
+    // 45 chars (75% / 15 left): muted while focused, hidden when blurred.
+    fireEvent.changeText(input, 'a'.repeat(45));
+    const mutedCounter = screen.getByText('15 left');
+    expect(StyleSheet.flatten(mutedCounter.props.style).color).toBe(palettes.dark.onSurfaceVariant);
+    expect(mutedCounter.props.accessibilityLabel).toBe('15 characters remaining');
+    expect(mutedCounter.props.accessibilityLiveRegion).toBeUndefined();
+    fireEvent(input, 'blur');
+    expect(screen.queryByText('15 left')).toBeNull();
+
+    // 54 chars (6 left, last 10%): warning amber, focused border, valid.
+    fireEvent(input, 'focus');
+    fireEvent.changeText(input, 'a'.repeat(54));
+    const warnCounter = screen.getByText('6 left');
+    expect(StyleSheet.flatten(warnCounter.props.style).color).toBe(INPUT_WARNING_COLORS.dark);
+    expect(StyleSheet.flatten(input.props.style).borderColor).toBe(palettes.dark.primary);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(saveBtn().props.disabled).toBe(false);
+
+    // 60 chars (0 left): warning amber and valid, Save stays enabled, hides on blur.
+    fireEvent.changeText(input, 'a'.repeat(60));
+    const zeroCounter = screen.getByText('0 left');
+    expect(StyleSheet.flatten(zeroCounter.props.style).color).toBe(INPUT_WARNING_COLORS.dark);
+    expect(input.props['aria-invalid']).toBe(false);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(saveBtn().props.disabled).toBe(false);
+    fireEvent(input, 'blur');
+    expect(screen.queryByText('0 left')).toBeNull();
+
+    // 63 chars (-3): keeps full pasted text, red counter + red border + leading alert + Save disabled even blurred.
+    const overText = 'a'.repeat(63);
+    fireEvent.changeText(input, overText);
+    expect(input.props.value).toBe(overText);
+    expect(input.props['aria-invalid']).toBe(true);
+    const errorCounter = screen.getByText('-3');
+    expect(StyleSheet.flatten(errorCounter.props.style).color).toBe(palettes.dark.errorText);
+    expect(errorCounter.props.accessibilityLabel).toBe('3 characters over the 60-character limit');
+    expect(StyleSheet.flatten(input.props.style).borderColor).toBe(palettes.dark.errorText);
+    expect(screen.getByRole('alert')).toHaveTextContent('Display name must be 60 characters or less.');
+    expect(saveBtn().props.disabled).toBe(true);
+    expect(saveBtn().props.accessibilityState).toEqual({ disabled: true, busy: false });
+
+    // Neither pressing Save nor submitting via keyboard bypasses the limit error.
+    await tap(saveBtn());
+    await act(async () => { fireEvent(input, 'submitEditing'); });
+    expect(onRename).not.toHaveBeenCalled();
+
+    // Grapheme clusters & trimmed whitespace: 60 emojis or padded 60 chars are valid; 61 emojis are over limit.
+    fireEvent(input, 'focus');
+    fireEvent.changeText(input, '🚆'.repeat(60));
+    expect(screen.getByText('0 left')).toBeTruthy();
+    expect(saveBtn().props.disabled).toBe(false);
+
+    fireEvent.changeText(input, '👨‍👩‍👧‍👦'.repeat(61));
+    expect(screen.getByText('-1')).toBeTruthy();
+    expect(saveBtn().props.disabled).toBe(true);
+
+    fireEvent.changeText(input, `  ${'a'.repeat(60)}  `);
+    expect(screen.getByText('0 left')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(saveBtn().props.disabled).toBe(false);
+
+    await tap(saveBtn());
+    expect(onRename).toHaveBeenCalledWith(`  ${'a'.repeat(60)}  `);
+  });
+
+  it.each(['dark', 'light'] as ThemeMode[])('uses theme-matched amber warning and error colors in Contact Rename (%s mode)', async (mode) => {
+    render(
+      <ThemeContext.Provider value={mode}>
+        <ChatView
+          {...chatProps}
+          chatPartnerName="Alice"
+          messages={[textMsg()]}
+          peer="peer-1"
+          onReadProtection={async () => false}
+          onReadGrant={async () => false}
+        />
+      </ThemeContext.Provider>,
+    );
+    await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+    await tap(screen.getByLabelText('Edit display name'));
+
+    const input = screen.getByLabelText('Contact name');
+    fireEvent(input, 'focus');
+    fireEvent.changeText(input, 'a'.repeat(54));
+    expect(StyleSheet.flatten(screen.getByText('6 left').props.style).color).toBe(INPUT_WARNING_COLORS[mode]);
+
+    fireEvent.changeText(input, 'a'.repeat(62));
+    expect(StyleSheet.flatten(screen.getByText('-2').props.style).color).toBe(palettes[mode].errorText);
+    expect(StyleSheet.flatten(input.props.style).borderColor).toBe(palettes[mode].errorText);
+  });
+
+  it('tracks keyboard height and avoids keyboard occlusion in Contact Rename on both Android and iOS', async () => {
+    mockSafeAreaInsets = { top: 28, bottom: 34 };
+    const listeners: Record<string, Set<(event?: any) => void>> = {};
+    const addListenerSpy = jest.spyOn(Keyboard, 'addListener').mockImplementation((event: string, listener: any) => {
+      (listeners[event] ??= new Set()).add(listener);
+      return {
+        remove: () => {
+          listeners[event]?.delete(listener);
+        },
+      } as any;
+    });
+    const emitKeyboard = (event: string, payload?: any) =>
+      act(() => { listeners[event]?.forEach((fn) => fn(payload)); });
+
+    try {
+      // Android: keyboardDidShow/Hide + behavior="height" + upper-half alignment + dynamic paddingBottom.
+      Platform.OS = 'android';
+      const androidView = render(
+        <ChatView
+          {...chatProps}
+          chatPartnerName="Alice"
+          messages={[textMsg()]}
+          peer="peer-1"
+          onReadProtection={async () => false}
+          onReadGrant={async () => false}
+        />,
+      );
+
+      await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+      const profileScrollStyle = StyleSheet.flatten(screen.getByTestId('contact-modal-scroll').props.contentContainerStyle);
+      expect(profileScrollStyle.justifyContent).toBe('center');
+      expect(profileScrollStyle.paddingBottom).toBe(34 + 16);
+      // Only ChatView's outer keyboardDidShow/Hide listeners are registered while on profile card.
+      expect(listeners.keyboardDidShow?.size ?? 0).toBe(1);
+
+      await tap(screen.getByLabelText('Edit display name'));
+      expect(listeners.keyboardDidShow?.size).toBe(2);
+      expect(listeners.keyboardDidHide?.size).toBe(2);
+      expect(listeners.keyboardWillShow?.size ?? 0).toBe(0);
+
+      const backdrop = () => screen.getByTestId('contact-modal-backdrop');
+      const kav = () => screen.getByTestId('contact-modal-keyboard-avoiding');
+      const modalScrollStyle = () => StyleSheet.flatten(screen.getByTestId('contact-modal-scroll').props.contentContainerStyle);
+      expect(StyleSheet.flatten(backdrop().props.style).flex).toBe(1);
+      expect(kav().props.behavior).toBeUndefined();
+      expect(kav().props.enabled).toBe(false);
+      expect(modalScrollStyle().justifyContent).toBe('center');
+      expect(modalScrollStyle().paddingTop).toBe(28 + 16);
+      expect(modalScrollStyle().paddingBottom).toBe(34 + 16);
+
+      emitKeyboard('keyboardDidShow', { endCoordinates: { height: 320 } });
+      expect(kav().props.behavior).toBeUndefined();
+      expect(kav().props.enabled).toBe(false);
+      expect(modalScrollStyle().justifyContent).toBe('flex-start');
+      expect(modalScrollStyle().paddingTop).toBe(28 + 24);
+      expect(modalScrollStyle().paddingBottom).toBe(34 + 16 + 320);
+
+      emitKeyboard('keyboardDidHide');
+      expect(kav().props.enabled).toBe(false);
+      expect(modalScrollStyle().justifyContent).toBe('center');
+      expect(modalScrollStyle().paddingTop).toBe(28 + 16);
+      expect(modalScrollStyle().paddingBottom).toBe(34 + 16);
+
+      // Returning to profile removes rename keyboard listeners and restores centered layout.
+      await tap(screen.getByRole('button', { name: 'Cancel' }));
+      expect(listeners.keyboardDidShow?.size).toBe(1);
+      expect(listeners.keyboardDidHide?.size).toBe(1);
+      expect(modalScrollStyle().justifyContent).toBe('center');
+      expect(modalScrollStyle().paddingBottom).toBe(34 + 16);
+      androidView.unmount();
+
+      // iOS: registers keyboardWillShow/Hide AND keyboardDidShow/Hide + behavior="padding".
+      Platform.OS = 'ios';
+      const iosView = render(
+        <ChatView
+          {...chatProps}
+          chatPartnerName="Alice"
+          messages={[textMsg()]}
+          peer="peer-1"
+          onReadProtection={async () => false}
+          onReadGrant={async () => false}
+        />,
+      );
+
+      await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+      await tap(screen.getByLabelText('Edit display name'));
+      expect(listeners.keyboardWillShow?.size).toBe(2);
+      expect(listeners.keyboardWillHide?.size).toBe(2);
+      expect(listeners.keyboardDidShow?.size).toBe(1);
+      expect(listeners.keyboardDidHide?.size).toBe(1);
+
+      expect(kav().props.behavior).toBe('padding');
+      expect(kav().props.enabled).toBe(true);
+      expect(modalScrollStyle().justifyContent).toBe('center');
+
+      emitKeyboard('keyboardWillShow', { endCoordinates: { height: 336 } });
+      expect(modalScrollStyle().justifyContent).toBe('flex-start');
+      expect(modalScrollStyle().paddingBottom).toBe(34 + 16 + 336);
+
+      emitKeyboard('keyboardWillHide');
+      expect(modalScrollStyle().justifyContent).toBe('center');
+      expect(modalScrollStyle().paddingBottom).toBe(34 + 16);
+
+      await tap(screen.getByRole('button', { name: 'Cancel' }));
+      expect(listeners.keyboardDidShow?.size ?? 0).toBe(0);
+      expect(listeners.keyboardWillShow?.size).toBe(1);
+      iosView.unmount();
+    } finally {
+      addListenerSpy.mockRestore();
+    }
+  });
+
+  it('places selectable @username inside Identity Hero and orders Contact Info sections Hero -> Messaging -> Privacy and security -> Danger zone', async () => {
+    const onReadBlocked = jest.fn(async () => []);
+    const onBlockContact = jest.fn(async () => {});
+    const onUnblockContact = jest.fn(async () => {});
+    const onClearChat = jest.fn();
+    const onDeleteChat = jest.fn();
+    const { rerender } = render(
+      <ChatView
+        {...chatProps}
+        chatPartnerName="Alice"
+        username="alice_handle"
+        messages={[textMsg()]}
+        peer="peer-1"
+        onReadProtection={async () => true}
+        onReadGrant={async () => true}
+      />,
+    );
+
+    await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+
+    const hero = screen.getByTestId('contact-identity-hero');
+    const messaging = screen.getByTestId('contact-messaging-section');
+    const security = screen.getByTestId('contact-security-section');
+    expect(screen.queryByTestId('contact-danger-section')).toBeNull();
+
+    // @username sits inside Identity Hero, directly under nickname, selectable with explicit accessibilityLabel.
+    const handle = screen.getByLabelText('Username @alice_handle');
+    expect(handle.props.selectable).toBe(true);
+    expect(handle).toHaveTextContent('@alice_handle');
+    expect(hero.findByProps({ accessibilityLabel: 'Username @alice_handle' })).toBeTruthy();
+
+    // Verify clean top-to-bottom section order inside the profile card.
+    const card = hero.parent!;
+    const cardChildren = card.children.filter((c: any) => typeof c === 'object' && c?.props?.testID);
+    expect(cardChildren.map((c: any) => c.props.testID)).toEqual([
+      'contact-identity-hero',
+      'contact-messaging-section',
+      'contact-security-section',
+    ]);
+    expect(messaging.findByProps({ accessibilityRole: 'header' })).toHaveTextContent('Messaging');
+    expect(security.findByProps({ accessibilityRole: 'header' })).toHaveTextContent('Privacy and security');
+
+    // When danger callbacks are provided, Danger zone renders isolated at the bottom.
+    await act(async () => {
+      rerender(
+        <ChatView
+          {...chatProps}
+          chatPartnerName="Alice"
+          username="alice_handle"
+          messages={[textMsg()]}
+          peer="peer-1"
+          onReadProtection={async () => true}
+          onReadGrant={async () => true}
+          onReadBlocked={onReadBlocked}
+          onBlockContact={onBlockContact}
+          onUnblockContact={onUnblockContact}
+          onClearChat={onClearChat}
+          onDeleteChat={onDeleteChat}
+        />,
+      );
+    });
+
+    const danger = screen.getByTestId('contact-danger-section');
+    const updatedCardChildren = danger.parent!.children.filter((c: any) => typeof c === 'object' && c?.props?.testID);
+    expect(updatedCardChildren.map((c: any) => c.props.testID)).toEqual([
+      'contact-identity-hero',
+      'contact-messaging-section',
+      'contact-security-section',
+      'contact-danger-section',
+    ]);
+    expect(danger.findByProps({ accessibilityRole: 'header' })).toHaveTextContent('Danger zone');
+
+    const blockText = screen.getByText('Block Alice');
+    expect(StyleSheet.flatten(blockText.props.style).color).toBe(palettes.dark.errorText);
+    await tap(screen.getByRole('button', { name: 'Block Alice' }));
+    expect(screen.getByRole('header', { name: 'Block Alice?' })).toBeTruthy();
+    expect(onBlockContact).not.toHaveBeenCalled();
+    await tap(screen.getByRole('button', { name: 'Block' }));
+    expect(onBlockContact).toHaveBeenCalledTimes(1);
+    expect(onBlockContact).toHaveBeenCalledWith('peer-1');
+  });
+
+  it.each<[string, ChatMessage, string]>([
+    ['pending text', textMsg({ id: 's-pending', text: 'Sending text', isSent: true, pending: true }), 'Cancel sending'],
+    ['uploading photo', photoMsg({ id: 's-up', photo: { state: 'uploading', transfer: 't-up' } }), 'Cancel sending'],
+    ['queued photo', photoMsg({ id: 's-q', photo: { state: 'queued', transfer: 't-q' } }), 'Cancel sending'],
+    ['held text', textMsg({ id: 's-held', text: 'Held text', isSent: true, held: true }), 'Delete unsent message'],
+    ['failed text', textMsg({ id: 's-fail', text: 'Failed text', isSent: true, failed: true }), 'Delete unsent message'],
+    ['deliveryDenied text', textMsg({ id: 's-denied', text: 'Denied text', isSent: true, failed: true, failureReason: 'deliveryDenied' }), 'Delete unsent message'],
+    ['cancelled text', textMsg({ id: 's-cancel', text: 'Cancelled text', isSent: true, cancelled: true }), 'Delete unsent message'],
+    ['not sent textOutcome', textMsg({ id: 's-notsent', text: 'Not sent text', isSent: true, textOutcome: 'not sent' }), 'Delete unsent message'],
+    ['failed photo', photoMsg({ id: 's-pfail', photo: { state: 'failed', transfer: 't-pf' } }), 'Delete unsent message'],
+    ['cancelled photo', photoMsg({ id: 's-pcancel', photo: { state: 'cancelled', transfer: 't-pc' } }), 'Delete unsent message'],
+    ['permissionRequired photo', photoMsg({ id: 's-pperm', photo: { state: 'permissionRequired', transfer: 't-pp' } }), 'Delete unsent message'],
+    ['delivered sent text', textMsg({ id: 's-deliv', text: 'Delivered text', isSent: true }), 'Delete locally'],
+    ['uncertain sent text', textMsg({ id: 's-unc', text: 'Uncertain text', isSent: true, textOutcome: 'delivery uncertain' }), 'Delete locally'],
+    ['delivered photo', photoMsg({ id: 's-pdeliv', photo: { state: 'delivered', transfer: 't-pd' } }), 'Delete locally'],
+    ['expired photo', photoMsg({ id: 's-pexp', photo: { state: 'expired', transfer: 't-pe' } }), 'Delete locally'],
+    ['received text', textMsg({ id: 's-in', text: 'Incoming text', isSent: false }), 'Delete locally'],
+  ])('uses state-accurate delete label for %s (%s)', async (_desc, msg, expectedLabel) => {
+    const onDeleteMessage = jest.fn(async () => {});
+    renderChat([msg], { onDeleteMessage });
+    if (msg.photo) await act(async () => {});
+
+    await longPress(screen.getByTestId(`message-gutter-${msg.id}`, { includeHiddenElements: true }));
+    const deleteBtn = screen.getByRole('button', { name: expectedLabel });
+    expect(deleteBtn).toBeTruthy();
+    expect(screen.getByText(expectedLabel)).toBeTruthy();
+
+    await tap(deleteBtn);
+    expect(onDeleteMessage).toHaveBeenCalledWith('peer-1', msg.id);
   });
 });
 
@@ -1136,9 +1560,9 @@ describe('ChatView Contact Info blocking and in-chat banner', () => {
       expect(blockBoxStyle.borderColor).toBe(colors.error);
 
       // Delivery permission action stays neutral (never error red) while unblocked.
-      const revokeLabelStyle = StyleSheet.flatten(screen.getByText('Revoke delivery').props.style);
-      expect(revokeLabelStyle.color).not.toBe(colors.error);
-      expect(revokeLabelStyle.color).not.toBe(colors.errorText);
+      const stopLabelStyle = StyleSheet.flatten(screen.getByText('Stop allowing messages').props.style);
+      expect(stopLabelStyle.color).not.toBe(colors.error);
+      expect(stopLabelStyle.color).not.toBe(colors.errorText);
       expect(screen.queryByTestId('contact-blocked-grant-status')).toBeNull();
 
       // Tapping Block Alice opens confirmation inside PrivacyModal (never Alert.alert).
@@ -1175,11 +1599,11 @@ describe('ChatView Contact Info blocking and in-chat banner', () => {
       expect(blockedStatus).toHaveTextContent('Blocked — unblock to manage messaging permissions.');
       expect(blockedStatus.props.accessibilityLiveRegion).toBe('polite');
       expect(StyleSheet.flatten(blockedStatus.props.style).color).toBe(colors.onSurfaceVariant);
-      expect(screen.queryByText('Allow delivery')).toBeNull();
-      expect(screen.queryByText('Revoke delivery')).toBeNull();
-      expect(screen.queryByText('Request permission to send')).toBeNull();
-      expect(screen.queryByText('Delivery allowed')).toBeNull();
-      expect(screen.queryByText('Delivery not allowed')).toBeNull();
+      expect(screen.queryByText('Allow messages from Alice')).toBeNull();
+      expect(screen.queryByText('Stop allowing messages')).toBeNull();
+      expect(screen.queryByText('Request to message')).toBeNull();
+      expect(screen.queryByText('Can message you')).toBeNull();
+      expect(screen.queryByText('Cannot message you')).toBeNull();
       expect(screen.queryByText('Blocked')).toBeNull();
 
       const unblockProfileBtn = screen.getByRole('button', { name: 'Unblock Alice' });
@@ -1217,7 +1641,7 @@ describe('ChatView Contact Info blocking and in-chat banner', () => {
       // Reopening Contact Info restores DeliveryGrantControl and Block Alice.
       await tap(screen.getByLabelText('Open contact profile'));
       expect(screen.queryByTestId('contact-blocked-grant-status')).toBeNull();
-      expect(screen.getByText('Revoke delivery')).toBeTruthy();
+      expect(screen.getByText('Stop allowing messages')).toBeTruthy();
       expect(screen.getByRole('button', { name: 'Block Alice' })).toBeTruthy();
     },
   );
@@ -1239,9 +1663,11 @@ describe('ChatView Contact Info blocking and in-chat banner', () => {
 
     await tap(screen.getByLabelText('Open contact profile'));
     expect(screen.getByText('Blocked — unblock to manage messaging permissions.')).toBeTruthy();
-    expect(screen.queryByText('Allow delivery')).toBeNull();
-    expect(screen.queryByText('Revoke delivery')).toBeNull();
-    expect(screen.queryByText('Request permission to send')).toBeNull();
+    expect(screen.queryByText('Allow messages from Alice')).toBeNull();
+    expect(screen.queryByText('Stop allowing messages')).toBeNull();
+    expect(screen.queryByText('Request to message')).toBeNull();
+    expect(screen.queryByText('Can message you')).toBeNull();
+    expect(screen.queryByText('Cannot message you')).toBeNull();
     expect(screen.queryByText('Blocked')).toBeNull();
     expect(onReadGrant).not.toHaveBeenCalled();
 
@@ -1249,7 +1675,7 @@ describe('ChatView Contact Info blocking and in-chat banner', () => {
     await tap(screen.getByRole('button', { name: 'Unblock' }));
     expect(onUnblockContact).toHaveBeenCalledWith('peer-1');
     expect(screen.queryByText('Blocked — unblock to manage messaging permissions.')).toBeNull();
-    expect(screen.getByText('Allow delivery')).toBeTruthy();
+    expect(screen.getByText('Allow messages from Alice')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Block Alice' })).toBeTruthy();
     expect(onReadGrant).toHaveBeenCalledTimes(1);
     expect(onReadGrant).toHaveBeenCalledWith('peer-1');
@@ -1278,14 +1704,14 @@ describe('ChatView Contact Info blocking and in-chat banner', () => {
     await act(async () => {});
 
     await tap(screen.getByLabelText('Open contact profile'));
-    expect(screen.getByText('Allow delivery')).toBeTruthy();
-    await tap(screen.getByText('Allow delivery'));
+    expect(screen.getByText('Allow messages from Alice')).toBeTruthy();
+    await tap(screen.getByText('Allow messages from Alice'));
 
     expect(onSetGrant).toHaveBeenCalledWith('peer-1', true);
     expect(onReadBlocked).toHaveBeenCalledTimes(2);
     expect(screen.getByText('Blocked — unblock to manage messaging permissions.')).toBeTruthy();
-    expect(screen.queryByText('Delivery allowed')).toBeNull();
-    expect(screen.queryByText('Revoke delivery')).toBeNull();
+    expect(screen.queryByText('Can message you')).toBeNull();
+    expect(screen.queryByText('Stop allowing messages')).toBeNull();
     expect(screen.getByRole('button', { name: 'Unblock Alice' })).toBeTruthy();
     unmount();
 
@@ -1307,10 +1733,10 @@ describe('ChatView Contact Info blocking and in-chat banner', () => {
     });
 
     await tap(screen.getByLabelText('Open contact profile'));
-    expect(screen.getByText('Allow delivery')).toBeTruthy();
+    expect(screen.getByText('Allow messages from Alice')).toBeTruthy();
 
     // Start onSetGrant while initial block read is still in flight.
-    act(() => { fireEvent.press(screen.getByText('Allow delivery')); });
+    act(() => { fireEvent.press(screen.getByText('Allow messages from Alice')); });
     expect(onSetGrantRace).toHaveBeenCalledWith('peer-1', true);
 
     // Earlier block read returns stale blocked state.
