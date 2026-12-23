@@ -904,7 +904,8 @@ function AppContent({
           connectionNotice={connectionNotice}
           safetyNumber={contact?.fingerprint === contact?.rejectedFingerprint ? undefined : contact?.fingerprint}
           chatPartnerName={selectedChat.name}
-          username={selectedChat.username}
+          username={contact?.username ?? selectedChat.username}
+          ownUsername={account.username}
           profilePicture={require('../../assets/profile.jpeg')}
           trust={{
             isRequired: !!contact?.trustRequired,

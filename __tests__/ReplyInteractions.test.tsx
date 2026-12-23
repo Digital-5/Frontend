@@ -1247,3 +1247,229 @@ describe.each<ThemeMode>(['light', 'dark'])('Theme support (%s mode)', (mode) =>
     expect(metaStyle.height).toBeUndefined();
   });
 });
+
+describe('Cross-device reply author resolution, alias privacy, and wireId tap-to-jump', () => {
+  it('replying to your own message shows You on sender phone and sender name (not You) on recipient phone', () => {
+    // Sender (Alice) composes a reply to her own message with wireId
+    const { onSend, unmount } = renderChat(
+      [textMsg({ id: 'alice-local-1', wireId: '501', text: 'My earlier thought', isSent: true, timestamp: 1000 })],
+      { chatPartnerName: 'Bob', username: 'bob123', ownUsername: 'alice' },
+    );
+
+    const pan = getPanConfigForRow('alice-local-1');
+    act(() => {
+      pan.onPanResponderGrant();
+      pan.onPanResponderMove({}, { dx: SWIPE_REPLY_THRESHOLD + 8, dy: 0, x0: 100, moveX: 164 });
+      pan.onPanResponderRelease({}, { dx: SWIPE_REPLY_THRESHOLD + 8, dy: 0, x0: 100, moveX: 164 });
+    });
+
+    expect(screen.getByText('Replying to You')).toBeTruthy();
+    fireEvent.changeText(screen.getByPlaceholderText('Type a message...'), 'Follow-up');
+    fireEvent.press(screen.getByLabelText('Send message'));
+
+    expect(onSend).toHaveBeenCalledWith('Follow-up', {
+      id: '501',
+      owner: 'self',
+      author: '@alice',
+      snippet: 'My earlier thought',
+    });
+    const sentReply = jest.mocked(onSend).mock.calls[0][1];
+    unmount();
+
+    // On sender's (Alice's) device, the sent reply quote displays 'You'
+    const senderView = renderChat(
+      [
+        textMsg({ id: 'alice-local-1', wireId: '501', text: 'My earlier thought', isSent: true, timestamp: 1000 }),
+        textMsg({ id: 'alice-local-2', wireId: '502', text: 'Follow-up', isSent: true, timestamp: 2000, replyTo: sentReply }),
+      ],
+      { chatPartnerName: 'Bob', username: 'bob123', ownUsername: 'alice' },
+    );
+    expect(senderView.getByLabelText('Reply to You: My earlier thought. Jump to original message')).toBeTruthy();
+    expect(senderView.getByText('You')).toBeTruthy();
+    senderView.unmount();
+
+    // On recipient's (Bob's) device, where Bob named Alice 'Work Alice', the received quote shows 'Work Alice' — NOT 'You'
+    renderChat(
+      [
+        textMsg({ id: 'bob-local-1', wireId: '501', text: 'My earlier thought', isSent: false, timestamp: 1000 }),
+        textMsg({ id: 'bob-local-2', wireId: '502', text: 'Follow-up', isSent: false, timestamp: 2000, replyTo: sentReply }),
+      ],
+      { chatPartnerName: 'Work Alice', username: 'alice', ownUsername: 'bob123' },
+    );
+    expect(screen.getByLabelText('Reply to Work Alice: My earlier thought. Jump to original message')).toBeTruthy();
+    expect(screen.getByText('Work Alice')).toBeTruthy();
+    expect(screen.queryByText('You')).toBeNull();
+  });
+
+  it('replying to peer after renaming peer locally never leaks private alias in onSend and shows You on recipient phone', () => {
+    // Alice renamed Bob locally to 'Annoying Boss'
+    const { onSend, unmount } = renderChat(
+      [textMsg({ id: 'alice-recv-1', wireId: '601', text: 'Finish the report', isSent: false, timestamp: 1000 })],
+      { chatPartnerName: 'Annoying Boss', username: 'bob123', ownUsername: 'alice' },
+    );
+
+    const pan = getPanConfigForRow('alice-recv-1');
+    act(() => {
+      pan.onPanResponderGrant();
+      pan.onPanResponderMove({}, { dx: SWIPE_REPLY_THRESHOLD + 8, dy: 0, x0: 100, moveX: 164 });
+      pan.onPanResponderRelease({}, { dx: SWIPE_REPLY_THRESHOLD + 8, dy: 0, x0: 100, moveX: 164 });
+    });
+
+    // Local preview still shows Alice's private nickname
+    expect(screen.getByText('Replying to Annoying Boss')).toBeTruthy();
+    fireEvent.changeText(screen.getByPlaceholderText('Type a message...'), 'Will do');
+    fireEvent.press(screen.getByLabelText('Send message'));
+
+    expect(onSend).toHaveBeenCalledWith('Will do', {
+      id: '601',
+      owner: 'peer',
+      author: '@bob123',
+      snippet: 'Finish the report',
+    });
+    const sentReply = jest.mocked(onSend).mock.calls[0][1];
+    expect(JSON.stringify(sentReply)).not.toContain('Annoying Boss');
+    unmount();
+
+    // Even without a peer username, private alias is replaced with empty string, never chatPartnerName
+    const noUsername = renderChat(
+      [textMsg({ id: 'alice-recv-2', wireId: '602', text: 'Ping', isSent: false, timestamp: 1000 })],
+      { chatPartnerName: 'Secret Nickname', username: undefined, ownUsername: 'alice' },
+    );
+    const panNoUser = getPanConfigForRow('alice-recv-2');
+    act(() => {
+      panNoUser.onPanResponderGrant();
+      panNoUser.onPanResponderMove({}, { dx: SWIPE_REPLY_THRESHOLD + 8, dy: 0, x0: 100, moveX: 164 });
+      panNoUser.onPanResponderRelease({}, { dx: SWIPE_REPLY_THRESHOLD + 8, dy: 0, x0: 100, moveX: 164 });
+    });
+    expect(screen.getByText('Replying to Secret Nickname')).toBeTruthy();
+    fireEvent.changeText(screen.getByPlaceholderText('Type a message...'), 'Pong');
+    fireEvent.press(screen.getByLabelText('Send message'));
+    expect(noUsername.onSend).toHaveBeenCalledWith('Pong', {
+      id: '602',
+      owner: 'peer',
+      author: '',
+      snippet: 'Ping',
+    });
+    expect(JSON.stringify(jest.mocked(noUsername.onSend).mock.calls[0][1])).not.toContain('Secret Nickname');
+    noUsername.unmount();
+
+    // On Bob's (recipient's) phone, Alice's reply to Bob's message renders 'You' (not alias, not '@bob123')
+    renderChat(
+      [
+        textMsg({ id: 'bob-sent-1', wireId: '601', text: 'Finish the report', isSent: true, timestamp: 1000 }),
+        textMsg({ id: 'bob-recv-2', wireId: '603', text: 'Will do', isSent: false, timestamp: 2000, replyTo: sentReply }),
+      ],
+      { chatPartnerName: 'Alice', username: 'alice', ownUsername: 'bob123' },
+    );
+    expect(screen.getByLabelText('Reply to You: Finish the report. Jump to original message')).toBeTruthy();
+    expect(screen.getByText('You')).toBeTruthy();
+    expect(screen.queryByText('Annoying Boss')).toBeNull();
+    expect(screen.queryByText('@bob123')).toBeNull();
+  });
+
+  it('recipient tap-to-jump locates and highlights the original text message via wireId (including scroll retry)', () => {
+    jest.useFakeTimers();
+    const messages = [
+      textMsg({ id: 'bob-local-orig', wireId: '701', text: 'Original text on Bob phone', isSent: true, timestamp: 1000 }),
+      textMsg({ id: 'bob-local-mid', wireId: '702', text: 'Later chatter', isSent: false, timestamp: 2000 }),
+      textMsg({
+        id: 'bob-local-reply',
+        wireId: '703',
+        text: 'Replying from Alice',
+        isSent: false,
+        timestamp: 3000,
+        replyTo: { id: '701', owner: 'peer', author: '@bob123', snippet: 'Original text on Bob phone' },
+      }),
+    ];
+    renderChat(messages, { chatPartnerName: 'Alice' });
+
+    // Inverted list: [bob-local-reply(0), bob-local-mid(1), bob-local-orig(2)]
+    const quote = screen.getByTestId('reply-quote-bob-local-reply');
+    act(() => {
+      fireEvent.press(quote);
+    });
+
+    expect(mockScrollToIndex).toHaveBeenCalledWith({
+      index: 2,
+      animated: true,
+      viewPosition: 0.5,
+    });
+
+    // Highlights the row keyed by its local id ('bob-local-orig'), not by wireId
+    expect(StyleSheet.flatten(screen.getByTestId('message-row-bob-local-orig').props.style).backgroundColor).toBe(
+      palettes.dark.messageHighlight,
+    );
+
+    // onScrollToIndexFailed retry also resolves the target row
+    act(() => {
+      lastFlatListProps.onScrollToIndexFailed({
+        index: 2,
+        highestMeasuredFrameIndex: 0,
+        averageItemLength: 80,
+      });
+    });
+    expect(mockScrollToOffset).toHaveBeenCalledWith({ offset: 160, animated: true });
+    act(() => {
+      jest.advanceTimersByTime(SCROLL_RETRY_DELAY_MS);
+    });
+    expect(mockScrollToIndex).toHaveBeenLastCalledWith({
+      index: 2,
+      animated: true,
+      viewPosition: 0.5,
+    });
+
+    act(() => {
+      jest.advanceTimersByTime(JUMP_HIGHLIGHT_DURATION_MS);
+    });
+    expect(
+      StyleSheet.flatten(screen.getByTestId('message-row-bob-local-orig').props.style).backgroundColor,
+    ).toBeUndefined();
+  });
+
+  it('upgrades replyingTo.id to wireId if confirmed before send and clears preview when target is deleted', async () => {
+    const onSend = jest.fn();
+    const onDeleteMessage = jest.fn(async () => {});
+    const pendingMsg = textMsg({ id: 'local-pending-1', text: 'Still sending', isSent: true, pending: true });
+    const confirmedMsg = textMsg({ id: 'local-pending-1', wireId: '888', text: 'Still sending', isSent: true });
+
+    const { rerender } = renderChat([pendingMsg], { onSend, onDeleteMessage, ownUsername: 'alice' });
+    const pan = getPanConfigForRow('local-pending-1');
+    act(() => {
+      pan.onPanResponderGrant();
+      pan.onPanResponderMove({}, { dx: SWIPE_REPLY_THRESHOLD + 8, dy: 0, x0: 100, moveX: 164 });
+      pan.onPanResponderRelease({}, { dx: SWIPE_REPLY_THRESHOLD + 8, dy: 0, x0: 100, moveX: 164 });
+    });
+    expect(screen.getByText('Replying to You')).toBeTruthy();
+
+    // Message confirms and receives wireId before user taps Send
+    const { element } = buildChatElement([confirmedMsg], { onSend, onDeleteMessage, ownUsername: 'alice' });
+    rerender(element);
+
+    fireEvent.changeText(screen.getByPlaceholderText('Type a message...'), 'Now with wireId');
+    fireEvent.press(screen.getByLabelText('Send message'));
+    expect(onSend).toHaveBeenCalledWith('Now with wireId', {
+      id: '888',
+      owner: 'self',
+      author: '@alice',
+      snippet: 'Still sending',
+    });
+
+    // Replying to a confirmed message (replyingTo.id === wireId) and deleting it clears the reply preview
+    const pan2 = getPanConfigForRow('local-pending-1');
+    act(() => {
+      pan2.onPanResponderGrant();
+      pan2.onPanResponderMove({}, { dx: SWIPE_REPLY_THRESHOLD + 8, dy: 0, x0: 100, moveX: 164 });
+      pan2.onPanResponderRelease({}, { dx: SWIPE_REPLY_THRESHOLD + 8, dy: 0, x0: 100, moveX: 164 });
+    });
+    expect(screen.getByText('Replying to You')).toBeTruthy();
+
+    await act(async () => {
+      fireEvent(screen.getByTestId('message-body-local-pending-1'), 'longPress');
+    });
+    await act(async () => {
+      fireEvent.press(screen.getByText('Delete locally'));
+    });
+    expect(onDeleteMessage).toHaveBeenCalledWith('peer-1', 'local-pending-1');
+    expect(screen.queryByText('Replying to You')).toBeNull();
+  });
+});

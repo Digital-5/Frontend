@@ -14,7 +14,7 @@ import * as Photos from './PhotoApi';
 import { committed, updateFile, readMedia, writeMedia, matches, wipeChatFiles } from './ChatFiles';
 import { jobs, editJobs, putOut, mediaKey, uploadKey, pack, unpack, scope, type Incoming, type Outgoing, type PhotoView } from './PhotoJobs';
 
-export type { ReplyRef } from './ReplyProtocol';
+export type { ReplyOwner, ReplyRef } from './ReplyProtocol';
 
 const ONE_TIME_TARGET = 10;
 // Refill to ONE_TIME_TARGET once the server-side pool drops below this.
@@ -52,6 +52,8 @@ type StoredContact = Contact & { sessionOnly?: true; lastInboxId?: number };
 
 export type ChatMessage = {
   id: string;
+  /** Relay-assigned envelope ID (as string), shared between sender and recipient for cross-device references. */
+  wireId?: string;
   text: string;
   isSent: boolean;
   timestamp: number;
@@ -764,13 +766,29 @@ export function cancelHeldTexts(peer: string, heldIds: string[]) {
 
 const newId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
+function sanitizeReply(
+  replyTo: Reply.ReplyRef,
+  ownUsername?: string | null,
+  peerUsername?: string | null,
+): Reply.ReplyRef {
+  if (!replyTo.owner) return replyTo;
+  return {
+    ...replyTo,
+    author: Reply.formatReplyFallbackAuthor(replyTo.owner === 'self' ? ownUsername : peerUsername),
+  };
+}
+
 // Shows the message immediately, then encrypts and sends it in the background.
 // The first message to a peer runs the PQXDH handshake against its prekey bundle.
 export async function sendText(peer: string, text: string, replyTo?: Reply.ReplyRef): Promise<void> {
   const generation = accountGeneration;
-  if (!await getAccount()) throw new Error('Not registered');
+  const account = await getAccount();
+  if (!account) throw new Error('Not registered');
   checkAccount(generation);
-  const entry: ChatMessage = { id: Protocol.newPhotoId(), text, replyTo, isSent: true, timestamp: Date.now(), pending: true };
+  const contact = replyTo?.owner ? await loadContact(peer) : undefined;
+  checkAccount(generation);
+  const safeReply = replyTo ? sanitizeReply(replyTo, account.username, contact?.username) : undefined;
+  const entry: ChatMessage = { id: Protocol.newPhotoId(), text, replyTo: safeReply, isSent: true, timestamp: Date.now(), pending: true };
   sending.add(entry.id);
   try {
     // A durable visible bubble precedes the journal. A crash in that gap never
@@ -823,11 +841,11 @@ const texts = textOutbox({
   },
   install: saveSession,
   changed: rejectIdentity,
-  show: async (peer, id, outcome) => {
+  show: async (peer, id, outcome, wireId) => {
     if (outcome === 'held') return showText(peer, id, { held: true });
     if (outcome === 'retryable') return showText(peer, id, { failed: true });
     if (outcome === 'sent') {
-      await showText(peer, id, {});
+      await showText(peer, id, wireId ? { wireId } : {});
       autoGrantReply(peer, accountGeneration);
       return;
     }
@@ -925,7 +943,26 @@ async function stageText(peer: string, entry: ChatMessage, matchedFingerprint?: 
   const relay = getApiUrl();
   const sender = identityTag(await getIdentity());
   const existing = await loadSession(peer);
-  const wire = entry.replyTo ? Reply.encodeReply(entry.text, entry.replyTo) : Reply.escapeReplyText(entry.text);
+  let replyForWire = entry.replyTo;
+  if (replyForWire) {
+    const resolvedId = replyForWire.id
+      ? ((await chatRows(peer)).find((m) => m.id === replyForWire!.id)?.wireId ?? replyForWire.id)
+      : undefined;
+    const account = await getAccount();
+    replyForWire = sanitizeReply(
+      resolvedId ? { ...replyForWire, id: resolvedId } : replyForWire,
+      account?.username,
+      contact?.username,
+    );
+    if (replyForWire.id !== entry.replyTo?.id || replyForWire.author !== entry.replyTo?.author) {
+      const updatedReply = replyForWire;
+      await editMessages(peer, (messages) => {
+        const i = messages.findIndex((m) => m.id === entry.id);
+        if (i >= 0) messages[i] = { ...messages[i], replyTo: updatedReply };
+      });
+    }
+  }
+  const wire = replyForWire ? Reply.encodeReply(entry.text, replyForWire) : Reply.escapeReplyText(entry.text);
   const text = Protocol.escapePhotoText(wire);
   let out;
   try {
@@ -1351,9 +1388,10 @@ async function finishReceive(self: string, record: InboxRecord) {
   }
   const prior = (await getMessages(peer)).find(m => m.id === localId)?.photo;
   const stale = descriptor && prior?.expiresAt && prior.expiresAt > descriptor.expiresAt;
+  const wireId = !descriptor && Number.isSafeInteger(envelopeId) && envelopeId > 0 ? String(envelopeId) : undefined;
   await editMessages(peer, msgs => {
     const i = msgs.findIndex(m => m.id === localId);
-    if (i < 0) msgs.push({ id: localId, isSent: false, timestamp, text, ...(replyTo && { replyTo }), ...(photo && { photo }) });
+    if (i < 0) msgs.push({ id: localId, ...(wireId && { wireId }), isSent: false, timestamp, text, ...(replyTo && { replyTo }), ...(photo && { photo }) });
     else if (!stale && photo && msgs[i].photo?.state !== 'delivered') msgs[i] = { ...msgs[i], photo };
   });
   if (descriptor) {

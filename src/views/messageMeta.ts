@@ -61,8 +61,11 @@ export function visibleTextStatusLabel(item: ChatMessage, verbose = false): stri
   return item.held || item.cancelled || item.textOutcome || item.failed || item.failureReason ? label : undefined;
 }
 
-export function messageAccessibilityLabel(message: ChatMessage): string {
-  const reply = message.replyTo ? `Reply to ${message.replyTo.author}: ${message.replyTo.snippet}` : undefined;
+export function messageAccessibilityLabel(message: ChatMessage, resolvedReplyAuthor?: string): string {
+  const replyAuthor = resolvedReplyAuthor !== undefined ? resolvedReplyAuthor : message.replyTo?.author;
+  const reply = message.replyTo
+    ? (replyAuthor ? `Reply to ${replyAuthor}: ${message.replyTo.snippet}` : `Reply: ${message.replyTo.snippet}`)
+    : undefined;
   if (message.photo) {
     const state = message.photo.state;
     const photoStatus = state === 'delivered' ? (message.isSent ? 'Saved on recipient’s device' : 'Saved on this device')
