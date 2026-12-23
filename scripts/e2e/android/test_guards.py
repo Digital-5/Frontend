@@ -3,8 +3,8 @@ import unittest
 from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
 
-from journey import bubble, denial, denied_node, message_node, one, watch_denied, APP, Fail
-from run import transports, owned_command, reverse_matches
+from journey import bubble, denial, denied_node, message_node, one, watch_denied, APP, Fail, UI
+from run import Guest, private_entry, transports, owned_command, reverse_matches
 
 
 def chat(*descriptions):
@@ -44,6 +44,29 @@ class Guards(unittest.TestCase):
         self.assertTrue(reverse_matches('emulator-5624 tcp:18880 tcp:40000', 40000))
         for bad in ('', 'usb tcp:18880 tcp:40001', 'usb tcp:40000 tcp:18880'):
             self.assertFalse(reverse_matches(bad, 40000))
+
+    @patch('run.getpass.getpass')
+    @patch('run.sys')
+    def test_private_entry_requires_a_terminal_and_explicit_confirmation(self, system, prompt):
+        system.stdin.isatty.return_value = False
+        with self.assertRaises(Fail): private_entry('Bob')
+        prompt.assert_not_called()
+        system.stdin.isatty.return_value = system.stderr.isatty.return_value = True
+        prompt.side_effect = ['cancel', EOFError(), 'READY']
+        with self.assertRaisesRegex(Fail, '^private entry not confirmed$'): private_entry('Bob')
+        with self.assertRaises(Fail): private_entry('Alice')
+        private_entry('Alice')
+
+    @patch('run.adb')
+    def test_signup_hierarchy_is_streamed_and_a_partial_dump_cannot_reuse_it(self, adb):
+        adb.side_effect = ['<hierarchy><node/></hierarchy>\r\nUI hierarchy dumped to: /dev/tty',
+                           '<hierarchy><node/>', '<hierarchy></hierarchy>unexpected output']
+        ui = UI(Guest(['adb'], '1', 'fixture'), 'Bob')
+        self.assertEqual(len(ui.tree()), 1)
+        for _ in range(2):
+            with self.assertRaisesRegex(Fail, '^Bob: invalid hierarchy$'): ui.tree()
+        for call in adb.call_args_list:
+            self.assertEqual(call.args[0][-2:], ['-tt', owned_command('fixture', ['uiautomator', 'dump', '/dev/tty'])])
 
     def test_failed_is_not_permission_denied(self):
         self.assertTrue(denial('note, 12:30, failed, Ask this contact to allow delivery: open their profile.', 'note'))
