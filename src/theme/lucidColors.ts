@@ -63,6 +63,8 @@ export const LucidColors = {
   accentChipStart:        'rgba(126, 81, 255, 0.35)',
   accentChipEnd:          'rgba(0, 212, 236, 0.25)',
   accentChipBorder:       'rgba(129, 236, 255, 0.35)',
+  messageHighlight:       'rgba(182, 160, 255, 0.24)',
+  messageHighlightBorder: 'rgba(182, 160, 255, 0.55)',
 
   // ─── On-Surface ───────────────────────────────────────────────────────────
   onSurface:        '#e7e2ff',   // Primary text — NOT pure white
@@ -110,6 +112,8 @@ export const palettes: Record<ThemeMode, ThemeColors> = {
     accentChipStart: 'rgba(96, 66, 188, 0.12)',
     accentChipEnd: 'rgba(0, 212, 236, 0.16)',
     accentChipBorder: 'rgba(0, 87, 98, 0.3)',
+    messageHighlight: 'rgba(96, 66, 188, 0.18)',
+    messageHighlightBorder: 'rgba(96, 66, 188, 0.45)',
     receivedBubble: '#ebe6f8',
     onReceivedBubble: '#211a36',
     onSurface: '#211a36',
