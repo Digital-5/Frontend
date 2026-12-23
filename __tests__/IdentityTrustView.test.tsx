@@ -92,12 +92,12 @@ test('shows ONE single symmetric 12x5 decimal safety number card + QR without cl
   expect(screen.UNSAFE_getByType(QRCode).props.value).toBe(SAMPLE_QR_PAYLOAD);
   expect(props.onMatch).not.toHaveBeenCalled();
 
-  await tap('Mark as verified — send 1 held message');
+  await tap('Mark as verified · Send 1 held');
   expect(props.onMatch).toHaveBeenCalledWith(comparison);
   expect(screen.queryByText('Safety number with Alice')).toBeNull();
 });
 
-test('falls back to Conversation safety number when contactName is omitted and pluralizes held count', async () => {
+test('falls back to Conversation safety number when contactName is omitted and shows held count', async () => {
   const multiHeld = { ...comparison, heldIds: ['id1', 'id2'] };
   props.onCompare.mockResolvedValue(multiHeld);
   render(<IdentityReview {...props} />);
@@ -105,10 +105,10 @@ test('falls back to Conversation safety number when contactName is omitted and p
 
   expect(screen.getByText('Conversation safety number')).toBeTruthy();
   expect(screen.getByLabelText(`Conversation safety number: ${spoken(SAMPLE_SAFETY_NUMBER)}`)).toBeTruthy();
-  expect(screen.getByRole('button', { name: 'Mark as verified — send 2 held messages' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Mark as verified · Send 2 held' })).toBeTruthy();
 });
 
-test('controlled open displays optional verification modal with explicit Mark as verified / Numbers don’t match buttons and Not now closes without verifying', async () => {
+test('controlled open displays optional verification modal with Mark as verified and Close only (never Numbers don’t match)', async () => {
   props.onCompare.mockResolvedValue({ ...comparison, heldIds: [] });
   const onOpenChange = jest.fn();
   const { rerender } = render(
@@ -142,18 +142,23 @@ test('controlled open displays optional verification modal with explicit Mark as
   expect(props.onCompare).toHaveBeenCalledTimes(1);
   expect(screen.getAllByTestId('safety-number-card')).toHaveLength(1);
   expect(screen.getByText('Safety number with Alice')).toBeTruthy();
+  expect(screen.getByText('Scan the QR code in person or compare these digits with Alice.')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Scan QR' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Copy' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Compare with clipboard' })).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Mark as verified' })).toBeTruthy();
-  expect(screen.getByRole('button', { name: 'Numbers don’t match' })).toBeTruthy();
-  expect(screen.queryByRole('button', { name: 'Numbers don’t match — cancel' })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Numbers don’t match' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Don’t match · Cancel held' })).toBeNull();
   expect(screen.UNSAFE_queryAllByType(RN.Switch)).toHaveLength(0);
 
-  await tap('Not now');
+  await tap('Close');
   expect(onOpenChange).toHaveBeenCalledWith(false);
   expect(props.onMatch).not.toHaveBeenCalled();
   expect(props.onMismatch).not.toHaveBeenCalled();
 });
 
-test('already-verified contact shows Verified badge and explicit Clear verification button (never a toggle switch)', async () => {
+test('already-verified contact shows Verified badge, Clear verification, and Close (never Numbers don’t match or a toggle switch)', async () => {
   const unheld = { ...comparison, heldIds: [] };
   props.onCompare.mockResolvedValue(unheld);
   const onOpenChange = jest.fn();
@@ -173,6 +178,9 @@ test('already-verified contact shows Verified badge and explicit Clear verificat
   expect(screen.getByText('Verified')).toBeTruthy();
   expect(screen.UNSAFE_queryAllByType(RN.Switch)).toHaveLength(0);
   expect(screen.queryByRole('button', { name: 'Mark as verified' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Numbers don’t match' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Don’t match · Cancel held' })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
   const clearBtn = screen.getByRole('button', { name: 'Clear verification' });
   expect(clearBtn).toBeEnabled();
 
@@ -184,7 +192,7 @@ test('already-verified contact shows Verified badge and explicit Clear verificat
   expect(screen.queryByRole('alert')).toBeNull();
 });
 
-test('Copy code copies the 60-digit safety number text to clipboard and announces confirmation', async () => {
+test('Copy copies the 60-digit safety number text to clipboard and announces confirmation', async () => {
   props.onCompare.mockResolvedValue({ ...comparison, heldIds: [] });
   render(
     <IdentityReview
@@ -199,12 +207,12 @@ test('Copy code copies the 60-digit safety number text to clipboard and announce
   );
   await screen.findByText('Safety number with Alice');
 
-  await tap('Copy code');
+  await tap('Copy');
   expect(Clipboard.setStringAsync).toHaveBeenCalledWith(SAMPLE_SAFETY_NUMBER);
   expect(screen.getByText('Safety number copied.')).toBeTruthy();
 });
 
-test('Compare with clipboard validates 60 digits, auto-verifies on unheld match, and explains mismatch without dead end', async () => {
+test('Compare with clipboard validates 60 digits, auto-verifies on unheld match, and explains mismatch without offering Numbers don’t match in voluntary mode', async () => {
   const unheld = { ...comparison, heldIds: [] };
   props.onCompare.mockResolvedValue(unheld);
   render(
@@ -226,12 +234,14 @@ test('Compare with clipboard validates 60 digits, auto-verifies on unheld match,
   expect(screen.getByText(/does not contain a 60-digit safety number/i)).toBeTruthy();
   expect(props.onMatch).not.toHaveBeenCalled();
 
-  // 2. Mismatched 60-digit clipboard content shows concrete next steps
+  // 2. Mismatched 60-digit clipboard content shows concrete next steps without adding a Numbers don't match button
   jest.mocked(Clipboard.getStringAsync).mockResolvedValueOnce(OTHER_SAFETY_NUMBER);
   await tap('Compare with clipboard');
   const mismatchAlert = screen.getByRole('alert');
   expect(mismatchAlert).toHaveTextContent(/doesn’t match/i);
   expect(mismatchAlert).toHaveTextContent(/another trusted channel/i);
+  expect(screen.queryByRole('button', { name: 'Numbers don’t match' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Don’t match · Cancel held' })).toBeNull();
   expect(props.onMatch).not.toHaveBeenCalled();
 
   // 3. Matching 60-digit clipboard content (even with line breaks/extra whitespace) auto-verifies
@@ -312,7 +322,7 @@ describe('QR scan verification inside IdentityReview', () => {
     );
     await screen.findByText('Safety number with Alice');
 
-    await tap('Scan QR code');
+    await tap('Scan QR');
     expect(latestOnBarcodeScanned).toBeDefined();
 
     await act(async () => {
@@ -331,7 +341,7 @@ describe('QR scan verification inside IdentityReview', () => {
 
     render(<IdentityReview {...props} contactName="Alice" onOpenChange={onOpenChange} />);
     await tap('Verify safety number');
-    await tap('Scan QR code');
+    await tap('Scan QR');
 
     await act(async () => {
       latestOnBarcodeScanned?.({ data: SAMPLE_QR_PAYLOAD });
@@ -343,7 +353,7 @@ describe('QR scan verification inside IdentityReview', () => {
     expect(screen.queryByText('Safety number with Alice')).toBeNull();
   });
 
-  test('mismatched or invalid QR scan does not verify and surfaces actionable guidance', async () => {
+  test('mismatched or invalid QR scan does not verify, keeps Numbers don’t match hidden in voluntary mode, and surfaces actionable guidance', async () => {
     const unheld = { ...comparison, heldIds: [] };
     props.onCompare.mockResolvedValue(unheld);
     props.onVerifyQr.mockResolvedValueOnce('mismatch').mockResolvedValueOnce('invalid');
@@ -361,14 +371,16 @@ describe('QR scan verification inside IdentityReview', () => {
     );
     await screen.findByText('Safety number with Alice');
 
-    await tap('Scan QR code');
+    await tap('Scan QR');
     await act(async () => { latestOnBarcodeScanned?.({ data: OTHER_QR_PAYLOAD }); });
     expect(props.onMatch).not.toHaveBeenCalled();
     const mismatchAlert = screen.getByRole('alert');
     expect(mismatchAlert).toHaveTextContent(/QR code doesn’t match/i);
     expect(mismatchAlert).toHaveTextContent(/avoid sending sensitive info/i);
+    expect(screen.queryByRole('button', { name: 'Numbers don’t match' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Don’t match · Cancel held' })).toBeNull();
 
-    await tap('Scan QR code');
+    await tap('Scan QR');
     await act(async () => { latestOnBarcodeScanned?.({ data: 'https://example.com' }); });
     expect(props.onMatch).not.toHaveBeenCalled();
     expect(screen.getByText(/not a D5 safety number/i)).toBeTruthy();
@@ -392,7 +404,7 @@ describe('QR scan verification inside IdentityReview', () => {
     );
     await screen.findByText('Safety number with Alice');
 
-    await tap('Scan QR code');
+    await tap('Scan QR');
     expect(screen.getByRole('button', { name: 'Cancel scan' })).toBeTruthy();
     // First accessibilityEscape exits scanner back to the safety number card without closing modal.
     act(() => { fireEvent(screen.getByRole('button', { name: 'Cancel scan' }), 'accessibilityEscape'); });
@@ -401,7 +413,7 @@ describe('QR scan verification inside IdentityReview', () => {
 
     // Switch to modern scanner API and scan a match.
     (cameraMod.CameraView as { isModernBarcodeScannerAvailable: boolean }).isModernBarcodeScannerAvailable = true;
-    await tap('Scan QR code');
+    await tap('Scan QR');
     expect(modernListener).toBeDefined();
     await act(async () => { modernListener?.({ data: SAMPLE_QR_PAYLOAD }); });
     expect(props.onVerifyQr).toHaveBeenCalledWith(SAMPLE_QR_PAYLOAD, unheld);
@@ -427,7 +439,7 @@ describe('QR scan verification inside IdentityReview', () => {
     );
     await screen.findByText('Safety number with Alice');
 
-    await tap('Scan QR code');
+    await tap('Scan QR');
     expect(screen.getByText(/Camera access was denied/i)).toBeTruthy();
     expect(screen.getByText('Safety number with Alice')).toBeTruthy();
   });
@@ -450,7 +462,7 @@ describe('QR scan verification inside IdentityReview', () => {
     );
     await screen.findByText('Safety number with Alice');
 
-    await tap('Scan QR code');
+    await tap('Scan QR');
     await act(async () => { latestOnBarcodeScanned?.({ data: SAMPLE_QR_PAYLOAD }); });
     expect(screen.getByRole('alert')).toHaveTextContent(/Could not complete the check/i);
     expect(screen.queryByText('Safety number with Alice')).toBeNull();
@@ -498,14 +510,18 @@ test('verification modal uses PrivacyModal so ScreenPrivacy covers it when cover
   expect(screen.getAllByTestId('privacy-cover')).toHaveLength(2);
 });
 
-test('mismatch cancels held sends, closes modal, shows alert confirmation with actionable next steps, and can be dismissed', async () => {
+test('mismatch cancels held sends, closes modal, merges into ONE unified inline warning banner, and can be dismissed', async () => {
   render(<IdentityReview {...props} contactName="Alice" />);
   await tap('Verify safety number');
-  await tap('Numbers don’t match — cancel');
+  await tap('Don’t match · Cancel held');
 
   expect(props.onMismatch).toHaveBeenCalledWith(comparison);
   expect(props.onMatch).not.toHaveBeenCalled();
   expect(screen.queryByText('Safety number with Alice')).toBeNull();
+
+  // Strictly ONE unified inline warning banner — never 2 stacked bordered banners.
+  expect(screen.getAllByTestId('identity-review-banner')).toHaveLength(1);
+  expect(screen.getByRole('button', { name: 'Verify safety number' })).toBeTruthy();
 
   const alert = screen.getByRole('alert');
   expect(alert).toHaveTextContent(/held message.*cancelled/i);
@@ -514,16 +530,17 @@ test('mismatch cancels held sends, closes modal, shows alert confirmation with a
 
   await tap('Dismiss');
   expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getAllByTestId('identity-review-banner')).toHaveLength(1);
 });
 
-test('optional mismatch with no held sends closes modal, shows unverified alert confirmation, and returns empty on dismiss', async () => {
+test('required review mismatch with no held sends shows Numbers don’t match, renders ONE unified banner, and returns empty once dismissed and no longer required', async () => {
   props.onCompare.mockResolvedValue({ ...comparison, heldIds: [] });
-  function ControlledHarness() {
+  function ControlledHarness({ required }: { required: boolean }) {
     const [open, setOpen] = useState(true);
     return (
       <IdentityReview
         {...props}
-        isRequired={false}
+        isRequired={required}
         isVerified={false}
         hasHeld={false}
         contactName="Alice"
@@ -532,17 +549,20 @@ test('optional mismatch with no held sends closes modal, shows unverified alert 
       />
     );
   }
-  const { toJSON } = render(<ControlledHarness />);
+  const { rerender, toJSON } = render(<ControlledHarness required={true} />);
   await screen.findByLabelText(`Safety number with Alice: ${spoken(SAMPLE_SAFETY_NUMBER)}`);
   await tap('Numbers don’t match');
 
   expect(props.onMismatch).toHaveBeenCalledWith({ ...comparison, heldIds: [] });
   expect(screen.queryByText('Safety number with Alice')).toBeNull();
+  expect(screen.getAllByTestId('identity-review-banner')).toHaveLength(1);
 
   const alert = screen.getByRole('alert');
   expect(alert).toHaveTextContent(/unverified/i);
   expect(alert).toHaveTextContent(/another trusted channel/i);
 
+  rerender(<ControlledHarness required={false} />);
+  expect(screen.getAllByTestId('identity-review-banner')).toHaveLength(1);
   await tap('Dismiss');
   expect(screen.queryByRole('alert')).toBeNull();
   expect(toJSON()).toBeNull();
@@ -555,14 +575,14 @@ test('locks actions while busy and shows alert feedback without retaining stale 
   render(<IdentityReview {...props} contactName="Alice" />);
   await tap('Verify safety number');
 
-  const matchBtn = screen.getByRole('button', { name: 'Mark as verified — send 1 held message' });
+  const matchBtn = screen.getByRole('button', { name: 'Mark as verified · Send 1 held' });
   act(() => { fireEvent.press(matchBtn); });
-  expect(screen.getByRole('button', { name: 'Mark as verified — send 1 held message', busy: true })).toBeDisabled();
-  expect(screen.getByRole('button', { name: 'Numbers don’t match — cancel' })).toBeDisabled();
-  expect(screen.getByRole('button', { name: 'Not now' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Mark as verified · Send 1 held', busy: true })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Don’t match · Cancel held' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Close' })).toBeDisabled();
 
   // Repeated taps, requestClose, and escape during in-flight verification do not fire duplicate calls or close mid-flight.
-  act(() => { fireEvent.press(screen.getByRole('button', { name: 'Mark as verified — send 1 held message' })); });
+  act(() => { fireEvent.press(screen.getByRole('button', { name: 'Mark as verified · Send 1 held' })); });
   act(() => { screen.UNSAFE_getByType(PrivacyModal).props.onRequestClose?.(); });
   act(() => {
     fireEvent(screen.getByLabelText(`Safety number with Alice: ${spoken(SAMPLE_SAFETY_NUMBER)}`), 'accessibilityEscape');
@@ -586,7 +606,7 @@ test('failed mismatch shows error alert instead of mismatch confirmation', async
   props.onMismatch.mockRejectedValueOnce(new Error('stale'));
   render(<IdentityReview {...props} contactName="Alice" />);
   await tap('Verify safety number');
-  await tap('Numbers don’t match — cancel');
+  await tap('Don’t match · Cancel held');
 
   const alert = screen.getByRole('alert');
   expect(alert).toHaveTextContent(/Could not complete the check/i);
@@ -630,7 +650,7 @@ test('controlled open shows error alert inside modal when onCompare fails withou
 });
 
 test.each([
-  ['Not now', () => { fireEvent.press(screen.getByRole('button', { name: 'Not now' })); }],
+  ['Close', () => { fireEvent.press(screen.getByRole('button', { name: 'Close' })); }],
   ['onRequestClose', () => { screen.UNSAFE_getByType(PrivacyModal).props.onRequestClose?.(); }],
   ['onAccessibilityEscape', () => { fireEvent(screen.getByText('Loading safety number…'), 'accessibilityEscape'); }],
 ] as const)(
@@ -662,7 +682,7 @@ test.each([
 
     render(<ControlledHarness />);
     expect(screen.getByText('Loading safety number…')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Not now' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Close' })).toBeEnabled();
 
     act(() => { dismiss(); });
     expect(onOpenChange).toHaveBeenCalledWith(false);
@@ -694,9 +714,9 @@ test('dismissing during pending onCompare clears the compare lock so reopening f
     />,
   );
   expect(props.onCompare).toHaveBeenCalledTimes(1);
-  expect(screen.getByRole('button', { name: 'Not now' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: 'Close' })).toBeEnabled();
 
-  await tap('Not now');
+  await tap('Close');
   act(() => {
     rerender(
       <IdentityReview
@@ -800,7 +820,7 @@ test('late onMismatch settlement after session changes does not surface a stale 
   const { rerender, toJSON } = render(
     <IdentityReview
       {...props}
-      isRequired={false}
+      isRequired={true}
       isVerified={false}
       hasHeld={false}
       contactName="Alice"
@@ -939,7 +959,7 @@ test('dismissing the modal while onCancelHeld is pending still shows the cancelH
   });
 
   // User dismisses modal while cancelHeld is still in flight.
-  await tap('Not now');
+  await tap('Close');
   act(() => {
     rerender(
       <IdentityReview
@@ -1113,6 +1133,88 @@ test('a held send can be cancelled without fetching a replacement code', async (
   expect(props.onMatch).not.toHaveBeenCalled();
 });
 
+test('IdentityReview modal removes nested box borders, uses borderless embedded SafetyNumber, and keeps uniform compact button heights with 2-col Scan QR + Copy row', async () => {
+  props.onCompare.mockResolvedValue({ ...comparison, heldIds: [] });
+  for (const mode of ['dark', 'light'] as const) {
+    const colors = palettes[mode];
+    const { unmount } = render(
+      <ThemeContext.Provider value={mode}>
+        <IdentityReview
+          {...props}
+          isRequired={false}
+          isVerified={true}
+          hasHeld={false}
+          contactName="Alice"
+          open={true}
+          onOpenChange={jest.fn()}
+        />
+      </ThemeContext.Provider>,
+    );
+    await screen.findByText('Safety number with Alice');
+
+    const modalCard = screen.UNSAFE_getByProps({ 'aria-label': 'Verify safety number' });
+    const modalCardStyle = flatStyle(modalCard.props.style);
+    expect(modalCardStyle.borderWidth).toBeUndefined();
+    expect(modalCardStyle.backgroundColor).toBe(colors.surfaceContainerLow);
+
+    const safetySurface = screen.getByTestId('safety-number-card');
+    const safetyStyle = flatStyle(safetySurface.props.style);
+    expect(safetyStyle.borderWidth).toBeUndefined();
+    expect(safetyStyle.backgroundColor).toBe(colors.surfaceContainer);
+
+    const verifiedPill = screen.getByText('Verified').parent!;
+    expect(flatStyle(verifiedPill.props.style).borderWidth).toBeUndefined();
+
+    const hostParent = (node: { parent: any } | null) => {
+      let cur = node?.parent ?? null;
+      while (cur && typeof cur.type !== 'string') cur = cur.parent;
+      return cur;
+    };
+
+    // Scan QR and Copy sit in the same equal-width 2-col ActionRow with identical compact styling.
+    const scanBtn = screen.getByRole('button', { name: 'Scan QR' });
+    const copyBtn = screen.getByRole('button', { name: 'Copy' });
+    const scanCell = hostParent(scanBtn);
+    const copyCell = hostParent(copyBtn);
+    const rowView = hostParent(scanCell);
+    expect(rowView !== null && rowView === hostParent(copyCell)).toBe(true);
+    expect(flatStyle(rowView?.props.style).flexDirection).toBe('row');
+    expect(flatStyle(scanCell?.props.style)).toMatchObject({ flexGrow: 1, flexShrink: 1, flexBasis: 124 });
+    expect(flatStyle(copyCell?.props.style)).toMatchObject({ flexGrow: 1, flexShrink: 1, flexBasis: 124 });
+
+    // Every modal button shares uniform minHeight: 48 and compact paddingHorizontal: 16.
+    for (const label of ['Scan QR', 'Copy', 'Compare with clipboard', 'Clear verification', 'Close']) {
+      const faceStyle = flatStyle(screen.getByText(label).parent?.props.style);
+      expect(faceStyle.minHeight).toBe(48);
+      expect(faceStyle.paddingHorizontal).toBe(16);
+    }
+
+    // Triggering feedback renders a borderless tonal feedback box.
+    await tap('Copy');
+    const feedbackBox = screen.getByText('Safety number copied.').parent!;
+    expect(flatStyle(feedbackBox.props.style).borderWidth).toBeUndefined();
+    unmount();
+  }
+});
+
+test('IdentityReview shows Don’t match · Cancel held when held messages exist even if isRequired is false', async () => {
+  props.onCompare.mockResolvedValue(comparison);
+  render(
+    <IdentityReview
+      {...props}
+      isRequired={false}
+      isVerified={false}
+      hasHeld={true}
+      contactName="Alice"
+      open={true}
+      onOpenChange={jest.fn()}
+    />,
+  );
+  await screen.findByText('Safety number with Alice');
+  expect(screen.getByRole('button', { name: 'Mark as verified · Send 1 held' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Don’t match · Cancel held' })).toBeTruthy();
+});
+
 describe('SafetyNumber', () => {
   const twelveDecimalGroups =
     '01234 56789 12345 67890 23456 78901 34567 89012 45678 90123 56789 01234';
@@ -1208,6 +1310,28 @@ describe('SafetyNumber', () => {
 
     const firstGroupStyle = flatStyle(screen.getAllByText('01234')[0].props.style);
     expect(firstGroupStyle.fontSize).toBe(expectedFontSize);
+  });
+
+  test.each<ThemeMode>(['light', 'dark'])('embedded variant renders a calm borderless %s tonal surface while preserving white QR quiet zone', (mode) => {
+    const colors = palettes[mode];
+    render(
+      <ThemeContext.Provider value={mode}>
+        <SafetyNumber
+          variant="embedded"
+          label="Safety number with Alice"
+          value={twelveDecimalGroups}
+          qrValue={SAMPLE_QR_PAYLOAD}
+          qrAccessibilityLabel="Safety number QR code for Alice"
+        />
+      </ThemeContext.Provider>,
+    );
+    const cardStyle = flatStyle(screen.getByTestId('safety-number-card').props.style);
+    expect(cardStyle.borderWidth).toBeUndefined();
+    expect(cardStyle.borderColor).toBeUndefined();
+    expect(cardStyle.backgroundColor).toBe(colors.surfaceContainer);
+
+    const qrFrameStyle = flatStyle(screen.getByRole('image', { name: 'Safety number QR code for Alice' }).props.style);
+    expect(qrFrameStyle.backgroundColor).toBe('#ffffff');
   });
 });
 

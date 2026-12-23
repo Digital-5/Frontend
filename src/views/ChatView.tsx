@@ -24,7 +24,7 @@ import { palettes } from '../theme/lucidColors';
 import { useReducedMotion } from '../theme/reducedMotion';
 import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
-import { ChatHeader, Icon, IdentityChangedNotice, SafetyNumber } from '../components';
+import { ChatHeader, Icon, IdentityChangedNotice } from '../components';
 import { IdentityReview, type IdentityReviewProps } from '../components/IdentityReview';
 import { DELIVERY_DENIED_HINT, DeliveryDeniedError } from '../service/DeliveryDenied';
 import { DeliveryGrantControl, type DeliveryGrantProps } from '../components/DeliveryGrantControl';
@@ -86,10 +86,6 @@ type ChatViewProps = DeliveryGrantProps & {
   onRetry: (_peer: string, _id: string) => Promise<unknown>;
   onDeleteMessage?: (_peer: string, _id: string) => Promise<void>;
   onRename: (_name: string) => Promise<void>;
-  /** Symmetric 60-digit (12x5) decimal safety number for this conversation. */
-  safetyNumber?: string;
-  /** Privacy-preserving QR payload ("D5:sn:1:...") for this conversation. */
-  safetyNumberQr?: string;
   /** Developer diagnostics flag to show verbose delivery captions in bubbles. */
   verboseDeliveryLabels?: boolean;
 };
@@ -116,8 +112,6 @@ export default function ChatView({
   onRetry,
   onDeleteMessage,
   onRename,
-  safetyNumber,
-  safetyNumberQr,
   verboseDeliveryLabels = false,
 }: ChatViewProps) {
   const mode = useTheme();
@@ -355,6 +349,28 @@ export default function ChatView({
   const heldDraft = messages.find(m => m.held);
   const canSend = !connectionNotice && !!message.trim() && !heldDraft && !loadingMessages && !loadError;
   const photoDisabled = !!connectionNotice || !!loadError || loadingMessages || !!heldDraft || !!trust?.isRequired;
+  const safetyNeedsReview = !!trust.isRequired || !!trust.hasHeld;
+  const safetyVerified = !!trust.isVerified && !safetyNeedsReview;
+  const safetyStatusText = safetyNeedsReview
+    ? 'Safety number changed · Review'
+    : safetyVerified
+      ? 'Verified'
+      : 'Not verified yet';
+  const safetyShieldIcon = safetyNeedsReview
+    ? 'shield'
+    : safetyVerified
+      ? 'shield-checkmark'
+      : 'shield-outline';
+  const safetyShieldColor = safetyNeedsReview
+    ? LucidColors.errorText
+    : safetyVerified
+      ? LucidColors.tertiaryText
+      : LucidColors.primary;
+  const safetyStatusColor = safetyNeedsReview
+    ? LucidColors.errorText
+    : safetyVerified
+      ? LucidColors.tertiaryText
+      : LucidColors.onSurfaceVariant;
 
   useEffect(() => {
     if (heldDraft) setReplyingTo(null);
@@ -990,35 +1006,14 @@ export default function ChatView({
               {!!username && <Text style={styles.emptySubtext}>@{username}</Text>}
               {activeModal === 'profile' && (
                 <View style={styles.safetyBlock}>
-                  <View style={styles.safetyHeaderRow}>
-                    <Text style={styles.safetyLabel}>Safety number</Text>
-                    {trust.isVerified && !trust.isRequired && (
-                      <View style={styles.verifiedBadge}>
-                        <Ionicons name="shield-checkmark" size={14} color={LucidColors.tertiaryText} {...DECORATIVE_ICON_PROPS} />
-                        <Text style={styles.verifiedBadgeText}>Verified</Text>
-                      </View>
-                    )}
-                  </View>
-                  {trust.isRequired && !safetyNumber ? (
-                    <Text style={styles.safetyHint}>
-                      The current safety number is unavailable. Use Verify safety number to check again.
-                    </Text>
-                  ) : (
-                    <SafetyNumber
-                      value={safetyNumber}
-                      qrValue={safetyNumberQr}
-                      label={`Safety number with ${chatPartnerName}`}
-                      qrAccessibilityLabel={`Safety number QR code for ${chatPartnerName}`}
-                    />
-                  )}
-                  {!!safetyNumber && (
-                    <Text style={styles.safetyHint}>
-                      You and {chatPartnerName} share this single safety number. Scan the QR code or verify all 12 groups to confirm this chat.
-                    </Text>
-                  )}
+                  <Text style={styles.safetyLabel}>Privacy and security</Text>
                   <TouchableOpacity
+                    testID="profile-verify-safety-number"
+                    accessible
                     accessibilityRole="button"
                     accessibilityLabel="Verify safety number"
+                    accessibilityHint={safetyStatusText}
+                    activeOpacity={0.8}
                     onPress={() => {
                       if (Platform.OS === 'ios') {
                         pendingIdentityOpenRef.current = true;
@@ -1028,9 +1023,28 @@ export default function ChatView({
                         setIdentityModalOpen(true);
                       }
                     }}
-                    style={[styles.profileAction, styles.safetyAction]}
+                    style={styles.safetyRow}
                   >
-                    <Text style={styles.modalAction}>Verify safety number</Text>
+                    <View style={styles.safetyIconBadge} {...DECORATIVE_ICON_PROPS}>
+                      <Ionicons
+                        name={safetyShieldIcon}
+                        size={18}
+                        color={safetyShieldColor}
+                        {...DECORATIVE_ICON_PROPS}
+                      />
+                    </View>
+                    <View style={styles.safetyRowCopy}>
+                      <Text style={styles.safetyRowTitle}>Verify safety number</Text>
+                      <Text style={[styles.safetyRowSubtitle, { color: safetyStatusColor }]}>
+                        {safetyStatusText}
+                      </Text>
+                    </View>
+                    <Ionicons
+                      name="chevron-forward"
+                      size={18}
+                      color={LucidColors.onSurfaceVariant}
+                      {...DECORATIVE_ICON_PROPS}
+                    />
                   </TouchableOpacity>
                 </View>
               )}
@@ -1273,27 +1287,54 @@ export default function ChatView({
 }
 
 const useStyles = themedStyles((LucidColors) => StyleSheet.create({
-  safetyBlock: { alignSelf: 'stretch', gap: 8, marginTop: 8 },
-  safetyHeaderRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
-  verifiedBadge: {
+  safetyBlock: { alignSelf: 'stretch', gap: 8, marginTop: 4 },
+  safetyLabel: {
+    fontSize: 12,
+    fontFamily: LucidFonts.interSemiBold,
+    color: LucidColors.onSurfaceVariant,
+    textTransform: 'uppercase',
+    letterSpacing: 1.1,
+  },
+  safetyRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
+    alignSelf: 'stretch',
+    minHeight: 56,
+    paddingHorizontal: 12,
+    paddingVertical: 12,
+    borderRadius: 16,
+    gap: 10,
     backgroundColor: LucidColors.surfaceContainerHigh,
-    borderWidth: 1,
-    borderColor: LucidColors.accentChipBorder,
   },
-  verifiedBadgeText: { fontSize: 11, fontFamily: LucidFonts.interSemiBold, color: LucidColors.tertiaryText },
-  safetyAction: { alignSelf: 'center' },
-  safetyLabel: { fontSize: 12, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurfaceVariant, textTransform: 'uppercase', letterSpacing: 1.1 },
-  safetyHint: { fontSize: 12, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant, textAlign: 'center' },
+  safetyIconBadge: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+    backgroundColor: LucidColors.surfaceContainerHighest,
+  },
+  safetyRowCopy: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  safetyRowTitle: {
+    fontSize: 15,
+    lineHeight: 20,
+    fontFamily: LucidFonts.interSemiBold,
+    color: LucidColors.onSurface,
+  },
+  safetyRowSubtitle: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontFamily: LucidFonts.interMedium,
+  },
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0, 0, 0, 0.55)' },
   modalContent: { flexGrow: 1, justifyContent: 'center', padding: 16 },
   modalAction: { color: LucidColors.primary, fontFamily: LucidFonts.interSemiBold },
-  profileCard: { width: '100%', maxWidth: 440, alignSelf: 'center', alignItems: 'center', padding: 28, gap: 16, borderRadius: 24, backgroundColor: LucidColors.surfaceContainerLow },
+  profileCard: { width: '100%', maxWidth: 440, alignSelf: 'center', alignItems: 'center', paddingHorizontal: 20, paddingVertical: 24, gap: 16, borderRadius: 24, backgroundColor: LucidColors.surfaceContainerLow },
   profileAvatar: { width: 96, height: 96, borderRadius: 48 },
   profileNameRow: { flexDirection: 'row', alignItems: 'center' },
   profileName: { flexShrink: 1, textAlign: 'center', fontSize: 22 },

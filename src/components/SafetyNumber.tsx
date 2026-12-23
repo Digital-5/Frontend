@@ -20,6 +20,8 @@ export type SafetyNumberProps = {
   label?: string;
   /** Optional accessibility label override for the QR code image. */
   qrAccessibilityLabel?: string;
+  /** Visual framing: 'card' (bordered standalone card) or 'embedded' (calm borderless tonal surface). */
+  variant?: 'card' | 'embedded';
 };
 
 const DEFAULT_DIMENSIONS = { width: 390, height: 844, scale: 2, fontScale: 1 };
@@ -67,10 +69,19 @@ function formatSpokenGroups(groups: string[]): string {
  * 4 rows x 3 columns monospace tabular-nums LTR grid, optionally paired with
  * its privacy-preserving bidirectional QR code.
  */
-export default function SafetyNumber({ value, qrValue, label, qrAccessibilityLabel }: SafetyNumberProps) {
+export default function SafetyNumber({
+  value,
+  qrValue,
+  label,
+  qrAccessibilityLabel,
+  variant = 'card',
+}: SafetyNumberProps) {
   const colors = palettes[useTheme()];
   const { width, fontScale = 1 } = useWindowMetrics();
   const groups = value?.split(/\s+/).filter(Boolean) ?? [];
+  const containerStyle = variant === 'embedded'
+    ? [styles.embedded, { backgroundColor: colors.surfaceContainer }]
+    : [styles.card, { backgroundColor: colors.surfaceContainerHigh, borderColor: colors.outlineVariant }];
 
   if (groups.length === 0) {
     const fallback = (
@@ -80,13 +91,7 @@ export default function SafetyNumber({ value, qrValue, label, qrAccessibilityLab
     );
     if (!label) return fallback;
     return (
-      <View
-        testID="safety-number-card"
-        style={[
-          styles.card,
-          { backgroundColor: colors.surfaceContainerHigh, borderColor: colors.outlineVariant },
-        ]}
-      >
+      <View testID="safety-number-card" style={containerStyle}>
         <Text style={[styles.label, { color: colors.onSurfaceVariant }]}>{label}</Text>
         {fallback}
       </View>
@@ -107,13 +112,7 @@ export default function SafetyNumber({ value, qrValue, label, qrAccessibilityLab
   const QRCode = qrValue ? getQrCodeComponent() : null;
 
   return (
-    <View
-      testID="safety-number-card"
-      style={[
-        styles.card,
-        { backgroundColor: colors.surfaceContainerHigh, borderColor: colors.outlineVariant },
-      ]}
-    >
+    <View testID="safety-number-card" style={containerStyle}>
       {label ? (
         <Text style={[styles.label, { color: colors.onSurfaceVariant }]}>{label}</Text>
       ) : null}
@@ -170,6 +169,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     borderRadius: 16,
     borderWidth: 1,
+  },
+  embedded: {
+    gap: 16,
+    paddingVertical: 18,
+    paddingHorizontal: 14,
+    borderRadius: 20,
   },
   label: {
     fontSize: 12,

@@ -194,7 +194,7 @@ test('Issue #73: normal sent text hides "Sent to server" by default and shows it
   expect(screen.getByText(/Sent to server/)).toBeTruthy();
 });
 
-test('Issue #74: optional chat hides inline verification banner, shows 1 symmetric code + QR in Contact Info & modal, and removes safety number from My Profile', async () => {
+test('Issue #74: optional chat hides inline verification banner, uses one compact disclosure row in Contact Info to open the single Safety Number modal, and removes safety number from My Profile', async () => {
   render(<AppShell />);
 
   // My Profile must not load or display any standalone own safety number card.
@@ -213,20 +213,25 @@ test('Issue #74: optional chat hides inline verification banner, shows 1 symmetr
   expect(screen.getByRole('image', { name: 'Safety number QR code for Friend' })).toBeTruthy();
   expect(screen.queryByText('Your safety number')).toBeNull();
   expect(screen.getByRole('button', { name: 'Mark as verified' })).toBeTruthy();
-  await tap(screen.getByText('Not now'));
+  expect(screen.queryByRole('button', { name: 'Numbers don’t match' })).toBeNull();
+  await tap(screen.getByText('Close'));
   expect(screen.queryByText('Safety number with Friend')).toBeNull();
 
-  // Contact Info renders the single symmetric 12x5 code + QR and opens Verify safety number modal.
+  // Contact Info renders ONE compact disclosure row (no duplicate QR / 12x5 digit grid) that opens the single Verify safety number modal.
   await tap(screen.getByLabelText('View profile for Friend'));
-  expect(screen.getByText('Safety number with Friend')).toBeTruthy();
-  expect(screen.getByRole('image', { name: 'Safety number QR code for Friend' })).toBeTruthy();
+  expect(screen.getByText('Privacy and security')).toBeTruthy();
+  expect(screen.getByText('Not verified yet')).toBeTruthy();
+  expect(screen.queryByTestId('safety-number-card')).toBeNull();
+  expect(screen.queryByRole('image', { name: 'Safety number QR code for Friend' })).toBeNull();
   await tap(screen.getByLabelText('Verify safety number'));
-  expect(await screen.findByRole('button', { name: 'Mark as verified' })).toBeTruthy();
+  expect(await screen.findByText('Safety number with Friend')).toBeTruthy();
+  expect(screen.getByRole('image', { name: 'Safety number QR code for Friend' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Mark as verified' })).toBeTruthy();
   await tap(screen.getByRole('button', { name: 'Mark as verified' }));
   expect(Messenger.confirmIdentity).toHaveBeenCalledTimes(1);
 });
 
-test('verified contact shows persistent Verified badge in Contact Info and supports explicit Clear verification through AppShell', async () => {
+test('verified contact shows Verified status in Contact Info disclosure row and supports explicit Clear verification through AppShell', async () => {
   jest.mocked(Messenger.getContacts).mockResolvedValue([
     { ...contact, verifiedFingerprint: contact.fingerprint, trustRequired: false },
   ]);
@@ -235,12 +240,34 @@ test('verified contact shows persistent Verified badge in Contact Info and suppo
 
   await tap(screen.getByLabelText('View profile for Friend'));
   expect(screen.getByText('Verified')).toBeTruthy();
-  expect(screen.getByRole('image', { name: 'Safety number QR code for Friend' })).toBeTruthy();
+  expect(screen.queryByTestId('safety-number-card')).toBeNull();
+  expect(screen.queryByRole('image', { name: 'Safety number QR code for Friend' })).toBeNull();
 
   await tap(screen.getByLabelText('Verify safety number'));
-  expect(await screen.findByRole('button', { name: 'Clear verification' })).toBeTruthy();
+  expect(await screen.findByRole('image', { name: 'Safety number QR code for Friend' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Clear verification' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Numbers don’t match' })).toBeNull();
   await tap(screen.getByRole('button', { name: 'Clear verification' }));
   expect(Messenger.clearIdentityVerification).toHaveBeenCalledTimes(1);
+});
+
+test('identity change required shows Safety number changed · Review in Contact Info and offers Numbers don’t match in the single modal', async () => {
+  jest.mocked(Messenger.getContacts).mockResolvedValue([
+    { ...contact, trustRequired: true },
+  ]);
+  render(<AppShell />);
+  await tap(await screen.findByText('Friend'));
+
+  await tap(screen.getByLabelText('View profile for Friend'));
+  expect(screen.getByText('Safety number changed · Review')).toBeTruthy();
+  expect(screen.queryByTestId('safety-number-card')).toBeNull();
+
+  await tap(screen.getByTestId('profile-verify-safety-number'));
+  expect(await screen.findByRole('button', { name: 'Numbers don’t match' })).toBeTruthy();
+  await tap(screen.getByRole('button', { name: 'Numbers don’t match' }));
+  expect(Messenger.cancelIdentity).toHaveBeenCalledTimes(1);
+  // Single unified inline banner after mismatch — never two stacked banners.
+  expect(screen.getAllByTestId('identity-review-banner')).toHaveLength(1);
 });
 
 test('Audit-02/03: disconnecting while photo picker is open keeps error feedback and prevents a duplicate picker on reconnect', async () => {

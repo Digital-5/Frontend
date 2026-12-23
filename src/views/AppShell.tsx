@@ -625,8 +625,6 @@ function AppContent({
         <ChatView
           key={selectedChat.userId}
           connectionNotice={connectionNotice}
-          safetyNumber={contact?.fingerprint === contact?.rejectedFingerprint ? undefined : contact?.safetyNumber}
-          safetyNumberQr={contact?.fingerprint === contact?.rejectedFingerprint ? undefined : contact?.safetyNumberQr}
           chatPartnerName={selectedChat.name}
           username={selectedChat.username}
           profilePicture={require('../../assets/profile.jpeg')}

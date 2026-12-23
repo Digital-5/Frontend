@@ -444,12 +444,13 @@ export function IdentityReview({
 
   const count = review?.heldIds.length ?? 0;
   const effectiveVerified = (isVerified || localVerified) && !isRequired;
+  const showMismatchAction = isRequired || count > 0;
   const safetyLabel = contactName ? `Safety number with ${contactName}` : 'Conversation safety number';
   const qrA11yLabel = contactName ? `Safety number QR code for ${contactName}` : 'Safety number QR code';
   const matchLabel = count > 0
-    ? `Mark as verified — send ${count} held message${count === 1 ? '' : 's'}`
+    ? `Mark as verified · Send ${count} held`
     : 'Mark as verified';
-  const mismatchLabel = count > 0 ? 'Numbers don’t match — cancel' : 'Numbers don’t match';
+  const mismatchLabel = count > 0 ? 'Don’t match · Cancel held' : 'Numbers don’t match';
 
   const handleCopyCode = async () => {
     const activeReview = reviewRef.current;
@@ -582,8 +583,11 @@ export function IdentityReview({
     <>
       {showInline && (
         <View style={styles.wrapper}>
-          {mismatchNotice !== null && (
-            <View style={styles.mismatchBanner}>
+          <View
+            testID="identity-review-banner"
+            style={[styles.banner, mismatchNotice !== null && styles.bannerAlert]}
+          >
+            {mismatchNotice !== null ? (
               <View style={styles.bannerHeader}>
                 <View {...DECORATIVE_ICON_PROPS} style={styles.iconBadge}>
                   <Ionicons name="alert-circle-outline" size={20} color={colors.errorText} {...DECORATIVE_ICON_PROPS} />
@@ -596,18 +600,7 @@ export function IdentityReview({
                   {mismatchMessage(mismatchNotice.cancelledCount)}
                 </Text>
               </View>
-              <View style={styles.dismissRow}>
-                <ActionButton
-                  label="Dismiss"
-                  variant="inline"
-                  onPress={() => setMismatchNotice(null)}
-                />
-              </View>
-            </View>
-          )}
-
-          {showBanner && (
-            <View style={styles.banner}>
+            ) : showBanner ? (
               <View style={styles.bannerHeader}>
                 <View {...DECORATIVE_ICON_PROPS} style={styles.iconBadge}>
                   <Ionicons name="shield-outline" size={20} color={colors.errorText} {...DECORATIVE_ICON_PROPS} />
@@ -630,11 +623,15 @@ export function IdentityReview({
                   )}
                 </View>
               </View>
-              {showInlineError && (
-                <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.errorText}>
-                  {activeError}
-                </Text>
-              )}
+            ) : null}
+
+            {showInlineError && (
+              <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.errorText}>
+                {activeError}
+              </Text>
+            )}
+
+            {showBanner && (
               <View style={styles.bannerActions}>
                 <ActionButton
                   label="Verify safety number"
@@ -655,26 +652,24 @@ export function IdentityReview({
                   />
                 )}
               </View>
-            </View>
-          )}
+            )}
 
-          {!showBanner && showInlineError && (
-            <View style={styles.banner}>
-              <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.errorText}>
-                {activeError}
-              </Text>
+            {(mismatchNotice !== null || (!showBanner && showInlineError)) && (
               <View style={styles.dismissRow}>
                 <ActionButton
                   label="Dismiss"
                   variant="inline"
                   onPress={() => {
-                    setError('');
-                    setCancelHeldError('');
+                    setMismatchNotice(null);
+                    if (!showBanner) {
+                      setError('');
+                      setCancelHeldError('');
+                    }
                   }}
                 />
               </View>
-            </View>
-          )}
+            )}
+          </View>
         </View>
       )}
 
@@ -722,9 +717,7 @@ export function IdentityReview({
                   </View>
                 )}
                 <Text style={styles.modalExplainer}>
-                  You and {contactName || 'this contact'} see the exact same safety number. Scan the QR code
-                  in person, or compare remotely by copying the code or alternating halves (first 2 rows, then
-                  last 2 rows) on a trusted call.
+                  Scan the QR code in person or compare these digits with {contactName || 'this contact'}.
                 </Text>
               </View>
 
@@ -735,13 +728,7 @@ export function IdentityReview({
               )}
 
               {checkFeedback && (
-                <View
-                  style={[
-                    styles.feedbackBox,
-                    checkFeedback.kind === 'match' && styles.feedbackMatch,
-                    checkFeedback.kind === 'mismatch' && styles.feedbackMismatch,
-                  ]}
-                >
+                <View style={styles.feedbackBox}>
                   <Ionicons
                     name={
                       checkFeedback.kind === 'match'
@@ -788,50 +775,55 @@ export function IdentityReview({
                 ) : (
                   <>
                     <SafetyNumber
+                      variant="embedded"
                       label={safetyLabel}
                       value={review.safetyNumber}
                       qrValue={review.qrPayload}
                       qrAccessibilityLabel={qrA11yLabel}
                     />
                     <View style={styles.assistActions}>
-                      {onVerifyQr && (
-                        <ActionButton
-                          label="Scan QR code"
-                          icon="scan-code"
-                          variant="secondary"
-                          busy={mutatingAction === 'verifyQr'}
-                          disabled={busy}
-                          deferBusyFeedback
-                          onPress={() => {
-                            setCheckFeedback(null);
-                            setScanning(true);
-                          }}
-                        />
-                      )}
                       <ActionRow minActionWidth={124}>
+                        {onVerifyQr && (
+                          <ActionButton
+                            label="Scan QR"
+                            icon="scan-code"
+                            variant="secondary"
+                            compact
+                            busy={mutatingAction === 'verifyQr'}
+                            disabled={busy}
+                            deferBusyFeedback
+                            onPress={() => {
+                              setCheckFeedback(null);
+                              setScanning(true);
+                            }}
+                          />
+                        )}
                         <ActionButton
-                          label="Copy code"
+                          label="Copy"
                           icon="copy"
                           variant="secondary"
+                          compact
                           disabled={busy}
                           deferBusyFeedback
                           onPress={() => void handleCopyCode()}
                         />
-                        <ActionButton
-                          label="Compare with clipboard"
-                          icon="paste"
-                          variant="secondary"
-                          disabled={busy}
-                          deferBusyFeedback
-                          onPress={() => void handleCompareClipboard()}
-                        />
                       </ActionRow>
+                      <ActionButton
+                        label="Compare with clipboard"
+                        icon="paste"
+                        variant="secondary"
+                        compact
+                        disabled={busy}
+                        deferBusyFeedback
+                        onPress={() => void handleCompareClipboard()}
+                      />
                     </View>
                     <View style={styles.modalActions}>
                       {(!effectiveVerified || count > 0) ? (
                         <ActionButton
                           label={matchLabel}
                           icon="verify"
+                          compact
                           busy={mutatingAction === 'match'}
                           disabled={busy}
                           deferBusyFeedback
@@ -852,6 +844,7 @@ export function IdentityReview({
                           label="Clear verification"
                           icon="dismiss"
                           variant="secondary"
+                          compact
                           busy={mutatingAction === 'clear'}
                           disabled={busy}
                           deferBusyFeedback
@@ -868,11 +861,12 @@ export function IdentityReview({
                         />
                       ) : null}
 
-                      {(!effectiveVerified || count > 0 || checkFeedback?.kind === 'mismatch') && (
+                      {showMismatchAction && (
                         <ActionButton
                           label={mismatchLabel}
                           variant="danger"
                           icon="warning"
+                          compact
                           busy={mutatingAction === 'mismatch'}
                           disabled={busy}
                           deferBusyFeedback
@@ -891,8 +885,9 @@ export function IdentityReview({
                         />
                       )}
                       <ActionButton
-                        label="Not now"
+                        label="Close"
                         variant="link"
+                        compact
                         disabled={modalDismissLocked}
                         deferBusyFeedback
                         onPress={closeModal}
@@ -905,8 +900,9 @@ export function IdentityReview({
                   <LoadingIndicator color={colors.primary} />
                   <Text style={styles.loadingText}>Loading safety number…</Text>
                   <ActionButton
-                    label="Not now"
+                    label="Close"
                     variant="link"
+                    compact
                     disabled={modalDismissLocked}
                     deferBusyFeedback
                     onPress={closeModal}
@@ -917,13 +913,15 @@ export function IdentityReview({
                   <ActionButton
                     label="Try again"
                     icon="refresh"
+                    compact
                     disabled={busy}
                     deferBusyFeedback
                     onPress={() => void compare(false)}
                   />
                   <ActionButton
-                    label="Not now"
+                    label="Close"
                     variant="link"
+                    compact
                     disabled={modalDismissLocked}
                     deferBusyFeedback
                     onPress={closeModal}
@@ -952,13 +950,8 @@ const useStyles = themedStyles((colors) => StyleSheet.create({
     padding: 14,
     gap: 12,
   },
-  mismatchBanner: {
-    backgroundColor: colors.surfaceContainerLow,
-    borderRadius: 16,
-    borderWidth: 1,
+  bannerAlert: {
     borderColor: colors.errorText,
-    padding: 14,
-    gap: 8,
   },
   bannerHeader: {
     flexDirection: 'row',
@@ -1018,8 +1011,6 @@ const useStyles = themedStyles((colors) => StyleSheet.create({
     alignSelf: 'center',
     backgroundColor: colors.surfaceContainerLow,
     borderRadius: 24,
-    borderWidth: 1,
-    borderColor: colors.outlineVariant,
     padding: 20,
     gap: 16,
   },
@@ -1049,8 +1040,6 @@ const useStyles = themedStyles((colors) => StyleSheet.create({
     paddingVertical: 4,
     borderRadius: 999,
     backgroundColor: colors.surfaceContainerHigh,
-    borderWidth: 1,
-    borderColor: colors.accentChipBorder,
   },
   verifiedPillText: {
     fontSize: 12,
@@ -1068,16 +1057,8 @@ const useStyles = themedStyles((colors) => StyleSheet.create({
     alignItems: 'flex-start',
     gap: 10,
     padding: 12,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: colors.outlineVariant,
+    borderRadius: 14,
     backgroundColor: colors.surfaceContainerHigh,
-  },
-  feedbackMatch: {
-    borderColor: colors.tertiaryText,
-  },
-  feedbackMismatch: {
-    borderColor: colors.errorText,
   },
   feedbackText: {
     ...LucidTypeScale.bodyMd,

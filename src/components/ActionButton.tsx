@@ -17,6 +17,8 @@ type ActionButtonProps = {
   disabled?: boolean;
   /** Keep the normal appearance when a related action temporarily disables this button. */
   deferBusyFeedback?: boolean;
+  /** Tighter horizontal padding for side-by-side rows and compact modals so labels stay single-line. */
+  compact?: boolean;
   testID?: string;
   accessibilityLabel?: string;
   accessibilityHint?: string;
@@ -142,13 +144,16 @@ export function DelayedProgress({ busy, color }: { busy: boolean; color: string 
 
 export default function ActionButton({
   label, onPress, variant = 'primary', icon, busy = false, disabled = false, testID, accessibilityLabel, accessibilityHint,
-  accessibilityUserInputLabels, deferBusyFeedback = false,
+  accessibilityUserInputLabels, deferBusyFeedback = false, compact = false,
 }: ActionButtonProps) {
   const colors = palettes[useTheme()];
   const showProgress = useDelayedProgress(busy);
   const isDisabled = disabled || busy;
   const showDisabled = disabled && !busy && !deferBusyFeedback;
   const isPrimary = variant === 'primary' && !showDisabled;
+  const buttonStyle = compact
+    ? [styles.button, styles.compactButton, showProgress && styles.compactButtonProgress]
+    : styles.button;
 
   // Some callers supply a different label while busy. Keep the last idle label
   // so its width and accessible name don't change during the operation.
@@ -206,13 +211,13 @@ export default function ActionButton({
           colors={[colors.actionGradientStart, colors.primaryDim]}
           start={{ x: 0, y: 0 }}
           end={{ x: 1, y: 1 }}
-          style={styles.button}
+          style={buttonStyle}
         >
           {content}
         </LinearGradient>
       ) : (
         <View style={[
-          styles.button,
+          buttonStyle,
           (variant === 'primary' || variant === 'secondary') && { backgroundColor: colors.surfaceContainerHigh },
           variant === 'danger' && [styles.danger, { borderColor: showDisabled ? colors.outlineVariant : colors.error }],
         ]}>
@@ -230,7 +235,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8,
     minHeight: 48, paddingVertical: 14, paddingHorizontal: 30, borderRadius: 14,
   },
-  danger: { borderWidth: 1 },
+  compactButton: { paddingHorizontal: 16 },
+  compactButtonProgress: { paddingHorizontal: 30 },
+  danger: { borderWidth: 1, paddingVertical: 13 },
   progress: {
     position: 'absolute', end: 6, top: 0, bottom: 0,
     width: PROGRESS_SIZE, alignItems: 'center', justifyContent: 'center',

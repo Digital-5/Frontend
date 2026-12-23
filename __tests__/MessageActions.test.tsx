@@ -479,7 +479,8 @@ describe('ChatView message actions', () => {
     });
 
     await tap(screen.getByRole('button', { name: 'Open contact profile' }));
-    expect(screen.getByText('Safety number')).toBeTruthy();
+    expect(screen.getByText('Privacy and security')).toBeTruthy();
+    expect(screen.getByText('Verify safety number')).toBeTruthy();
 
     await tap(screen.getByLabelText('Edit display name'));
     expect(screen.getByLabelText('Contact name')).toBeTruthy();
@@ -487,14 +488,14 @@ describe('ChatView message actions', () => {
     // Escape from rename steps back to profile card.
     fireEvent(screen.getByLabelText('Contact name'), 'accessibilityEscape');
     expect(screen.queryByLabelText('Contact name')).toBeNull();
-    expect(screen.getByText('Safety number')).toBeTruthy();
+    expect(screen.getByText('Verify safety number')).toBeTruthy();
 
     // Escape from profile closes the modal completely.
-    fireEvent(screen.getByText('Safety number'), 'accessibilityEscape');
-    expect(screen.queryByText('Safety number')).toBeNull();
+    fireEvent(screen.getByText('Verify safety number'), 'accessibilityEscape');
+    expect(screen.queryByText('Verify safety number')).toBeNull();
   });
 
-  it('defers opening the identity modal until Profile modal onDismiss on iOS, opens directly on Android, and centers Verify safety number', async () => {
+  it('defers opening the identity modal until Profile modal onDismiss on iOS, opens directly on Android, and renders a compact Verify safety number disclosure row without duplicate SafetyNumber', async () => {
     const onCompare = jest.fn(async () => ({
       peer: 'peer-1',
       fingerprint: '33333 44444',
@@ -521,7 +522,11 @@ describe('ChatView message actions', () => {
 
     await tap(screen.getByRole('button', { name: 'Open contact profile' }));
     const compareButton = screen.getByLabelText('Verify safety number');
-    expect(StyleSheet.flatten(compareButton.props.style).alignSelf).toBe('center');
+    const rowStyle = StyleSheet.flatten(compareButton.props.style);
+    expect(rowStyle.alignSelf).toBe('stretch');
+    expect(rowStyle.minHeight).toBeGreaterThanOrEqual(48);
+    expect(screen.getByText('Not verified yet')).toBeTruthy();
+    expect(screen.queryByTestId('safety-number-card')).toBeNull();
 
     // Find the currently visible Profile Modal before dismissing it
     const profileModal = screen.UNSAFE_getAllByType('Modal' as any).find((m) => m.props.visible);
@@ -529,7 +534,7 @@ describe('ChatView message actions', () => {
 
     await tap(compareButton);
     // Profile modal closed, identity modal NOT yet open on iOS!
-    expect(screen.queryByText('Safety number')).toBeNull();
+    expect(screen.queryByText('Privacy and security')).toBeNull();
     expect(onCompare).not.toHaveBeenCalled();
     expect(screen.queryByText('Mark as verified')).toBeNull();
 
@@ -541,7 +546,7 @@ describe('ChatView message actions', () => {
     expect(await screen.findByText('Mark as verified')).toBeTruthy();
 
     // Closing identity modal and later closing profile normally must NOT re-open identity modal on onDismiss.
-    await tap(screen.getByText('Not now'));
+    await tap(screen.getByText('Close'));
     expect(screen.queryByText('Mark as verified')).toBeNull();
     await tap(screen.getByRole('button', { name: 'Open contact profile' }));
     await tap(screen.getByText('Close'));
@@ -561,9 +566,64 @@ describe('ChatView message actions', () => {
     });
     await tap(screen.getByRole('button', { name: 'Open contact profile' }));
     await tap(screen.getByLabelText('Verify safety number'));
-    expect(screen.queryByText('Safety number')).toBeNull();
+    expect(screen.queryByText('Privacy and security')).toBeNull();
     expect(onCompare).toHaveBeenCalledTimes(1);
     expect(await screen.findByText('Mark as verified')).toBeTruthy();
+  });
+
+  it('renders Contact Info safety disclosure row status subtitles and hidden decorative icons across unverified, verified, and changed states', async () => {
+    const { rerender } = render(
+      <ChatView
+        {...chatProps}
+        chatPartnerName="Alice"
+        messages={[textMsg()]}
+        peer="peer-1"
+        onReadProtection={async () => false}
+        onReadGrant={async () => false}
+      />,
+    );
+
+    await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+    expect(screen.getByText('Not verified yet')).toBeTruthy();
+    expect(screen.getByTestId('profile-verify-safety-number').props.accessibilityHint).toBe('Not verified yet');
+    expect(screen.queryByTestId('safety-number-card')).toBeNull();
+    for (const iconName of ['shield-outline', 'chevron-forward']) {
+      const icon = screen.UNSAFE_getByProps({ name: iconName });
+      expect(icon.props.accessible).toBe(false);
+      expect(icon.props.accessibilityElementsHidden).toBe(true);
+      expect(icon.props.importantForAccessibility).toBe('no-hide-descendants');
+      expect(icon.props['aria-hidden']).toBe(true);
+    }
+
+    rerender(
+      <ChatView
+        {...chatProps}
+        chatPartnerName="Alice"
+        messages={[textMsg()]}
+        peer="peer-1"
+        trust={{ ...chatProps.trust, isVerified: true, isRequired: false }}
+        onReadProtection={async () => false}
+        onReadGrant={async () => false}
+      />,
+    );
+    expect(screen.getByText('Verified')).toBeTruthy();
+    expect(screen.getByTestId('profile-verify-safety-number').props.accessibilityHint).toBe('Verified');
+    expect(screen.UNSAFE_getByProps({ name: 'shield-checkmark' }).props.accessible).toBe(false);
+
+    rerender(
+      <ChatView
+        {...chatProps}
+        chatPartnerName="Alice"
+        messages={[textMsg()]}
+        peer="peer-1"
+        trust={{ ...chatProps.trust, isVerified: true, isRequired: true }}
+        onReadProtection={async () => false}
+        onReadGrant={async () => false}
+      />,
+    );
+    expect(screen.getByText('Safety number changed · Review')).toBeTruthy();
+    expect(screen.getByTestId('profile-verify-safety-number').props.accessibilityHint).toBe('Safety number changed · Review');
+    expect(screen.UNSAFE_getByProps({ name: 'shield' }).props.accessible).toBe(false);
   });
 
   it('remounts IdentityReview when peer changes so stale mismatch notices cannot leak between peers', async () => {
@@ -576,7 +636,7 @@ describe('ChatView message actions', () => {
       heldIds: [],
     }));
     const onMismatch = jest.fn(async () => {});
-    const trust = { ...chatProps.trust, onCompare, onMismatch };
+    const trust = { ...chatProps.trust, isRequired: true, onCompare, onMismatch };
 
     const { rerender } = render(
       <ChatView
@@ -592,6 +652,7 @@ describe('ChatView message actions', () => {
     await tap(await screen.findByText('Numbers don’t match'));
     expect(onMismatch).toHaveBeenCalledTimes(1);
     expect(screen.getByText(/Contact marked unverified\./)).toBeTruthy();
+    expect(screen.getAllByTestId('identity-review-banner')).toHaveLength(1);
 
     rerender(
       <ChatView
@@ -599,7 +660,7 @@ describe('ChatView message actions', () => {
         chatPartnerName="Bob"
         messages={[textMsg({ id: 'm-bob', text: 'Hi from Bob' })]}
         peer="peer-2"
-        trust={trust}
+        trust={{ ...trust, isRequired: false }}
       />,
     );
     expect(screen.queryByText(/Contact marked unverified\./)).toBeNull();
@@ -874,7 +935,7 @@ describe('ChatView message actions', () => {
     fireEvent.press(saveBtn());
     expect(onRename).toHaveBeenCalledTimes(2);
     await act(async () => { resolveSecond(); });
-    expect(screen.getByText('Safety number')).toBeTruthy();
+    expect(screen.getByText('Verify safety number')).toBeTruthy();
   });
 });
 
