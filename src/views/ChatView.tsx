@@ -253,7 +253,7 @@ export default function ChatView({
     previousMessages.current = messages;
     if (messages === previous) return;
 
-    if ((scrolledUpRef.current || pendingScrollTargetIdRef.current !== null) && !loadingMessages) {
+    if ((scrolledUpRef.current || momentumRef.current || pendingScrollTargetIdRef.current !== null) && !loadingMessages) {
       // Follow the published outgoing bubble, not the tap, picker result or
       // delivery status. An incoming row may be newer in the same snapshot.
       const previousIds = new Set(previous.map(m => m.id));
@@ -508,6 +508,7 @@ export default function ChatView({
               setShowScrollToBottom(isScrolledUp);
             }
             if (
+              isScrolledUp &&
               pendingScrollTargetIdRef.current !== null &&
               scrollRetryTimerRef.current === null &&
               !momentumRef.current
@@ -665,7 +666,7 @@ export default function ChatView({
               onPress: retryable ? retry : undefined,
               onLongPress: () => setActionMessage(item),
               accessible: true,
-              accessibilityRole: retryable ? ('button' as const) : undefined,
+              accessibilityRole: itemCanRetry ? ('button' as const) : undefined,
               accessibilityState: isRetrying ? { busy: true, disabled: true } : undefined,
               accessibilityLabel: messageAccessibilityLabel(effectiveItem),
               accessibilityHint: retryable
@@ -833,7 +834,7 @@ export default function ChatView({
         animationType="fade"
         onRequestClose={closeProfile}
         onDismiss={() => {
-          if (pendingIdentityOpenRef.current) {
+          if (pendingIdentityOpenRef.current && mountedRef.current) {
             pendingIdentityOpenRef.current = false;
             setIdentityModalOpen(true);
           }

@@ -619,7 +619,7 @@ describe('ChatView tap quote to jump to original message', () => {
     });
     expect(onRetry).toHaveBeenCalledWith('peer-1', 'm2');
     expect(body().props.disabled).toBe(true);
-    expect(body().props.accessibilityRole).toBeUndefined();
+    expect(body().props.accessibilityRole).toBe('button');
     expect(body().props.accessibilityState).toEqual({ busy: true, disabled: true });
     expect(body().props.accessibilityLabel).toBe(
       `Reply to Alice: Original message, Failed reply, ${formatMessageTime(2000)}, sending`,
@@ -685,7 +685,7 @@ describe('ChatView tap quote to jump to original message', () => {
     expect(mockScrollToOffset).not.toHaveBeenCalled();
   });
 
-  it('suppresses incoming auto-follow while a quote jump is pending before onScroll, then resumes after onScroll completes near latest', () => {
+  it('suppresses incoming auto-follow through early animated onScroll frames of a quote jump, then resumes after momentum settles near latest', () => {
     const original = textMsg({ id: 'm1', text: 'Older original', isSent: false, timestamp: 1000 });
     const reply = textMsg({
       id: 'm2',
@@ -695,7 +695,8 @@ describe('ChatView tap quote to jump to original message', () => {
       replyTo: { id: 'm1', author: 'Alice', snippet: 'Older original' },
     });
     const arrivedDuringJump = textMsg({ id: 'm3', text: 'Arrived during jump', isSent: false, timestamp: 3000 });
-    const arrivedAfterScroll = textMsg({ id: 'm4', text: 'Arrived after scroll', isSent: false, timestamp: 4000 });
+    const arrivedMidAnimation = textMsg({ id: 'm4', text: 'Arrived mid animation', isSent: false, timestamp: 3500 });
+    const arrivedAfterScroll = textMsg({ id: 'm5', text: 'Arrived after scroll', isSent: false, timestamp: 4000 });
 
     const { rerender } = renderChat([original, reply]);
     mockScrollToOffset.mockClear();
@@ -713,11 +714,23 @@ describe('ChatView tap quote to jump to original message', () => {
     });
     expect(mockScrollToOffset).not.toHaveBeenCalled();
 
-    // Once onScroll settles near latest, subsequent incoming arrivals resume auto-follow.
+    // Early animated onScroll frame still within y <= 48 (e.g. iOS/Web without onMomentumScrollBegin):
+    // must NOT prematurely clear pendingScrollTargetIdRef and cancel the jump.
+    act(() => {
+      lastFlatListProps.onScroll?.({ nativeEvent: { contentOffset: { y: 12 } } });
+    });
+    rerender(buildChatElement([original, reply, arrivedDuringJump, arrivedMidAnimation]).element);
+    act(() => {
+      lastFlatListProps.onContentSizeChange?.(360, 1260);
+    });
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
+
+    // Once the scroll animation settles near latest, subsequent incoming arrivals resume auto-follow.
     act(() => {
       lastFlatListProps.onScroll?.({ nativeEvent: { contentOffset: { y: 0 } } });
+      lastFlatListProps.onMomentumScrollEnd?.();
     });
-    rerender(buildChatElement([original, reply, arrivedDuringJump, arrivedAfterScroll]).element);
+    rerender(buildChatElement([original, reply, arrivedDuringJump, arrivedMidAnimation, arrivedAfterScroll]).element);
     expect(mockScrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
   });
 

@@ -500,3 +500,33 @@ test('signupFeedback and push state are cleared across transfer onReceived and o
   }
 });
 
+test('showPushError after prior registration clears pushEnabled, falls back on empty errors, and keeps Retry registration mounted in flight', async () => {
+  const notifications = jest.requireMock('../src/service/Notifications');
+  let triggerWatchError!: (err: unknown) => void;
+  notifications.watchPush.mockImplementationOnce(async (_onMessage: () => void, onError: (err: unknown) => void) => {
+    triggerWatchError = onError;
+    return () => {};
+  });
+  let resolveRetry!: (status: { permission: 'enabled'; registered: boolean }) => void;
+  notifications.syncPushStatus
+    .mockResolvedValueOnce({ permission: 'enabled', registered: true })
+    .mockReturnValueOnce(new Promise((resolve) => { resolveRetry = resolve; }));
+
+  render(<AppShell />);
+  await tap(await screen.findByLabelText('Settings'));
+  expect(await screen.findByText('Enabled on this device')).toBeTruthy();
+
+  // Subsequent background token-rotation error with an empty message must not stay "Enabled on this device".
+  await act(async () => { triggerWatchError(new Error('')); });
+  expect(screen.queryByText('Enabled on this device')).toBeNull();
+  expect(screen.getByText('Could not register notifications.')).toBeTruthy();
+  const retryButton = screen.getByLabelText('Retry registration');
+
+  // Tapping Retry registration must keep Retry registration mounted and busy (never falsely "Enabled on this device").
+  act(() => { fireEvent.press(retryButton); });
+  expect(screen.queryByText('Enabled on this device')).toBeNull();
+  expect(screen.getByLabelText('Retry registration').props.accessibilityState).toMatchObject({ busy: true });
+
+  await act(async () => { resolveRetry({ permission: 'enabled', registered: true }); });
+  expect(await screen.findByText('Enabled on this device')).toBeTruthy();
+});

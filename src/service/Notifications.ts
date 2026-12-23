@@ -96,9 +96,10 @@ export async function syncPushToken(requestPermission = false): Promise<boolean>
 }
 
 export async function watchPush(onMessage: () => void, onError: (error: unknown) => void) {
+  if (!pushAvailable) return () => {};
   const notifications = loadNotifications();
   const refresh = notifications.addPushTokenListener((token) => {
-    if (token.type === 'android' && typeof token.data === 'string') {
+    if (token.type === 'android' && typeof token.data === 'string' && token.data.trim()) {
       const deviceToken = token.data;
       void notifications.getPermissionsAsync().then(async (permission) => {
         if (permission.granted) await registerPushToken(deviceToken);

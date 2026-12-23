@@ -285,10 +285,12 @@ function AppContent({
     let failures = 0;
     let nextPollAt = 0;
     let stopPush: (() => void) | undefined;
+    const pushErrorMessage = (e: unknown) => errorText(e).trim() || 'Could not register notifications.';
     const showPushError = (e: unknown, seq?: number) => {
       if (!active || (seq !== undefined && seq !== pushSyncSeq.current)) return;
       onRelayError(e);
-      setPushError(errorText(e));
+      setPushEnabled(false);
+      setPushError(pushErrorMessage(e));
       recordError('Notifications', e);
     };
     const run = async (force = false) => {
@@ -334,10 +336,13 @@ function AppContent({
       }
     };
     if (pushAvailable) {
-      void watchPush(() => void run(true), showPushError).then((stop) => {
+      const showWatchError = (e: unknown) => {
+        if (!enablingPushRef.current) showPushError(e);
+      };
+      void watchPush(() => void run(true), showWatchError).then((stop) => {
         if (active) stopPush = stop;
         else stop();
-      }).catch(showPushError);
+      }).catch(showWatchError);
       void syncPushStatus(false)
         .then((status) => applyPushStatus(status, accountSeq))
         .catch((e: unknown) => showPushError(e, accountSeq));
@@ -458,6 +463,7 @@ function AppContent({
           onEnable: async () => {
             const seq = nextPushSync();
             enablingPushRef.current = true;
+            setPushEnabled(false);
             setPushError('');
             try {
               const status = await syncPushStatus(true);
@@ -475,7 +481,8 @@ function AppContent({
             } catch (e) {
               if (seq !== pushSyncSeq.current) return;
               onRelayError(e);
-              setPushError(errorText(e));
+              setPushEnabled(false);
+              setPushError(errorText(e).trim() || 'Could not register notifications.');
               recordError('Enable notifications', e);
             } finally {
               if (seq === pushSyncSeq.current) enablingPushRef.current = false;
