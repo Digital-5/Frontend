@@ -1,6 +1,7 @@
 import '../test/chatHost';
 import { ActivityIndicator, BackHandler } from 'react-native';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { CONFIRM_BEAT_MS, SCANNER_COOLDOWN_MS } from '../src/components/QrScanner';
 import TransferSendView, { Progress, SafetyCode } from '../src/views/TransferSendView';
 import { ThemeContext } from '../src/theme/useTheme';
 import * as Messenger from '../src/service/Messenger';
@@ -19,6 +20,18 @@ jest.mock('../src/service/Messenger', () => ({
   },
 }));
 const tap = (label: string) => act(async () => { fireEvent.press(screen.getByText(label)); });
+const scanQr = async (data: string, fakeTimers = false) => {
+  await act(async () => {
+    fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data });
+  });
+  await act(async () => {
+    if (fakeTimers) {
+      await jest.advanceTimersByTimeAsync(CONFIRM_BEAT_MS);
+    } else {
+      await new Promise((resolve) => setTimeout(resolve, CONFIRM_BEAT_MS + 10));
+    }
+  });
+};
 const onMoved = jest.fn();
 
 beforeEach(() => {
@@ -35,7 +48,7 @@ describe('unreadable message review', () => {
   beforeEach(async () => {
     render(<TransferSendView account={{ userId: 'fixture', username: 'fixture' }} onBack={jest.fn()} onMoved={onMoved} />);
     await tap('Scan code on new phone');
-    await act(async () => { fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data: 'fixture' }); });
+    await scanQr('fixture');
     await tap('Codes match, move account');
   });
 
@@ -81,29 +94,29 @@ describe('unreadable message review', () => {
 });
 
 describe('wrong QR recovery', () => {
-  test('invalid QR shows Not a phone-move code with alert explanation and 1-tap Scan again', async () => {
+  test('invalid QR shows inline Not a phone-move code alert without freezing and immediately accepts a valid QR', async () => {
     const onBack = jest.fn();
-    jest.mocked(Messenger.parseTransferQr).mockReturnValueOnce(null).mockReturnValueOnce('valid-key');
+    jest.mocked(Messenger.parseTransferQr)
+      .mockReturnValueOnce(null)
+      .mockReturnValue('valid-key');
     render(<TransferSendView account={{ userId: 'fixture', username: 'fixture' }} onBack={onBack} onMoved={onMoved} />);
     await tap('Scan code on new phone');
     await act(async () => {
       fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data: 'https://example.com' });
     });
 
-    expect(screen.getByRole('header', { name: 'Not a phone-move code' })).toBeTruthy();
     expect(screen.queryByText(/The move didn['’]t work/i)).toBeNull();
     const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent(/not a phone-move code/i);
     expect(alert).toHaveTextContent(/no move was attempted/i);
     expect(alert).toHaveProp('accessibilityLiveRegion', 'polite');
     expect(Messenger.describeTransferKey).not.toHaveBeenCalled();
     expect(Messenger.approveTransfer).not.toHaveBeenCalled();
     expect(screen.getByLabelText('Back')).not.toBeDisabled();
+    expect(screen.getByTestId('qr-scanner-canvas')).toBeTruthy();
 
-    // 1-tap rescan goes directly back to scan phase (not intro).
-    await tap('Scan again');
-    expect(screen.queryByText('Scan code on new phone')).toBeNull();
-    const camera = screen.UNSAFE_getByProps({ facing: 'back' });
-    await act(async () => { fireEvent(camera, 'barcodeScanned', { data: 'd5-transfer:valid-key' }); });
+    // Scanner stays live: pointing at the valid transfer QR succeeds immediately without reopening.
+    await scanQr('d5-transfer:valid-key');
     expect(screen.getByRole('header', { name: 'Compare the safety code' })).toBeTruthy();
   });
 
@@ -115,7 +128,7 @@ describe('wrong QR recovery', () => {
     await act(async () => {
       fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data: 'not-d5' });
     });
-    expect(screen.getByRole('header', { name: 'Not a phone-move code' })).toBeTruthy();
+    expect(screen.getByRole('alert')).toHaveTextContent(/not a phone-move code/i);
 
     await tap('Cancel');
     expect(screen.getByText('Scan code on new phone')).toBeTruthy();
@@ -128,37 +141,49 @@ describe('wrong QR recovery', () => {
     expect(onBack).toHaveBeenCalledTimes(1);
   });
 
-  test('invalid QR from the native scanner avoids The move did not work and relaunches on Scan again', async () => {
+  test('always uses unified custom QrScanner even when Google Code Scanner reports available, with 1.5s same-payload cooldown', async () => {
+    jest.useFakeTimers();
     const cameraMock = jest.requireMock<{ CameraView: unknown }>('expo-camera');
     const original = cameraMock.CameraView;
-    let scannedCb: ((event: { data: string }) => void) | null = null;
     const launchScanner = jest.fn().mockResolvedValue(undefined);
-    const dismissScanner = jest.fn().mockResolvedValue(undefined);
-    const remove = jest.fn();
-    cameraMock.CameraView = Object.assign(() => null, {
-      isModernBarcodeScannerAvailable: true,
-      onModernBarcodeScanned: jest.fn((cb: (event: { data: string }) => void) => {
-        scannedCb = cb;
-        return { remove };
-      }),
-      launchScanner,
-      dismissScanner,
-    });
+    const onModernBarcodeScanned = jest.fn(() => ({ remove: jest.fn() }));
+    const React = require('react');
+    cameraMock.CameraView = Object.assign(
+      (props: Record<string, unknown>) => React.createElement('Camera', props),
+      {
+        isModernBarcodeScannerAvailable: true,
+        onModernBarcodeScanned,
+        launchScanner,
+      },
+    );
     try {
-      jest.mocked(Messenger.parseTransferQr).mockReturnValueOnce(null);
+      jest.mocked(Messenger.parseTransferQr).mockReturnValueOnce(null).mockReturnValue('valid-key');
       render(<TransferSendView account={{ userId: 'fixture', username: 'fixture' }} onBack={jest.fn()} onMoved={onMoved} />);
       await tap('Scan code on new phone');
-      expect(launchScanner).toHaveBeenCalledTimes(1);
-      await act(async () => { scannedCb?.({ data: 'https://example.com' }); });
 
-      expect(screen.getByRole('header', { name: 'Not a phone-move code' })).toBeTruthy();
-      expect(screen.queryByText(/The move didn['’]t work/i)).toBeNull();
-      expect(screen.getByRole('alert')).toHaveTextContent(/no move was attempted/i);
+      expect(launchScanner).not.toHaveBeenCalled();
+      expect(onModernBarcodeScanned).not.toHaveBeenCalled();
+      expect(screen.getByTestId('transfer-scanner-host')).toBeTruthy();
+      expect(screen.getByTestId('qr-scanner-canvas')).toBeTruthy();
 
-      await tap('Scan again');
-      expect(launchScanner).toHaveBeenCalledTimes(2);
+      const camera = screen.UNSAFE_getByProps({ facing: 'back' });
+      await act(async () => { fireEvent(camera, 'barcodeScanned', { data: 'd5:contact:v1?u=alice99' }); });
+      expect(screen.getByRole('alert')).toHaveTextContent(/not a phone-move code/i);
+      expect(Messenger.parseTransferQr).toHaveBeenCalledTimes(1);
+
+      // Same wrong QR within 1.5s cooldown is ignored.
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(SCANNER_COOLDOWN_MS - 300);
+        fireEvent(camera, 'barcodeScanned', { data: 'd5:contact:v1?u=alice99' });
+      });
+      expect(Messenger.parseTransferQr).toHaveBeenCalledTimes(1);
+
+      // Valid transfer QR is accepted immediately.
+      await scanQr('d5-transfer:1:valid', true);
+      expect(screen.getByRole('header', { name: 'Compare the safety code' })).toBeTruthy();
     } finally {
       cameraMock.CameraView = original;
+      jest.useRealTimers();
     }
   });
 
@@ -166,9 +191,7 @@ describe('wrong QR recovery', () => {
     jest.mocked(Messenger.approveTransfer).mockRejectedValueOnce(new Error('network error'));
     render(<TransferSendView account={{ userId: 'fixture', username: 'fixture' }} onBack={jest.fn()} onMoved={onMoved} />);
     await tap('Scan code on new phone');
-    await act(async () => {
-      fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data: 'fixture' });
-    });
+    await scanQr('fixture');
     await tap('Codes match, move account');
     expect(screen.getByRole('header', { name: "The move didn't work" })).toBeTruthy();
     expect(screen.getByText('network error')).toBeTruthy();
@@ -188,9 +211,7 @@ describe('waiting cancel guard and confirmation', () => {
     jest.mocked(Messenger.approveTransfer).mockResolvedValueOnce({ expiresAt: Date.now() + expiresInMs });
     render(<TransferSendView account={{ userId: 'fixture', username: 'fixture' }} onBack={jest.fn()} onMoved={onMoved} />);
     await tap('Scan code on new phone');
-    await act(async () => {
-      fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data: 'fixture' });
-    });
+    await scanQr('fixture', true);
     await tap('Codes match, move account');
   };
 
@@ -486,14 +507,20 @@ describe('waiting cancel guard and confirmation', () => {
 });
 
 describe('camera permission UX, guards, and stale scan recovery', () => {
-  test('guards startScan against rapid double-taps and catches requestPermission rejections without alarmist copy', async () => {
-    const cameraMock = jest.requireMock<{ useCameraPermissions: () => unknown }>('expo-camera');
-    const origUsePerms = cameraMock.useCameraPermissions;
+  test('catches camera permission request rejections without alarmist copy and recovers on Try again', async () => {
+    const cameraMock = jest.requireMock<{
+      Camera: {
+        getCameraPermissionsAsync: () => Promise<unknown>;
+        requestCameraPermissionsAsync: () => Promise<unknown>;
+      };
+    }>('expo-camera');
+    const origGet = cameraMock.Camera.getCameraPermissionsAsync;
+    const origReq = cameraMock.Camera.requestCameraPermissionsAsync;
     let rejectPermission!: (err: Error) => void;
-    const requestPermission = jest.fn(
-      () => new Promise<{ granted: boolean; canAskAgain?: boolean }>((_res, rej) => { rejectPermission = rej; }),
+    cameraMock.Camera.getCameraPermissionsAsync = jest.fn(async () => ({ granted: false, canAskAgain: true }));
+    cameraMock.Camera.requestCameraPermissionsAsync = jest.fn(
+      () => new Promise((_res, rej) => { rejectPermission = rej; }),
     );
-    cameraMock.useCameraPermissions = () => [{ granted: false, canAskAgain: true }, requestPermission];
 
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
@@ -501,49 +528,60 @@ describe('camera permission UX, guards, and stale scan recovery', () => {
     try {
       render(<TransferSendView account={{ userId: 'fixture', username: 'fixture' }} onBack={jest.fn()} onMoved={onMoved} />);
 
-      // Two same-tick taps before re-render must only invoke requestPermission once.
-      act(() => {
+      await act(async () => {
         const btn = screen.getByLabelText('Scan code on new phone');
         fireEvent.press(btn);
         fireEvent.press(btn);
       });
-      expect(requestPermission).toHaveBeenCalledTimes(1);
+      expect(cameraMock.Camera.requestCameraPermissionsAsync).toHaveBeenCalledTimes(1);
 
       await act(async () => { rejectPermission(new Error('camera service down')); });
       await act(async () => { await Promise.resolve(); });
       expect(unhandled).toEqual([]);
-      expect(screen.getByRole('header', { name: 'Camera permission is required' })).toBeTruthy();
+      expect(screen.getByRole('alert')).toHaveTextContent(/Could not start the camera/i);
       expect(screen.queryByText(/The move didn['’]t work/i)).toBeNull();
       expect(screen.queryByText(/Android settings/i)).toBeNull();
       expect(screen.queryByLabelText('Open settings')).toBeNull();
+
+      cameraMock.Camera.getCameraPermissionsAsync = jest.fn(async () => ({ granted: true, canAskAgain: true }));
+      await tap('Try again');
+      expect(screen.getByTestId('qr-scanner-canvas')).toBeTruthy();
     } finally {
       process.off('unhandledRejection', onUnhandled);
-      cameraMock.useCameraPermissions = origUsePerms;
+      cameraMock.Camera.getCameraPermissionsAsync = origGet;
+      cameraMock.Camera.requestCameraPermissionsAsync = origReq;
     }
   });
 
   test('shows platform-neutral copy and Open settings button when camera permission is permanently blocked (canAskAgain === false)', async () => {
-    const cameraMock = jest.requireMock<{ useCameraPermissions: () => unknown }>('expo-camera');
+    const cameraMock = jest.requireMock<{
+      Camera: {
+        getCameraPermissionsAsync: () => Promise<unknown>;
+        requestCameraPermissionsAsync: () => Promise<unknown>;
+      };
+    }>('expo-camera');
     const rnMock = jest.requireMock<Record<string, unknown>>('react-native');
-    const origUsePerms = cameraMock.useCameraPermissions;
+    const origGet = cameraMock.Camera.getCameraPermissionsAsync;
+    const origReq = cameraMock.Camera.requestCameraPermissionsAsync;
     const origLinking = rnMock.Linking;
     const openSettings = jest.fn(async () => {});
     rnMock.Linking = { openSettings };
-    const requestPermission = jest.fn(async () => ({ granted: false, canAskAgain: false }));
-    cameraMock.useCameraPermissions = () => [{ granted: false, canAskAgain: false }, requestPermission];
+    cameraMock.Camera.getCameraPermissionsAsync = jest.fn(async () => ({ granted: false, canAskAgain: false }));
+    cameraMock.Camera.requestCameraPermissionsAsync = jest.fn(async () => ({ granted: false, canAskAgain: false }));
 
     try {
       render(<TransferSendView account={{ userId: 'fixture', username: 'fixture' }} onBack={jest.fn()} onMoved={onMoved} />);
       await tap('Scan code on new phone');
 
-      expect(screen.getByRole('header', { name: 'Camera permission is required' })).toBeTruthy();
+      expect(screen.getByRole('alert')).toHaveTextContent(/device settings/i);
       expect(screen.queryByText(/The move didn['’]t work/i)).toBeNull();
       expect(screen.queryByText(/Android settings/i)).toBeNull();
 
       await tap('Open settings');
       expect(openSettings).toHaveBeenCalledTimes(1);
     } finally {
-      cameraMock.useCameraPermissions = origUsePerms;
+      cameraMock.Camera.getCameraPermissionsAsync = origGet;
+      cameraMock.Camera.requestCameraPermissionsAsync = origReq;
       rnMock.Linking = origLinking;
     }
   });
@@ -558,9 +596,7 @@ describe('camera permission UX, guards, and stale scan recovery', () => {
     await tap('Scan code on new phone');
 
     // Barcode scanned triggers slow describeTransferKey, then user taps Cancel back to intro.
-    act(() => {
-      fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data: 'd5-transfer:stale' });
-    });
+    await scanQr('d5-transfer:stale');
     await tap('Cancel');
     expect(screen.getByText('Scan code on new phone')).toBeTruthy();
 
@@ -571,9 +607,7 @@ describe('camera permission UX, guards, and stale scan recovery', () => {
 
     // A fresh scan afterwards still works normally.
     await tap('Scan code on new phone');
-    await act(async () => {
-      fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data: 'd5-transfer:fresh' });
-    });
+    await scanQr('d5-transfer:fresh');
     expect(screen.getByRole('header', { name: 'Compare the safety code' })).toBeTruthy();
   });
 });
@@ -623,9 +657,7 @@ describe('responsive layout, accessibility, and reduced motion', () => {
 
     render(<TransferSendView account={{ userId: 'fixture', username: 'fixture' }} onBack={jest.fn()} onMoved={onMoved} />);
     await tap('Scan code on new phone');
-    await act(async () => {
-      fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data: 'fixture' });
-    });
+    await scanQr('fixture');
     await tap('Codes match, move account');
 
     expect(screen.getByRole('header', { name: 'The move expired' })).toBeTruthy();

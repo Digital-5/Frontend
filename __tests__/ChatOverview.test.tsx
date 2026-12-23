@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import { FlatList, Modal, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions } from 'react-native';
 import { BlurView } from 'expo-blur';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { CameraView, useCameraPermissions } from 'expo-camera';
+import { Camera } from 'expo-camera';
 import ChatOverview, { formatChatListTime, type Chat } from '../src/views/ChatOverview';
 import { palettes } from '../src/theme/lucidColors';
 
@@ -49,6 +49,11 @@ jest.mock('react-native', () => {
       isReduceMotionEnabled: jest.fn(async () => true),
       addEventListener: jest.fn(() => ({ remove: jest.fn() })),
     },
+    AppState: {
+      currentState: 'active',
+      addEventListener: jest.fn(() => ({ remove: jest.fn() })),
+    },
+    Linking: { openSettings: jest.fn(async () => {}) },
     useColorScheme: () => 'dark',
     useWindowDimensions: jest.fn(() => ({ width: 384, height: 832, scale: 2, fontScale: 1 })),
   };
@@ -56,6 +61,7 @@ jest.mock('react-native', () => {
 
 jest.mock('expo-blur', () => ({ BlurView: 'BlurView' }));
 jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'LinearGradient' }));
+jest.mock('react-native-svg', () => ({ __esModule: true, default: 'Svg', Path: 'Path' }));
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
 jest.mock('react-native-safe-area-context', () => ({
   useSafeAreaInsets: jest.fn(() => ({ top: 0, bottom: 0, left: 0, right: 0 })),
@@ -67,21 +73,16 @@ let latestOnBarcodeScanned: ((_event: { data: string }) => void) | undefined;
 
 jest.mock('expo-camera', () => {
   const React = require('react');
-  const MockCameraView = Object.assign(
-    (props: any) => {
-      latestOnBarcodeScanned = props.onBarcodeScanned;
-      return React.createElement('CameraView', props);
-    },
-    {
-      isModernBarcodeScannerAvailable: false,
-      onModernBarcodeScanned: jest.fn(() => ({ remove: jest.fn() })),
-      launchScanner: jest.fn(async () => {}),
-      dismissScanner: jest.fn(async () => {}),
-    },
-  );
+  const MockCameraView = (props: any) => {
+    latestOnBarcodeScanned = props.onBarcodeScanned;
+    return React.createElement('CameraView', props);
+  };
   return {
     CameraView: MockCameraView,
-    useCameraPermissions: jest.fn(),
+    Camera: {
+      getCameraPermissionsAsync: jest.fn(),
+      requestCameraPermissionsAsync: jest.fn(),
+    },
   };
 });
 
@@ -125,14 +126,11 @@ beforeEach(() => {
   jest.clearAllMocks();
   mockScrollViewMountSeq = 0;
   latestOnBarcodeScanned = undefined;
-  (CameraView as any).isModernBarcodeScannerAvailable = false;
   jest.mocked(useSafeAreaInsets).mockReturnValue({ top: 0, bottom: 0, left: 0, right: 0 });
   jest.mocked(useWindowDimensions).mockReturnValue({ width: 384, height: 832, scale: 2, fontScale: 1 });
-  jest.mocked(useCameraPermissions).mockReturnValue([
-    { granted: true, canAskAgain: true, expires: 'never' as const, status: 'granted' as any },
-    jest.fn(async () => ({ granted: true, canAskAgain: true, expires: 'never' as const, status: 'granted' as any })),
-    jest.fn(),
-  ]);
+  const granted = { granted: true, canAskAgain: true, expires: 'never' as const, status: 'granted' as any };
+  jest.mocked(Camera.getCameraPermissionsAsync).mockResolvedValue(granted);
+  jest.mocked(Camera.requestCameraPermissionsAsync).mockResolvedValue(granted);
 });
 
 describe('ChatOverview Add Chat Android Back mid-lookup', () => {

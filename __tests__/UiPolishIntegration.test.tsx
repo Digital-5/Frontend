@@ -481,7 +481,7 @@ test('signupFeedback and push state are cleared across transfer onReceived and o
     await act(async () => {
       fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data: 'fixture' });
     });
-    await tap(screen.getByText('Codes match, move account'));
+    await tap(await screen.findByText('Codes match, move account'));
 
     // Back on SignupView after onMoved: stale 429 signup error must be gone!
     expect(await screen.findByLabelText('Username')).toBeTruthy();

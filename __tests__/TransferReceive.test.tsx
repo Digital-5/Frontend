@@ -63,6 +63,7 @@ test.each(['dark', 'light'] as const)('pairs via the old phone and shows the sam
   expect(screen.getByText(/Move from my old phone/)).toBeTruthy();
   await tap('Scan code on new phone');
   await act(async () => { fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data: qr.value }); });
+  await act(async () => { await jest.advanceTimersByTimeAsync(150); });
   expect(screen.getByLabelText(/^Safety code /).props.accessibilityLabel === code).toBe(true);
   expect(screen.getByText(/signs you out and deletes .* from this phone/)).toBeTruthy();
   await tap('Cancel');

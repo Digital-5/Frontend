@@ -8,11 +8,10 @@ import {
   TextInput,
   KeyboardAvoidingView,
   ScrollView,
-  useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { CameraView, useCameraPermissions } from 'expo-camera';
 import { Ionicons } from '@expo/vector-icons';
+import QrScanner from '../components/QrScanner';
 import { palettes } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
@@ -38,23 +37,23 @@ export default function AddChatView({ onClose, onAdd, ownUsername, onBusyChange,
   const LucidColors = palettes[mode];
   const styles = useStyles();
   const insets = useSafeAreaInsets();
-  const { height } = useWindowDimensions();
   const [username, setUsername] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
-  const [permission, requestPermission] = useCameraPermissions();
   const scanned = useRef(false);
-  const scanBusyRef = useRef(false);
   const scanningStateRef = useRef(false);
   scanningStateRef.current = scanning;
-  const nativeScan = useRef<{ remove: () => void } | null>(null);
   const mounted = useRef(true);
   const busyRef = useRef(false);
   const onBusyChangeRef = useRef(onBusyChange);
   onBusyChangeRef.current = onBusyChange;
   const normalized = username.trim().toLowerCase();
   const valid = /^[a-z0-9]{4,30}$/.test(normalized);
+
+  const cancelScan = () => {
+    setScanning(false);
+  };
 
   const handleBackRequest = () => {
     if (busyRef.current) return;
@@ -80,8 +79,6 @@ export default function AddChatView({ onClose, onAdd, ownUsername, onBusyChange,
     mounted.current = true;
     return () => {
       mounted.current = false;
-      nativeScan.current?.remove();
-      nativeScan.current = null;
       busyRef.current = false;
       onBusyChangeRef.current?.(false);
     };
@@ -121,22 +118,33 @@ export default function AddChatView({ onClose, onAdd, ownUsername, onBusyChange,
     }
   };
 
-  const onScanned = async (data: string, _final = false) => {
-    if (busyRef.current || scanned.current) return;
-    scanned.current = true;
-    setScanning(false);
-
+  const validateContactQr = (data: string): string | null => {
     const parsed = parseContactQr(data);
     if (!parsed) {
+      return 'That QR code is not a D5 contact code.';
+    }
+    if (ownUsername && parsed.username === ownUsername.trim().toLowerCase()) {
+      return 'You cannot start a chat with yourself.';
+    }
+    return null;
+  };
+
+  const onScanned = async (data: string) => {
+    if (busyRef.current || scanned.current) return;
+    const parsed = parseContactQr(data);
+    if (!parsed) {
+      setScanning(false);
       setError('That QR code is not a D5 contact code.');
       return;
     }
-
     if (ownUsername && parsed.username === ownUsername.trim().toLowerCase()) {
+      setScanning(false);
       setError('You cannot start a chat with yourself.');
       return;
     }
 
+    scanned.current = true;
+    setScanning(false);
     setError('');
     setUsername(parsed.username);
     updateBusy(true);
@@ -152,55 +160,12 @@ export default function AddChatView({ onClose, onAdd, ownUsername, onBusyChange,
     }
   };
 
-  const startScan = async () => {
-    if (busyRef.current || scanBusyRef.current) return;
-    scanBusyRef.current = true;
+  const startScan = () => {
+    if (busyRef.current) return;
     setError('');
     scanned.current = false;
-    try {
-      if (CameraView.isModernBarcodeScannerAvailable) {
-        nativeScan.current?.remove();
-        nativeScan.current = null;
-        nativeScan.current = CameraView.onModernBarcodeScanned(({ data }) => {
-          nativeScan.current?.remove();
-          nativeScan.current = null;
-          void CameraView.dismissScanner().catch(() => undefined);
-          void onScanned(data, true);
-        });
-        try {
-          await CameraView.launchScanner({ barcodeTypes: ['qr'] });
-        } catch {
-          nativeScan.current?.remove();
-          nativeScan.current = null;
-          if (mounted.current) {
-            setError('Could not open the QR scanner. Try again or enter the username manually.');
-          }
-        }
-        return;
-      }
-      let granted = Boolean(permission?.granted);
-      if (!granted) {
-        try {
-          granted = Boolean((await requestPermission())?.granted);
-        } catch {
-          if (mounted.current) {
-            setError('Could not request camera access. Try again or enter the username manually.');
-          }
-          return;
-        }
-      }
-      if (!mounted.current || busyRef.current) return;
-      if (!granted) {
-        setError('Camera access was denied. Allow camera access in device settings or enter the username manually.');
-        return;
-      }
-      setScanning(true);
-    } finally {
-      scanBusyRef.current = false;
-    }
+    setScanning(true);
   };
-
-  const cameraHeight = Math.min(300, Math.max(160, Math.round(height / 2)));
 
   return (
     <KeyboardAvoidingView
@@ -208,17 +173,24 @@ export default function AddChatView({ onClose, onAdd, ownUsername, onBusyChange,
       accessibilityViewIsModal
       onAccessibilityEscape={handleBackRequest}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      style={[styles.container, { paddingTop: Platform.OS === 'ios' ? 16 : insets.top + 8 }]}
+      style={[
+        styles.container,
+        {
+          paddingTop: Platform.OS === 'ios' ? 16 : insets.top + 8,
+          paddingLeft: insets.left ?? 0,
+          paddingRight: insets.right ?? 0,
+        },
+      ]}
     >
       <View style={styles.header}>
-        <Text accessibilityRole="header" style={styles.title}>New Chat</Text>
+        <Text accessibilityRole="header" style={styles.title}>{scanning ? 'Scan QR code' : 'New Chat'}</Text>
         <TouchableOpacity
           accessible
           accessibilityRole="button"
-          accessibilityLabel="Close"
+          accessibilityLabel={scanning ? 'Close scanner' : 'Close'}
           accessibilityState={{ disabled: busy }}
           style={styles.closeButton}
-          onPress={onClose}
+          onPress={scanning ? cancelScan : onClose}
           activeOpacity={0.7}
           disabled={busy}
         >
@@ -226,35 +198,23 @@ export default function AddChatView({ onClose, onAdd, ownUsername, onBusyChange,
         </TouchableOpacity>
       </View>
 
-      <ScrollView
-        keyboardShouldPersistTaps="handled"
-        contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 24 }]}
-      >
-        {scanning ? (
-          <View style={styles.scannerContainer}>
-            <Text style={styles.scanHint}>Point the camera at your friend's D5 QR code.</Text>
-            <View style={[styles.cameraFrame, { height: cameraHeight }]}>
-              <CameraView
-                style={StyleSheet.absoluteFill}
-                facing="back"
-                barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
-                onBarcodeScanned={({ data }) => void onScanned(data, false)}
-              />
-              <View pointerEvents="none" style={styles.cameraMarker} />
-            </View>
-            <TouchableOpacity
-              testID="add-chat-scan-cancel"
-              accessible
-              accessibilityRole="button"
-              style={styles.cancelButton}
-              onPress={() => setScanning(false)}
-              activeOpacity={0.7}
-            >
-              <Text style={styles.userName}>Cancel</Text>
-            </TouchableOpacity>
-          </View>
-        ) : (
-          <>
+      {scanning ? (
+        <View testID="add-chat-scanner-host" style={styles.scannerHost}>
+          <QrScanner
+            hint="Scan your friend’s D5 QR code"
+            validate={validateContactQr}
+            onScan={(data) => void onScanned(data)}
+            onCancel={cancelScan}
+            cancelTestID="add-chat-scan-cancel"
+            cancelLabel="Enter username instead"
+          />
+        </View>
+      ) : (
+        <ScrollView
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={[styles.scrollContent, { paddingBottom: (insets.bottom ?? 0) + 24 }]}
+        >
+          <View style={styles.content}>
             <View style={styles.searchContainer}>
               <TextInput
                 keyboardAppearance={mode}
@@ -294,7 +254,7 @@ export default function AddChatView({ onClose, onAdd, ownUsername, onBusyChange,
               accessibilityRole="button"
               accessibilityState={{ disabled: busy }}
               style={styles.scanButton}
-              onPress={() => void startScan()}
+              onPress={startScan}
               disabled={busy}
               activeOpacity={0.7}
             >
@@ -306,12 +266,13 @@ export default function AddChatView({ onClose, onAdd, ownUsername, onBusyChange,
               />
               <Text style={[styles.userName, busy && styles.busySecondaryText]}>Scan QR code</Text>
             </TouchableOpacity>
-          </>
-        )}
-      </ScrollView>
+          </View>
+        </ScrollView>
+      )}
     </KeyboardAvoidingView>
   );
 }
+
 const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   container: {
     flex: 1,
@@ -319,26 +280,38 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   },
   scrollContent: {
     flexGrow: 1,
+    alignItems: 'center',
+    paddingHorizontal: 20,
+    paddingTop: 4,
+  },
+  content: {
+    width: '100%',
+    maxWidth: 448,
+  },
+  scannerHost: {
+    flex: 1,
+    width: '100%',
   },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 24,
-    paddingBottom: 20,
+    paddingBottom: 16,
   },
   title: {
     fontSize: 28,
     fontFamily: LucidFonts.manropeBold,
     color: LucidColors.onSurface,
     letterSpacing: -0.5,
+    flexShrink: 1,
   },
   closeButton: {
-    minWidth: 44,
-    minHeight: 44,
-    width: 44,
-    height: 44,
-    borderRadius: 22,
+    minWidth: 48,
+    minHeight: 48,
+    width: 48,
+    height: 48,
+    borderRadius: 24,
     backgroundColor: LucidColors.surfaceContainerHigh,
     alignItems: 'center',
     justifyContent: 'center',
@@ -352,11 +325,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     borderColor: LucidColors.outline,
     paddingHorizontal: 16,
     minHeight: 48,
-    marginHorizontal: 20,
     marginBottom: 16,
-  },
-  searchIcon: {
-    marginRight: 10,
   },
   searchInput: {
     flex: 1,
@@ -367,17 +336,12 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     fontFamily: LucidFonts.interRegular,
     color: LucidColors.onSurface,
   },
-  listContent: {
-    paddingHorizontal: 16,
-    paddingBottom: 20,
-  },
   submitButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     minWidth: 44,
     minHeight: 48,
-    marginHorizontal: 20,
     paddingHorizontal: 16,
     paddingVertical: 14,
     borderRadius: 16,
@@ -391,17 +355,16 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   busySecondaryText: {
     color: LucidColors.onSurfaceVariant,
   },
-  avatar: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-  },
   userName: {
     fontSize: 16,
     fontFamily: LucidFonts.manropeSemiBold,
     color: LucidColors.onSurface,
   },
-  error: { marginHorizontal: 24, marginBottom: 12, color: LucidColors.errorText },
+  error: {
+    marginHorizontal: 4,
+    marginBottom: 12,
+    color: LucidColors.errorText,
+  },
   scanButton: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -409,67 +372,10 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     gap: 10,
     minWidth: 44,
     minHeight: 48,
-    marginHorizontal: 20,
     marginTop: 10,
     paddingHorizontal: 16,
     paddingVertical: 12,
     borderRadius: 16,
     backgroundColor: LucidColors.surfaceContainerHigh,
-  },
-  scannerContainer: {
-    flex: 1,
-    paddingHorizontal: 20,
-    gap: 16,
-  },
-  scanHint: {
-    fontSize: 14,
-    fontFamily: LucidFonts.interRegular,
-    color: LucidColors.onSurfaceVariant,
-    textAlign: 'center',
-  },
-  cameraFrame: {
-    height: 300,
-    borderRadius: 20,
-    overflow: 'hidden',
-    backgroundColor: '#000',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  cameraMarker: {
-    height: '75%',
-    aspectRatio: 1,
-    maxWidth: 190,
-    maxHeight: 190,
-    borderRadius: 20,
-    borderWidth: 2,
-    borderColor: 'rgba(255, 255, 255, 0.7)',
-  },
-  cancelButton: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    minWidth: 44,
-    minHeight: 48,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderRadius: 16,
-    backgroundColor: LucidColors.surfaceContainerHigh,
-  },
-  emptyContainer: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    paddingHorizontal: 40,
-  },
-  emptyText: {
-    fontSize: 18,
-    fontFamily: LucidFonts.manropeBold,
-    color: LucidColors.onSurface,
-  },
-  emptySubtext: {
-    fontSize: 14,
-    fontFamily: LucidFonts.interRegular,
-    color: LucidColors.onSurfaceVariant,
-    textAlign: 'center',
   },
 }));

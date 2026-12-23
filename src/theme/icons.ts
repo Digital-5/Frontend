@@ -57,7 +57,9 @@ export type IconName =
   | 'remove'
   | 'refresh'
   | 'filter'
-  | 'info';
+  | 'info'
+  | 'flashlight'
+  | 'flashlight-outline';
 
 type IconConfig = {
   library: 'Ionicons' | 'Entypo' | 'MaterialIcons' | 'AntDesign' | 'Feather' | 'MaterialCommunityIcons';
@@ -121,6 +123,8 @@ const iconMap: Record<IconName, IconConfig> = {
   'refresh': { library: 'Ionicons', name: 'refresh' },
   'filter': { library: 'Ionicons', name: 'filter' },
   'info': { library: 'Ionicons', name: 'information-circle-outline' },
+  'flashlight': { library: 'Ionicons', name: 'flashlight' },
+  'flashlight-outline': { library: 'Ionicons', name: 'flashlight-outline' },
 };
 
 export const getIcon = (name: IconName): IconConfig => {
