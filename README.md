@@ -145,6 +145,12 @@ If the contact’s identity changes, verification is cleared. Text stays on this
 
 ### Moving to a new phone
 
+Update both phones and deploy the matching backend (migration V15) on every relay instance. Use the same HTTPS server on both phones. On the new phone choose **Move from my old phone**. On the old phone choose **Profile → Move to a new phone**, scan the private QR code in D5 and compare all four groups before approving. Never share the QR code: it contains the archive key. Keep both apps open until the move finishes.
+
+The move includes contacts, text, replies and delivered photos still stored on the old phone. The serialized archive, including Base64 photos, must fit in 8 MiB. Larger moves stop before approval, without truncating history. Pending or unavailable photos, verification checkmarks, session keys and send queues do not move. The new phone has a new safety number.
+
+The old phone encrypts the archive with XChaCha20-Poly1305 and signs the approval. The relay holds encrypted history for at most the ten-minute pairing window; it is not a backup. The new phone saves the chats before completing the move. If interrupted, reopen **Move from my old phone** on that device. The old phone checks the matching receipt before erasing local data. The relay keeps that receipt for 24 hours.
+
 If a waiting message came from a different phone, ask the sender to message you from their current phone and compare codes there before retrying the move. Only after a fresh relay check and a verified match can you explicitly discard the listed previous-phone messages. Ask for a resend first. A failed lookup or missing local key does not authorize discard.
 
 After the new phone takes over, **Retry cleanup** on the old phone removes local keys, chats and contacts. It does not repeat the transfer. An interrupted cleanup resumes on startup before chats, polling or signup become available.

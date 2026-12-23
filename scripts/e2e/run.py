@@ -59,7 +59,7 @@ def run(args):
                 raise SystemExit(label)
             raise SystemExit('FAIL: Maven or relay startup (check prerequisites)')
         require_pass(stage, method)
-    print('PASS: cold Messenger retry, one recipient copy (1 relay test, 0 skipped)')
+    print('PASS: cold Messenger retry, one recipient copy, encrypted phone move and cold restore (1 relay test, 0 skipped)')
 
 
 if __name__ == '__main__':

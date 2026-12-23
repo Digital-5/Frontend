@@ -81,7 +81,8 @@ async function transport(method: string, path: string, token: string | null, bod
   if (token) headers.Authorization = `Bearer ${token}`;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12000);
+  const largeArchive = path === '/account/transfer/approve-history' || path === '/account/transfer/history';
+  const timer = setTimeout(() => controller.abort(), largeArchive ? 120000 : 12000);
   try {
     const response = await fetch(`${baseUrl}${path}`, {
       method,
@@ -338,18 +339,49 @@ export type TransferChallenge = { transferId: string; nonce: string; expiresAt: 
 export const transferChallenge = (token: string) =>
   request<TransferChallenge>('POST', '/account/transfer/challenge', token, {});
 
-/** Old phone: approves the new phone's identity key with a signature from the current identity key. */
-export const approveTransfer = (
-  token: string,
-  approval: { transferId: string; newIdentityKey: string; signature: string },
-) => request<void>('POST', '/account/transfer/approve', token, approval);
+export async function approveTransfer(token: string, approval: {
+  transferId: string; newIdentityKey: string; signature: string; ciphertext: string; receiptHash: string;
+}) {
+  requireRelayAccess();
+  await admission('transfer/approve-history', token, 204, approval);
+}
 
 /** Old phone: aborts the transfer and unlocks the account. */
 export const cancelTransfer = (token: string) => request<void>('DELETE', '/account/transfer', token);
 
-/** New phone, no token yet: takes over the account once the old phone approved this identity key (404 until then). */
-export const completeTransfer = (upload: PublicKeyUpload) =>
-  request<{ userId: string; username: string }>('POST', '/account/transfer/complete', null, upload);
+function transferAccount(value: unknown): value is { userId: string; username: string } {
+  return !!value && typeof value === 'object' && 'userId' in value && typeof value.userId === 'string' &&
+    uuid.test(value.userId) && 'username' in value && typeof value.username === 'string' && !!value.username;
+}
 
-/** Any authenticated call; used by the old phone to notice that its keys were replaced. */
+export async function transferHistory(identityKey: string) {
+  const archive = accountJson(await admission('transfer/history', null, 200, { identityKey }));
+  if (!transferAccount(archive) || !('transferId' in archive) || typeof archive.transferId !== 'string' ||
+      !uuid.test(archive.transferId) || !('ciphertext' in archive) || typeof archive.ciphertext !== 'string') {
+    throw new Error('Invalid transfer response.');
+  }
+  const { userId, username, transferId, ciphertext } = archive;
+  return { userId, username, transferId, ciphertext };
+}
+
+export async function completeTransfer(upload: PublicKeyUpload, transferId: string, receipt: string) {
+  const result = accountJson(await admission('transfer/complete-history', null, 200, { upload, transferId, receipt }));
+  if (!transferAccount(result)) throw new Error('Invalid transfer response.');
+  return result;
+}
+
+export async function transferReceipt(transferId: string): Promise<string | null> {
+  try {
+    const result = accountJson(await admission('transfer/receipt', null, 200, { transferId }));
+    if (!result || typeof result !== 'object' || !('receipt' in result) ||
+        typeof result.receipt !== 'string' || !/^[0-9a-f]{64}$/.test(result.receipt)) {
+      throw new Error('Invalid transfer receipt.');
+    }
+    return result.receipt;
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }
+}
+
 export const accountStatus = (token: string) => request<unknown>('GET', '/account/status', token);

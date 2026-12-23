@@ -109,6 +109,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   const [error, setError] = useState(initialError);
   const [signupError, setSignupError] = useState('');
   const [pendingUsername, setPendingUsername] = useState<string>();
+  const [pendingMove, setPendingMove] = useState<Messenger.TransferApproval>();
   const [showActivation, setShowActivation] = useState(true);
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushError, setPushError] = useState('');
@@ -162,7 +163,12 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
       try {
         await loadApiUrl();
         const pending = await Messenger.getPendingUsername();
+        const move = await Messenger.pendingPhoneMove();
         if (!active) return;
+        if (move) {
+          setPendingMove(move === 'receiving' ? undefined : move);
+          setCurrentView('transfer');
+        }
         setPendingUsername(pending);
         await refresh(() => active);
         if (active) setStartup('ready');
@@ -279,6 +285,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   };
 
   const onMoved = useCallback(() => {
+    setPendingMove(undefined);
     setAccount(null);
     setShowActivation(true);
     setContacts([]);
@@ -436,7 +443,8 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
     return present(
       <TransferSendView
         account={account}
-        onBack={() => setCurrentView('profile')}
+        pendingMove={pendingMove}
+        onBack={() => { setPendingMove(undefined); setCurrentView('profile'); }}
         onMoved={onMoved}
       />
     );
@@ -449,7 +457,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
         profile={profile}
         avatar={require('../../assets/profile.jpeg')}
         onBack={() => setCurrentView('chats')}
-        onMoveToNewPhone={() => setCurrentView('transfer')}
+        onMoveToNewPhone={() => { setPendingMove(undefined); setCurrentView('transfer'); }}
         safetyNumber={safetyNumber}
         onSave={async (changes) => {
           try {

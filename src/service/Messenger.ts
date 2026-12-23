@@ -10,6 +10,8 @@ import * as Store from './StoreKeys';
 import * as Protocol from './PhotoProtocol';
 import * as Reply from './ReplyProtocol';
 import * as Photos from './PhotoApi';
+import { exportHistory, importHistory } from './TransferHistory';
+import { newTransferSecret, openHistory, safetyCode, sealHistory, transferQr, type TransferTarget } from './TransferProtocol';
 import { committed, updateFile, readMedia, writeMedia, matches, wipeChatFiles } from './ChatFiles';
 import { jobs, editJobs, putOut, mediaKey, uploadKey, pack, unpack, scope, type Incoming, type Outgoing, type PhotoView } from './PhotoJobs';
 
@@ -96,6 +98,7 @@ const K = {
   pendingRegistration: 'pendingRegistration',
   invitation: 'invitation',
   pendingTransfer: 'pendingTransfer',
+  outgoingMove: 'outgoingMove',
   chat: (peer: string) => `chat_${peer}`,
 };
 
@@ -231,6 +234,7 @@ function submitRegistration(input?: Signup): Promise<Account> {
     let pending = await readRegistration();
     if (!pending) {
       if (!input) throw new Error('No pending registration.');
+      if ((await readTransfer())?.staged) throw new Error('Finish the pending phone move first.');
       const relay = getApiUrl();
       await Local.write(K.pendingTransfer, null);
       const { upload } = await createKeys();
@@ -1513,29 +1517,25 @@ async function replenish(): Promise<void> {
   await api.uploadOneTimes(token, keys.upload);
 }
 // --- moving the account to a new phone ---------------------------------------------------------
-// New phone: generates keys and shows its public identity key as a QR code, then polls
-// /account/transfer/complete. Old phone: scans the code, locks the account, fetches the last
-// messages, signs the approval with its identity key and waits until the new phone took over.
+export { parseTransferQr, type TransferTarget } from './TransferProtocol';
 
-const TRANSFER_QR_PREFIX = 'd5-transfer:1:';
-const TRANSFER_CONTEXT = 'D5-ACCOUNT-TRANSFER-v1';
+type StagedTransfer = { account: Account; transferId: string; receipt?: string };
+type PendingTransfer = {
+  identity: string; upload: PublicKeyUpload; secret: string; relay: string; staged?: StagedTransfer;
+};
+const readTransfer = () => Local.read<PendingTransfer | null>(K.pendingTransfer, null);
 
-type PendingTransfer = { identity: string; upload: PublicKeyUpload };
+/** Resume receipt checks even if the app was closed after uploading the archive. */
+export async function pendingPhoneMove(): Promise<'receiving' | TransferApproval | undefined> {
+  const account = await getAccount();
+  if (!account) return (await readTransfer())?.staged ? 'receiving' : undefined;
+  const move = await Local.read<(TransferApproval & { relay: string; userId: string }) | null>(K.outgoingMove, null);
+  if (move && move.relay === getApiUrl() && move.userId === account.userId &&
+      Date.now() < move.expiresAt + 24 * 60 * 60_000) return move;
+}
 
 /** What the new phone shows: the QR payload and a safety code to compare on both screens. */
 export type TransferOffer = { qr: string; identityKey: string; safetyCode: string };
-
-/** First four fingerprint groups: easy to compare by eye, enough to catch a wrong scan. */
-const safetyCodeOf = async (identityKey: string) =>
-  (await call('bundlePeer', { identityKey })).fingerprint.split(' ').slice(0, 4).join(' ');
-
-/** Returns the new phone's identity key from a scanned QR code, or null if it isn't one of ours. */
-export function parseTransferQr(data: string): string | null {
-  if (!data.startsWith(TRANSFER_QR_PREFIX)) return null;
-  const key = data.slice(TRANSFER_QR_PREFIX.length);
-  // EncodeEC: 33 bytes (0x05 prefix) in canonical base64, i.e. 44 characters without padding.
-  return /^B[A-Za-z0-9+/]{43}$/.test(key) ? key : null;
-}
 
 /** This phone's safety number. Contacts see the same number for us, e.g. after a phone switch. */
 export async function getOwnSafetyNumber(): Promise<string> {
@@ -1543,8 +1543,9 @@ export async function getOwnSafetyNumber(): Promise<string> {
 }
 
 /** Old phone: validates a scanned key and computes the safety code to compare with the new phone. */
-export async function describeTransferKey(identityKey: string): Promise<{ safetyCode: string }> {
-  return { safetyCode: await safetyCodeOf(identityKey) };
+export async function describeTransferKey(target: TransferTarget): Promise<{ safetyCode: string }> {
+  await call('bundlePeer', { identityKey: target.identityKey });
+  return { safetyCode: safetyCode(target) };
 }
 
 /** New phone: creates (or resumes) the keys it will take the account over with. */
@@ -1556,33 +1557,81 @@ export function startReceivingTransfer(): Promise<TransferOffer> {
 async function prepareReceivingTransfer(): Promise<TransferOffer> {
   if (await erasurePending() || await getAccount()) throw new Error('This phone already has an account.');
   if (await readRegistration()) throw new Error('Finish the pending registration first.');
-  let pending = await Local.read<PendingTransfer | null>(K.pendingTransfer, null);
-  if (!pending) {
+  let pending = await readTransfer();
+  if (!pending?.secret) {
     const keys = await createKeys();
-    pending = { identity: keys.identity, upload: keys.upload };
+    pending = { identity: keys.identity, upload: keys.upload, secret: newTransferSecret(), relay: getApiUrl() };
     await Local.write(K.pendingTransfer, pending);
   }
-  const identityKey = pending.upload.identityKey;
-  return { qr: TRANSFER_QR_PREFIX + identityKey, identityKey, safetyCode: await safetyCodeOf(identityKey) };
+  if (pending.relay !== getApiUrl()) throw new Error('Restore the original server in Settings.');
+  const target = { identityKey: pending.upload.identityKey, secret: pending.secret };
+  return { qr: transferQr(target), identityKey: target.identityKey, safetyCode: safetyCode(target) };
 }
 
-/** New phone: takes over the account once the old phone approved it; null while still waiting. */
-export function completeReceivingTransfer(): Promise<Account | null> {
-  return enqueue(finishReceivingTransfer);
+export class TransferRestoreError extends Error {}
+
+export function completeReceivingTransfer(onRestore?: () => void): Promise<Account | null> {
+  return enqueue(() => finishReceivingTransfer(onRestore));
 }
 
-async function finishReceivingTransfer(): Promise<Account | null> {
+async function finishReceivingTransfer(onRestore?: () => void): Promise<Account | null> {
   if (await erasurePending()) throw new Error('Erasing local account');
-  const pending = await Local.read<PendingTransfer | null>(K.pendingTransfer, null);
-  if (!pending) throw new Error('No transfer in progress.');
-  let moved: { userId: string; username: string };
-  try {
-    moved = await api.completeTransfer(pending.upload);
-  } catch (e) {
-    if (e instanceof api.ApiError && e.status === 404) return null;
-    throw e;
+  const pending = await readTransfer();
+  if (!pending?.secret || pending.relay !== getApiUrl()) throw new Error('No transfer on this server.');
+  if (await Store.getValue(K.identity) !== pending.identity) throw new TransferRestoreError('Missing local transfer keys.');
+  let staged = pending.staged;
+  if (!staged?.receipt) {
+    let archive: Awaited<ReturnType<typeof api.transferHistory>>;
+    try {
+      archive = await api.transferHistory(pending.upload.identityKey);
+    } catch (e) {
+      if (!(e instanceof api.ApiError && e.status === 404)) throw e;
+      if (!staged) return null;
+      throw new TransferRestoreError('This move ended. Cancel and start a new move on both phones.');
+    }
+    onRestore?.();
+    const { userId, username, transferId } = archive;
+    if (staged && staged.transferId !== transferId) {
+      throw new TransferRestoreError('Cancel the previous move before starting another.');
+    }
+    try {
+      const { history, receipt } = openHistory({ identityKey: pending.upload.identityKey, secret: pending.secret }, archive);
+      staged = { account: { userId, username }, transferId };
+      // Block signup before the first file write. Only release the proof after all files commit.
+      await Local.write(K.pendingTransfer, { ...pending, staged });
+      await importHistory(userId, history);
+      staged = { ...staged, receipt };
+      await Local.write(K.pendingTransfer, { ...pending, staged });
+    } catch (cause) {
+      throw new TransferRestoreError('Could not verify or save your chats. Check free space and retry.', { cause });
+    }
+  } else {
+    onRestore?.();
   }
-  const account = { userId: moved.userId, username: moved.username };
+  const { account, transferId, receipt } = staged;
+  if (!receipt) throw new Error('Missing chat transfer receipt.');
+  try {
+    const moved = await api.completeTransfer(pending.upload, transferId, receipt);
+    if (moved?.userId !== account.userId || moved.username !== account.username) {
+      throw new Error('Unexpected account transfer response.');
+    }
+  } catch (e) {
+    if (!(e instanceof api.ApiError && e.status === 404)) throw e;
+    // Completion may have committed before a timeout or process death. Never infer success
+    // from the missing archive, and never discard the new identity on an ambiguous response.
+    const confirmed = await api.transferReceipt(transferId);
+    if (confirmed !== null && confirmed !== receipt) throw new TransferRestoreError('The move could not be verified.');
+    if (!confirmed) {
+      const token = await call('authToken', { identity: pending.identity, userId: account.userId, ttlSeconds: TOKEN_TTL_SECONDS });
+      try {
+        await api.accountAccess(token);
+      } catch (error) {
+        if (!(error instanceof api.ApiError && (error.status === 400 || error.status === 401))) throw error;
+        await Local.write(K.pendingTransfer, { ...pending, staged: { account, transferId } });
+        throw new TransferRestoreError('This move ended. Cancel and start again on both phones.');
+      }
+    }
+  }
   await Store.saveValue(K.account, JSON.stringify(account));
   await Local.write(K.pendingTransfer, null);
   identityCache = pending.identity;
@@ -1592,12 +1641,22 @@ async function finishReceivingTransfer(): Promise<Account | null> {
   return account;
 }
 
-/** New phone: gives up waiting. The generated keys are simply replaced by the next attempt. */
-export function cancelReceivingTransfer(): Promise<void> {
-  return enqueue(() => Local.write(K.pendingTransfer, null));
+export function cancelReceivingTransfer(): Promise<Account | undefined> {
+  return enqueue(async () => {
+    const account = await getAccount();
+    if (account) return account;
+    const pending = await readTransfer();
+    if (pending?.staged?.receipt) {
+      throw new TransferRestoreError('Finish restoring your account before leaving this screen.');
+    }
+    if (pending?.staged) await wipeChatFiles();
+    else await Local.write(K.pendingTransfer, null);
+    return undefined;
+  });
 }
 
-export type TransferStep = 'locking' | 'fetching' | 'approving';
+export type TransferStep = 'locking' | 'fetching' | 'encrypting' | 'approving';
+export type TransferApproval = { expiresAt: number; transferId: string; receipt: string };
 
 /** Review only this page of IDs. No discard permission is persisted across attempts. */
 export class UnreadableEnvelopes extends Error {
@@ -1607,34 +1666,55 @@ export class UnreadableEnvelopes extends Error {
 }
 
 /**
- * Old phone: locks the account, fetches every waiting message and approves `newIdentityKey`.
- * Returns when the approval expires; the new phone has to complete before then.
- * On any failure the transfer is cancelled and the account unlocked again.
+ * Old phone: drain pending messages before signing the snapshot and the new identity together.
+ * Keep watching for completion if neither the approval nor its cancellation can be confirmed.
  */
 export async function approveTransfer(
-  newIdentityKey: string,
+  target: TransferTarget,
   onStep: (step: TransferStep) => void = () => {},
   discardIds: readonly number[] = [],
   previousPhoneIds: readonly number[] = [],
-): Promise<{ expiresAt: number }> {
+): Promise<TransferApproval> {
   const account = await getAccount();
   if (!account) throw new Error('Not registered');
   const generation = accountGeneration;
   onStep('locking');
   const token = await authToken();
   const challenge = await api.transferChallenge(token);
+  let submitted: TransferApproval | undefined;
   try {
     onStep('fetching');
     await drainInbox(account.userId, token, discardIds, previousPhoneIds, generation);
+    onStep('encrypting');
+    const { transferId, nonce, expiresAt } = challenge;
+    const newIdentityKey = target.identityKey;
+    const history = await exclusive(async () => {
+      if ((await jobs(account.userId)).incoming.some(job => !job.saved)) {
+        throw new Error('Waiting for incoming photos. Let them finish downloading, then try again.');
+      }
+      return exportHistory(account.userId);
+    }, generation);
+    const { ciphertext, digest, receipt, receiptHash } = sealHistory(target, { ...account, transferId }, history);
     onStep('approving');
-    const payload = [TRANSFER_CONTEXT, account.userId, challenge.transferId, challenge.nonce, newIdentityKey].join('\n');
+    const payload = ['D5-ACCOUNT-TRANSFER-v2', account.userId, transferId, nonce, newIdentityKey, receiptHash, digest].join('\n');
     const signature = await call('signTransfer', { identity: await getIdentity(), payload });
-    await api.approveTransfer(token, { transferId: challenge.transferId, newIdentityKey, signature });
+    const approval = { expiresAt, transferId, receipt };
+    await Local.write(K.outgoingMove, { ...approval, userId: account.userId, relay: getApiUrl() });
+    submitted = approval;
+    await api.approveTransfer(token, { transferId, newIdentityKey, signature, ciphertext, receiptHash });
+    return approval;
   } catch (e) {
-    await api.cancelTransfer(token).catch(() => undefined);
+    try {
+      await api.cancelTransfer(token);
+    } catch (cause) {
+      if (submitted) return submitted;
+      throw new Error('Could not cancel the move. Your account may stay paused for up to ten minutes.', { cause });
+    }
+    if (submitted) await Local.write(K.outgoingMove, null);
+    if (e instanceof api.ApiError && e.status === 404) throw new Error('Update the server and both phones to move chats.');
+    if (e instanceof api.ApiError && e.status === 413) throw new Error('The server rejected the size of this chat archive.');
     throw e;
   }
-  return { expiresAt: challenge.expiresAt };
 }
 
 async function drainInbox(self: string, token: string, discardIds: readonly number[], previousPhoneIds: readonly number[], generation: number) {
@@ -1680,21 +1760,17 @@ async function drainInbox(self: string, token: string, discardIds: readonly numb
 /** Old phone: aborts an approved transfer that the new phone hasn't completed yet. */
 export async function cancelTransfer(): Promise<void> {
   await api.cancelTransfer(await authToken());
+  await Local.write(K.outgoingMove, null);
 }
 
-/**
- * Old phone, after approving: 'moved' once the new phone took over (our keys stop working),
- * 'expired' if it never did (nothing changed), otherwise 'waiting'.
- */
-export async function transferState(expiresAt: number): Promise<'waiting' | 'moved' | 'expired'> {
-  try {
-    await api.accountStatus(await authToken());
-  } catch (e) {
-    // The server rejects our signature once it holds the new phone's identity key.
-    if (e instanceof api.ApiError && (e.status === 400 || e.status === 401)) return 'moved';
-    throw e;
-  }
-  return Date.now() > expiresAt ? 'expired' : 'waiting';
+export async function transferState(approval: TransferApproval): Promise<'waiting' | 'moved' | 'expired'> {
+  const receipt = await api.transferReceipt(approval.transferId);
+  if (receipt === approval.receipt) return 'moved';
+  if (receipt !== null) throw new Error('Invalid transfer receipt.');
+  if (Date.now() <= approval.expiresAt) return 'waiting';
+  await api.accountStatus(await authToken());
+  await Local.write(K.outgoingMove, null);
+  return 'expired';
 }
 
 /** Finish an interrupted move before the app reads profile data or starts polling. */

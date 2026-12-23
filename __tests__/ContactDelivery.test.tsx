@@ -17,6 +17,7 @@ jest.mock('../src/service/config', () => ({ getApiUrl: () => 'https://example.te
 jest.mock('../src/service/Messenger', () => ({
   resumeAccountErasure: async () => {},
   getPendingUsername: async () => undefined,
+  pendingPhoneMove: async () => undefined,
   loadInvitation: jest.fn(),
   refreshAccess: async () => ({ status: 1, mode: 'ENFORCED', canUseApp: true, canInvite: true, canClaimInvite: false }),
   confirmIdentity: jest.fn(), getOwnSafetyNumber: async () => 'own-code', getAccount: async () => ({ userId: 'me' }), getContacts: jest.fn(), getProfile: async () => ({ displayName: '', status: '' }),

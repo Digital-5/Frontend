@@ -29,7 +29,7 @@ beforeEach(async () => {
 });
 
 test('after takeover only local cleanup can be retried, without approving the move again', async () => {
-  jest.mocked(Messenger.approveTransfer).mockResolvedValueOnce({ expiresAt: Date.now() + 60000 });
+  jest.mocked(Messenger.approveTransfer).mockResolvedValueOnce({ expiresAt: Date.now() + 60000, transferId: 'move', receipt: 'proof' });
   jest.mocked(Messenger.transferState).mockResolvedValueOnce('moved');
   jest.mocked(Messenger.forgetMovedAccount).mockRejectedValueOnce(new Error('storage unavailable')).mockResolvedValueOnce(undefined);
   await tap('Retry without discarding');

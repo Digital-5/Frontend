@@ -22,7 +22,7 @@ jest.mock('../src/views/SettingsView', () => () => null);
 jest.mock('../src/service/config', () => ({ loadApiUrl: async () => {}, loadThemePreference: jest.fn(), POLL_INTERVAL_MS: 60000 }));
 jest.mock('../src/service/Messenger', () => ({
   resumeAccountErasure: jest.fn(), getAccount: jest.fn(), getContacts: jest.fn(),
-  getPendingUsername: jest.fn(), retryRegistration: jest.fn(), refreshAccess: jest.fn(), claimInvite: jest.fn(),
+  getPendingUsername: jest.fn(), pendingPhoneMove: jest.fn(), retryRegistration: jest.fn(), refreshAccess: jest.fn(), claimInvite: jest.fn(),
   SignupServerChanged: class extends Error {},
   getProfile: async () => ({ displayName: '', status: '' }), getOwnSafetyNumber: async () => '11111 22222',
   pollMessages: jest.fn(), replenishPreKeys: jest.fn(), markRead: async () => {}, subscribe: jest.fn(),

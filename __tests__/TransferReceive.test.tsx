@@ -8,6 +8,7 @@ import TransferSendView from '../src/views/TransferSendView';
 
 jest.mock('react-native-qrcode-svg', () => 'QRCode');
 jest.mock('../src/service/Messenger', () => ({
+  TransferRestoreError: class extends Error {},
   startReceivingTransfer: jest.fn(), completeReceivingTransfer: jest.fn(), cancelReceivingTransfer: jest.fn(),
   parseTransferQr: jest.fn(), describeTransferKey: jest.fn(), approveTransfer: jest.fn(),
 }));
@@ -48,7 +49,7 @@ test.each(['dark', 'light'] as const)('pairs via the old phone and shows the sam
     : { width: 384, height: 820, scale: 2, fontScale: 1 });
   await receive(mode);
   expect(screen.getByText(/Profile → Move to a new phone/)).toBeTruthy();
-  expect(screen.getByText(/Chat history does not move.*your old phone/)).toBeTruthy();
+  expect(screen.getByText(/Chats move encrypted.*your old phone/)).toBeTruthy();
   const qr: QRCodeProps = screen.UNSAFE_getByType(QRCode).props;
   expect(qr.value === offer.qr).toBe(true);
   expect(qr.color).toBe(palettes[mode].qrForeground);
@@ -56,7 +57,7 @@ test.each(['dark', 'light'] as const)('pairs via the old phone and shows the sam
   const code = screen.getByLabelText(/^Safety code /).props.accessibilityLabel;
   await screen.unmountAsync();
 
-  jest.mocked(Messenger.parseTransferQr).mockReturnValue(offer.identityKey);
+  jest.mocked(Messenger.parseTransferQr).mockReturnValue({ identityKey: offer.identityKey, secret: 'fixture' });
   jest.mocked(Messenger.describeTransferKey).mockResolvedValue({ safetyCode: offer.safetyCode });
   render(<TransferSendView account={account} onBack={onBack} onMoved={jest.fn()} />);
   expect(screen.getByText(/Move from my old phone/)).toBeTruthy();
@@ -103,7 +104,7 @@ test('polling recovers in place after an error and completes only once', async (
 test('failed setup can be retried, and Cancel and Back share one pending cancellation', async () => {
   jest.mocked(Messenger.startReceivingTransfer).mockRejectedValueOnce(new Error('unavailable'));
   let finishCancel!: () => void;
-  jest.mocked(Messenger.cancelReceivingTransfer).mockReturnValue(new Promise(resolve => { finishCancel = resolve; }));
+  jest.mocked(Messenger.cancelReceivingTransfer).mockReturnValue(new Promise(resolve => { finishCancel = () => resolve(undefined); }));
   await receive();
   expect(screen.queryByRole('image')).toBeNull();
   await tap('Try again');

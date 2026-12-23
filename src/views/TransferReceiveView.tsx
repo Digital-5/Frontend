@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Text, useWindowDimensions, View } from 'react-native';
+import { BackHandler, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import QRCode from 'react-native-qrcode-svg';
 import ActionButton, { ActionRow } from '../components/ActionButton';
@@ -29,6 +29,7 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
   const quietZone = Math.ceil(tileSize / 6);
   const [offer, setOffer] = useState<TransferOffer | null>(null);
   const [error, setError] = useState('');
+  const [restoring, setRestoring] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [cancelState, setCancelState] = useState<'idle' | 'pending' | 'failed'>('idle');
   const cancelling = useRef(false);
@@ -53,17 +54,22 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
       if (!active || running || cancelling.current) return;
       running = true;
       try {
-        const account = await Messenger.completeReceivingTransfer();
-        if (!active) return;
+        const account = await Messenger.completeReceivingTransfer(() => {
+          if (active) { setError(''); setRestoring(true); }
+        });
+        if (!active || cancelling.current) return;
         if (account) {
           active = false;
           onDone(account);
         } else {
           setError('');
         }
-      } catch {
-        if (active) setError('Could not check for approval. Check your connection. D5 will keep trying.');
+      } catch (e) {
+        if (e instanceof Messenger.TransferRestoreError) clearInterval(timer);
+        if (active) setError(e instanceof Messenger.TransferRestoreError
+          ? e.message : 'Could not confirm the move. Check your connection. D5 will keep trying.');
       } finally {
+        if (active) setRestoring(false);
         running = false;
       }
     };
@@ -75,22 +81,33 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
   }, [offer, onDone]);
 
   const cancel = () => {
-    if (cancelling.current) return;
+    if (cancelling.current || restoring) return;
     cancelling.current = true;
     setCancelState('pending');
-    void Messenger.cancelReceivingTransfer().then(onBack, () => {
+    void Messenger.cancelReceivingTransfer().then(account => account ? onDone(account) : onBack(), (e: unknown) => {
       cancelling.current = false;
+      if (e instanceof Messenger.TransferRestoreError) {
+        setError(e.message);
+        setCancelState('idle');
+        return;
+      }
       setOffer(null);
       setError('');
       setCancelState('failed');
     });
   };
 
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => { cancel(); return true; });
+    return () => sub.remove();
+  });
+
   return (
-    <TransferScreen title="Move your account" onBack={cancel} disabled={isCancelling}>
+    <TransferScreen title="Move your account" onBack={cancel} disabled={isCancelling || restoring}>
       {!offer && !error && cancelState === 'idle' && <Progress text="Preparing your QR code…" />}
 
-      {offer && (
+      {restoring && <Progress text="Restoring your chats. Keep both phones open…" />}
+      {offer && !restoring && (
         <>
           <View style={styles.section}>
             <Step number={1} title="Scan with your old phone">
@@ -117,7 +134,7 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
           </View>
           <View style={styles.section}>
             <Step number={2} title="Compare the safety code">
-              Only approve if both codes match.
+              Keep the QR code private. Only approve if both safety codes match.
             </Step>
             <SafetyCode code={offer.safetyCode} />
           </View>
@@ -132,7 +149,7 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
         </Hero>
       )}
       <ActionRow>
-        <ActionButton variant="secondary" label="Cancel" busy={isCancelling} onPress={cancel} />
+        <ActionButton variant="secondary" label="Cancel" busy={isCancelling} disabled={restoring} onPress={cancel} />
         {!!error && (
           <ActionButton icon="refresh" label="Try again" disabled={isCancelling}
             onPress={() => { setOffer(null); setAttempt((n) => n + 1); }} />
