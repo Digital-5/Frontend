@@ -41,6 +41,18 @@ jest.mock('react-native', () => {
     Alert: { alert: jest.fn() },
     useColorScheme: () => 'dark',
     useWindowDimensions: () => ({ width: 384, height: 832, fontScale: 1 }),
+    Animated: {
+      View: 'View',
+      Value: class {
+        setValue() {}
+        interpolate() { return 0; }
+        stopAnimation() {}
+      },
+      spring: () => ({ start: () => {}, stop: () => {} }),
+    },
+    PanResponder: {
+      create: () => ({ panHandlers: {} }),
+    },
   };
 });
 

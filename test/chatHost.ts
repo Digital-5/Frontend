@@ -13,6 +13,12 @@ jest.mock('react-native', () => {
     Keyboard: { addListener: () => ({ remove() {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) },
     useWindowDimensions: () => ({ width: 360, height: 800 }),
     useColorScheme: () => 'dark', AppState: { currentState: 'active', addEventListener: () => ({ remove() {} }) }, Alert: { alert: jest.fn() },
+    Animated: {
+      View: 'View',
+      Value: class { setValue() {} interpolate() { return 0; } stopAnimation() {} },
+      spring: () => ({ start: () => {}, stop: () => {} }),
+    },
+    PanResponder: { create: () => ({ panHandlers: {} }) },
   };
 });
 jest.mock('expo', () => ({ __esModule: true, requireNativeModule: () => ({ setProtectedAsync: async () => {} }) }));
