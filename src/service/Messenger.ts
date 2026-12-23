@@ -3,6 +3,7 @@ import type { StoredKey } from '../crypto/core';
 import type { PublicKeyUpload } from 'signal-protocol-react-lib';
 import * as api from './api';
 import { DeliveryDeniedError } from './DeliveryDenied';
+import { PROFILE_LIMITS } from './profileLimits';
 import { textOutbox, entries as textEntries, identityTag, type Outcome } from './TextOutbox';
 import { DEVICE_ID, getApiUrl } from './config';
 import * as Local from './LocalStore';
@@ -26,7 +27,7 @@ export type Account = { userId: string; username: string };
 
 /** Editable profile details, kept only on this device. The username is not part of it and cannot change. */
 export type Profile = { displayName: string; status: string };
-export const PROFILE_LIMITS = { displayName: 60, status: 140 };
+export { PROFILE_LIMITS };
 
 export type Contact = {
   userId: string;

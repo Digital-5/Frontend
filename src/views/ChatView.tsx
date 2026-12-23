@@ -14,6 +14,7 @@ import {
   ImageSourcePropType,
   Platform,
   Pressable,
+  useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurView } from 'expo-blur';
@@ -23,7 +24,7 @@ import Svg, { Path } from 'react-native-svg';
 import { palettes } from '../theme/lucidColors';
 import { useReducedMotion } from '../theme/reducedMotion';
 import { themedStyles, useTheme } from '../theme/useTheme';
-import LucidFonts from '../theme/lucidFonts';
+import LucidFonts, { LucidTypeScale } from '../theme/lucidFonts';
 import { ChatHeader, Icon, IdentityChangedNotice, SafetyNumber } from '../components';
 import { IdentityReview, type IdentityReviewProps } from '../components/IdentityReview';
 import { DELIVERY_DENIED_HINT, DeliveryDeniedError } from '../service/DeliveryDenied';
@@ -34,8 +35,10 @@ import { PhotoViewerModal } from '../components/PhotoViewerModal';
 import { PrivacyModal } from '../components/ScreenPrivacy';
 import { SwipeToReplyRow } from '../components/SwipeToReplyRow';
 import { PhotoAccessError } from './photoPicker';
+import { PROFILE_LIMITS } from '../service/profileLimits';
 import type { ChatMessage, ReplyRef } from '../service/Messenger';
 import { canRetry, failureHint, formatMessageTime, messageAccessibilityLabel, sendStatus, visibleTextStatusLabel } from './messageMeta';
+import { getInputLimitState, INPUT_WARNING_COLORS } from './profileInputLimit';
 import { MessageMeta } from '../components/MessageMeta';
 import LoadingView from '../components/LoadingView';
 
@@ -43,6 +46,8 @@ const HEADER_CONTENT_HEIGHT = 60;
 const INPUT_BAR_CONTENT_HEIGHT = 68;
 const REPLY_PREVIEW_HEIGHT = 52;
 const NEAR_LATEST_OFFSET = 48;
+const REVIEW_OVERLAY_MIN_HEIGHT = 240;
+const REVIEW_OVERLAY_HEIGHT_RATIO = 0.7;
 const KEEP_VISIBLE_POSITION = { minIndexForVisible: 0 };
 const BUBBLE_TAIL_PATH = 'M0 0 H2 C2 9 5 14 10 16 C12 16.8 12 18 10 18 H0 Z';
 export const JUMP_HIGHLIGHT_DURATION_MS = 1600;
@@ -55,6 +60,12 @@ const DECORATIVE_ICON_PROPS = {
   accessible: false,
   accessibilityElementsHidden: true,
   importantForAccessibility: 'no-hide-descendants' as const,
+  'aria-hidden': true,
+};
+const HIDDEN_COUNTER_A11Y_PROPS = {
+  accessible: false,
+  accessibilityElementsHidden: true,
+  importantForAccessibility: 'no' as const,
   'aria-hidden': true,
 };
 
@@ -146,6 +157,8 @@ export default function ChatView({
   const LucidColors = palettes[mode];
   const styles = useStyles();
   const insets = useSafeAreaInsets();
+  const { height: rawWindowHeight } = useWindowDimensions();
+  const windowHeight = Number.isFinite(rawWindowHeight) && rawWindowHeight > 0 ? rawWindowHeight : 800;
   const HEADER_HEIGHT = insets.top + HEADER_CONTENT_HEIGHT;
   const INPUT_BAR_HEIGHT = insets.bottom + INPUT_BAR_CONTENT_HEIGHT;
   const avatar = profilePicture ?? require('../../assets/profile.jpeg');
@@ -153,6 +166,7 @@ export default function ChatView({
 
   const [message, setMessage] = useState('');
   const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const [measuredChatBodyHeight, setMeasuredChatBodyHeight] = useState(0);
   const [measuredHeaderHeight, setMeasuredHeaderHeight] = useState(0);
   const [measuredBarHeight, setMeasuredBarHeight] = useState(0);
   const [reviewHeight, setReviewHeight] = useState(0);
@@ -169,7 +183,17 @@ export default function ChatView({
   const minBarHeight = keyboardVisible ? INPUT_BAR_CONTENT_HEIGHT : INPUT_BAR_HEIGHT;
   const topClearance = resolvedHeaderHeight + reviewHeight + 12;
   const bottomClearance = (measuredBarHeight > 0 ? measuredBarHeight : minBarHeight) + 12;
+  const viewportHeight = measuredChatBodyHeight > 0 ? measuredChatBodyHeight : windowHeight;
+  const usableChatHeight = Math.max(0, viewportHeight - resolvedHeaderHeight - bottomClearance);
+  const reviewOverlayMaxHeight = usableChatHeight > 0
+    ? Math.min(
+        usableChatHeight,
+        Math.max(REVIEW_OVERLAY_MIN_HEIGHT, Math.round(usableChatHeight * REVIEW_OVERLAY_HEIGHT_RATIO)),
+      )
+    : REVIEW_OVERLAY_MIN_HEIGHT;
   const [activeModal, setActiveModal] = useState<'profile' | 'rename' | null>(null);
+  const [renameKeyboardHeight, setRenameKeyboardHeight] = useState(0);
+  const [renameFocused, setRenameFocused] = useState(false);
   const [identityModalOpen, setIdentityModalOpen] = useState(false);
   const pendingIdentityOpenRef = useRef(false);
   const [actionMessage, setActionMessage] = useState<ChatMessage | null>(null);
@@ -179,6 +203,13 @@ export default function ChatView({
   const [renameError, setRenameError] = useState('');
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
+  const renameLimit = getInputLimitState({
+    value: alias,
+    limit: PROFILE_LIMITS.displayName,
+    focused: renameFocused,
+    showAtPercent: 75,
+  });
+  const renameSaveDisabled = saving || !alias.trim() || renameLimit.isOverLimit;
   const [viewerPhoto, setViewerPhoto] = useState<{ base64: string; label: string; timestamp: number } | null>(null);
   const [copyFeedback, setCopyFeedback] = useState(false);
   const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -286,6 +317,37 @@ export default function ChatView({
     };
   }, []);
 
+  useEffect(() => {
+    if (activeModal !== 'rename') {
+      setRenameKeyboardHeight(0);
+      setRenameFocused(false);
+      return;
+    }
+    const currentMetrics = typeof Keyboard.metrics === 'function' ? Keyboard.metrics() : null;
+    if (currentMetrics && Number.isFinite(currentMetrics.height) && currentMetrics.height > 0) {
+      setRenameKeyboardHeight(Math.ceil(currentMetrics.height));
+    }
+    const handleShow = (event?: { endCoordinates?: { height?: number } }) => {
+      const raw = event?.endCoordinates?.height;
+      const nextHeight = typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.ceil(raw)) : 0;
+      setRenameKeyboardHeight(nextHeight);
+    };
+    const handleHide = () => setRenameKeyboardHeight(0);
+    const subscriptions = [
+      Keyboard.addListener('keyboardDidShow', handleShow),
+      Keyboard.addListener('keyboardDidHide', handleHide),
+    ];
+    if (Platform.OS === 'ios') {
+      subscriptions.push(
+        Keyboard.addListener('keyboardWillShow', handleShow),
+        Keyboard.addListener('keyboardWillHide', handleHide),
+      );
+    }
+    return () => {
+      subscriptions.forEach((sub) => sub.remove());
+    };
+  }, [activeModal]);
+
   const scrollToLatest = useCallback(() => {
     flatListRef.current?.scrollToOffset?.({ offset: 0, animated: false });
   }, []);
@@ -348,7 +410,7 @@ export default function ChatView({
   }, [messages, loadingMessages, followLatest, jumpToLatest]);
 
   const saveName = async () => {
-    if (!alias.trim() || savingRef.current) return;
+    if (!alias.trim() || renameLimit.isOverLimit || savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
     setRenameError('');
@@ -565,7 +627,13 @@ export default function ChatView({
       enabled={Platform.OS === 'ios' || keyboardVisible}
       keyboardVerticalOffset={0}
     >
-      <View style={styles.chatBody}>
+      <View
+        style={styles.chatBody}
+        onLayout={(e) => {
+          const h = Math.ceil(e.nativeEvent.layout.height);
+          if (h > 0) setMeasuredChatBodyHeight(h);
+        }}
+      >
       {/* Messages area — full height so bubbles glide smoothly under the glass overlays */}
       <View testID="chat-messages-area" style={styles.messagesArea}>
         <FlatList
@@ -936,10 +1004,15 @@ export default function ChatView({
       {/* ── Glass Chat Header ──────────────────────────────────────────────── */}
       <View
         testID="chat-review-overlay"
-        style={[styles.reviewOverlay, { top: resolvedHeaderHeight }]}
+        style={[styles.reviewOverlay, { top: resolvedHeaderHeight, maxHeight: reviewOverlayMaxHeight }]}
         onLayout={e => setReviewHeight(Math.ceil(e.nativeEvent.layout.height))}
       >
-        <ScrollView bounces={false} keyboardShouldPersistTaps="handled" style={styles.reviewScroll}>
+        <ScrollView
+          bounces={false}
+          showsVerticalScrollIndicator={true}
+          keyboardShouldPersistTaps="handled"
+          style={styles.reviewScroll}
+        >
           {connectionNotice && <View style={{ backgroundColor: LucidColors.surfaceContainerLow }}>{connectionNotice}</View>}
           <IdentityReview
             key={peer}
@@ -976,13 +1049,25 @@ export default function ChatView({
           }
         }}
       >
-        <KeyboardAvoidingView style={styles.modalOverlay} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <KeyboardAvoidingView
+          testID="contact-modal-keyboard-avoiding"
+          style={styles.modalOverlay}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          enabled={Platform.OS === 'ios' || (activeModal === 'rename' && renameKeyboardHeight > 0)}
+        >
           <ScrollView
+            testID="contact-modal-scroll"
             contentContainerStyle={[
               styles.modalContent,
+              activeModal === 'rename' && styles.renameModalContent,
               {
-                paddingTop: Math.max(16, (insets.top ?? 0) + 16),
-                paddingBottom: Math.max(16, (insets.bottom ?? 0) + 16),
+                paddingTop:
+                  activeModal === 'rename'
+                    ? Math.max(24, (insets.top ?? 0) + 24)
+                    : Math.max(16, (insets.top ?? 0) + 16),
+                paddingBottom:
+                  Math.max(16, (insets.bottom ?? 0) + 16)
+                  + (activeModal === 'rename' ? renameKeyboardHeight : 0),
               },
             ]}
             keyboardShouldPersistTaps="handled"
@@ -991,7 +1076,7 @@ export default function ChatView({
               {activeModal === 'rename' ? (
                 <>
                   <View testID="contact-identity-hero" style={styles.identityHero}>
-                    <Image source={avatar} style={styles.profileAvatar} accessible={false} />
+                    <Image source={avatar} style={[styles.profileAvatar, styles.renameAvatar]} accessible={false} />
                     <Text accessibilityRole="header" style={[styles.emptyText, styles.profileName]}>Edit display name</Text>
                     {!!username && (
                       <Text
@@ -1004,21 +1089,59 @@ export default function ChatView({
                     )}
                     <Text style={styles.emptySubtext}>Only you will see this name.</Text>
                   </View>
-                  <TextInput
-                    keyboardAppearance={mode}
-                    accessibilityLabel="Contact name"
-                    autoFocus
-                    editable={!saving}
-                    maxLength={60}
-                    value={alias}
-                    onChangeText={(next) => {
-                      setAlias(next);
-                      if (renameError) setRenameError('');
-                    }}
-                    onSubmitEditing={() => void saveName()}
-                    style={styles.renameInput}
-                  />
-                  {!!renameError && <Text accessibilityRole="alert" style={styles.renameError}>{renameError}</Text>}
+                  <View style={styles.renameField}>
+                    <TextInput
+                      keyboardAppearance={mode}
+                      accessibilityLabel="Contact name"
+                      accessibilityHint={`Maximum ${PROFILE_LIMITS.displayName} characters`}
+                      aria-invalid={renameLimit.isOverLimit}
+                      autoFocus
+                      placeholder={username ? `@${username}` : 'Contact name'}
+                      placeholderTextColor={LucidColors.onSurfaceVariant}
+                      value={alias}
+                      onChangeText={(next) => {
+                        if (savingRef.current) return;
+                        setAlias(next);
+                        if (renameError) setRenameError('');
+                      }}
+                      onFocus={() => setRenameFocused(true)}
+                      onBlur={() => setRenameFocused(false)}
+                      returnKeyType="done"
+                      onSubmitEditing={() => void saveName()}
+                      style={[
+                        styles.renameInput,
+                        renameFocused && styles.renameInputFocused,
+                        renameLimit.isOverLimit && styles.renameInputError,
+                      ]}
+                    />
+                    <View testID="contact-name-supporting-row" style={styles.renameSupportingRow}>
+                      <View style={styles.renameSupportingLead}>
+                        {renameLimit.isOverLimit && (
+                          <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.renameFieldError}>
+                            {`Display name must be ${PROFILE_LIMITS.displayName} characters or less.`}
+                          </Text>
+                        )}
+                      </View>
+                      <Text
+                        testID="contact-name-counter"
+                        {...(renameLimit.tone === 'hidden'
+                          ? HIDDEN_COUNTER_A11Y_PROPS
+                          : { accessibilityLabel: renameLimit.counterAccessibilityLabel })}
+                        style={[
+                          styles.renameCounter,
+                          renameLimit.tone === 'warning' && styles.renameCounterWarning,
+                          renameLimit.tone === 'error' && styles.renameCounterError,
+                        ]}
+                      >
+                        {renameLimit.counterText}
+                      </Text>
+                    </View>
+                  </View>
+                  {!!renameError && (
+                    <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.renameError}>
+                      {renameError}
+                    </Text>
+                  )}
                 </>
               ) : (
                 <>
@@ -1032,6 +1155,7 @@ export default function ChatView({
                         onPress={() => {
                           setAlias(chatPartnerName);
                           setRenameError('');
+                          setRenameFocused(false);
                           setActiveModal('rename');
                         }}
                         style={styles.editName}
@@ -1174,13 +1298,13 @@ export default function ChatView({
                     accessible
                     accessibilityRole="button"
                     accessibilityLabel="Save"
-                    accessibilityState={{ disabled: saving || !alias.trim(), busy: saving }}
+                    accessibilityState={{ disabled: renameSaveDisabled, busy: saving }}
                     aria-busy={saving}
-                    disabled={saving || !alias.trim()}
+                    disabled={renameSaveDisabled}
                     onPress={() => void saveName()}
                     style={styles.profileAction}
                   >
-                    <Text style={[styles.modalAction, !alias.trim() && { opacity: 0.5 }]}>Save</Text>
+                    <Text style={[styles.modalAction, (!alias.trim() || renameLimit.isOverLimit) && { opacity: 0.5 }]}>Save</Text>
                   </TouchableOpacity>
                 </View>
               ) : (
@@ -1394,16 +1518,20 @@ export default function ChatView({
   );
 }
 
-const useStyles = themedStyles((LucidColors) => StyleSheet.create({
+const useStyles = themedStyles((LucidColors) => {
+  const warningColor = LucidColors === palettes.light ? INPUT_WARNING_COLORS.light : INPUT_WARNING_COLORS.dark;
+  return StyleSheet.create({
   safetyAction: { alignSelf: 'center' },
   safetyLabel: { fontSize: 12, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurfaceVariant, textTransform: 'uppercase', letterSpacing: 1.1 },
   safetyHint: { fontSize: 12, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant, textAlign: 'center' },
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0, 0, 0, 0.55)' },
   modalContent: { flexGrow: 1, justifyContent: 'center', padding: 16 },
+  renameModalContent: { justifyContent: 'flex-start' },
   modalAction: { color: LucidColors.primary, fontFamily: LucidFonts.interSemiBold },
   profileCard: { width: '100%', maxWidth: 440, alignSelf: 'center', alignItems: 'center', padding: 24, gap: 16, borderRadius: 24, backgroundColor: LucidColors.surfaceContainerLow },
   identityHero: { alignSelf: 'stretch', alignItems: 'center', gap: 4 },
   profileAvatar: { width: 88, height: 88, borderRadius: 44, marginBottom: 4 },
+  renameAvatar: { width: 60, height: 60, borderRadius: 30 },
   profileNameRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center' },
   profileName: { flexShrink: 1, textAlign: 'center', fontSize: 22 },
   profileUsername: {
@@ -1458,18 +1586,61 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   },
   editName: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   profileAction: { minHeight: 44, paddingHorizontal: 16, justifyContent: 'center' },
+  renameField: {
+    alignSelf: 'stretch',
+    gap: 4,
+  },
   renameInput: {
     width: '100%',
-    minHeight: 44,
-    padding: 12,
-    borderRadius: 8,
+    minHeight: 48,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderRadius: 14,
     borderWidth: 1,
     borderColor: LucidColors.outline,
-    backgroundColor: LucidColors.surfaceContainerHigh,
+    backgroundColor: LucidColors.surface,
+    fontSize: 16,
+    fontFamily: LucidFonts.interRegular,
     color: LucidColors.onSurface,
   },
+  renameInputFocused: {
+    borderColor: LucidColors.primary,
+  },
+  renameInputError: {
+    borderColor: LucidColors.errorText,
+  },
+  renameSupportingRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 12,
+    minHeight: 20,
+  },
+  renameSupportingLead: {
+    flex: 1,
+    flexShrink: 1,
+  },
+  renameFieldError: {
+    ...LucidTypeScale.bodyMdMedium,
+    color: LucidColors.errorText,
+  },
+  renameCounter: {
+    ...LucidTypeScale.bodyMd,
+    color: LucidColors.onSurfaceVariant,
+    fontVariant: ['tabular-nums'],
+    textAlign: 'right',
+    flexShrink: 0,
+  },
+  renameCounterWarning: {
+    fontFamily: LucidFonts.interMedium,
+    color: warningColor,
+  },
+  renameCounterError: {
+    fontFamily: LucidFonts.interSemiBold,
+    color: LucidColors.errorText,
+  },
   renameActions: { flexDirection: 'row', gap: 8 },
-  renameError: { color: LucidColors.errorText },
+  renameError: { ...LucidTypeScale.bodyMdMedium, color: LucidColors.errorText },
 
   actionOverlay: {
     flex: 1,
@@ -1666,7 +1837,6 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     position: 'absolute',
     left: 0,
     right: 0,
-    maxHeight: '45%',
     overflow: 'hidden',
   },
   reviewScroll: {
@@ -1811,4 +1981,5 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     shadowRadius: 8,
     elevation: 8,
   },
-}));
+  });
+});

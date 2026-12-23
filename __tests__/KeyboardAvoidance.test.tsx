@@ -170,15 +170,64 @@ describe('ChatView input bar sizing and scroll behavior', () => {
     expect(lastFlatListProps.contentContainerStyle.paddingTop).toBe(original.paddingTop);
   });
 
-  it('bounds reviewOverlay height to 45% inside a non-bouncing ScrollView so CTAs never slide behind inputBar', () => {
-    render(<ChatView {...chatProps} trust={{ ...chatProps.trust, isRequired: true, hasHeld: true }} />);
-    const overlay = screen.getByTestId('chat-review-overlay');
-    const overlayStyle = Object.assign({}, ...[overlay.props.style].flat(Infinity).filter(Boolean));
-    expect(overlayStyle.maxHeight).toBe('45%');
-    const scrollView = overlay.findByType('ScrollView' as any);
-    expect(scrollView.props.bounces).toBe(false);
-    expect(screen.getByText('Compare security codes')).toBeTruthy();
-    expect(screen.getByText('Cancel held messages')).toBeTruthy();
+  it('bounds reviewOverlay with a responsive usable-height cap and visible scrollbar so stacked banners stay readable above inputBar', () => {
+    const native = jest.requireMock<typeof import('react-native')>('react-native');
+    const dims = jest.spyOn(native, 'useWindowDimensions');
+    try {
+      // Default 800dp viewport with insets { top: 24, bottom: 48 }:
+      // header = 84, bottomClearance = (48 + 68) + 12 = 128, usable = 588 -> 70% = 412.
+      render(
+        <ChatView
+          {...chatProps}
+          connectionNotice={<Text>Offline · Retry</Text>}
+          trust={{ ...chatProps.trust, isRequired: true, hasHeld: true }}
+        />,
+      );
+      const overlay = screen.getByTestId('chat-review-overlay');
+      const overlayStyle = Object.assign({}, ...[overlay.props.style].flat(Infinity).filter(Boolean));
+      expect(overlayStyle.maxHeight).toBe(412);
+      expect(overlayStyle.maxHeight).not.toBe('45%');
+      const scrollView = overlay.findByType('ScrollView' as any);
+      expect(scrollView.props.bounces).toBe(false);
+      expect(scrollView.props.showsVerticalScrollIndicator).toBe(true);
+      expect(screen.getByText('Offline · Retry')).toBeTruthy();
+      expect(screen.getByText('Compare security codes')).toBeTruthy();
+      expect(screen.getByText('Cancel held messages')).toBeTruthy();
+
+      // Dynamic inputBar growth or chatBody shrinkage (e.g. keyboard open) tightens the cap so overlay never overlaps inputBar.
+      const inputBar = screen.UNSAFE_getByType('BlurView' as any);
+      act(() => {
+        inputBar.props.onLayout({ nativeEvent: { layout: { height: 160 } } });
+      });
+      // usable = 800 - 84 - (160 + 12) = 544 -> 70% = 381.
+      const resizedStyle = Object.assign({}, ...[screen.getByTestId('chat-review-overlay').props.style].flat(Infinity).filter(Boolean));
+      expect(resizedStyle.maxHeight).toBe(381);
+
+      const chatBody = avoidingView().props.children[0];
+      act(() => {
+        chatBody.props.onLayout({ nativeEvent: { layout: { height: 340 } } });
+      });
+      // usable = 340 - 84 - 172 = 84 -> capped at usable height (84) so it never collides with inputBar.
+      const keyboardShrunkStyle = Object.assign({}, ...[screen.getByTestId('chat-review-overlay').props.style].flat(Infinity).filter(Boolean));
+      expect(keyboardShrunkStyle.maxHeight).toBe(84);
+    } finally {
+      dims.mockRestore();
+    }
+  });
+
+  it('clamps reviewOverlay maxHeight to at least 240 on shorter viewports when usable height allows it', () => {
+    const native = jest.requireMock<typeof import('react-native')>('react-native');
+    const dims = jest.spyOn(native, 'useWindowDimensions');
+    try {
+      // height = 480, header = 84, bottomClearance = 128 -> usable = 268, 70% = 188 -> clamped to 240 (<= 268).
+      dims.mockReturnValue({ width: 800, height: 480, scale: 2, fontScale: 1 });
+      render(<ChatView {...chatProps} trust={{ ...chatProps.trust, isRequired: true, hasHeld: true }} />);
+      const overlay = screen.getByTestId('chat-review-overlay');
+      const overlayStyle = Object.assign({}, ...[overlay.props.style].flat(Infinity).filter(Boolean));
+      expect(overlayStyle.maxHeight).toBe(240);
+    } finally {
+      dims.mockRestore();
+    }
   });
 
   const older = { id: 'older', text: 'Older message', timestamp: 1000, isSent: false };

@@ -1,6 +1,6 @@
 import '../test/chatHost';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
-import { Alert, AppState, BackHandler, type AppStateStatus } from 'react-native';
+import { Alert, AppState, BackHandler, Keyboard, type AppStateStatus } from 'react-native';
 import * as Expo from 'expo';
 import * as Messenger from '../src/service/Messenger';
 import { pickChatPhoto } from '../src/views/photoPicker';
@@ -1170,5 +1170,80 @@ test('PR #75: useScreenSecurity rapid toggles on optional screen coalesce withou
     expect(screen.getByTestId('screen-security-status')).toHaveTextContent('Could not save screen security. Try again.');
   } finally {
     resolveRelease?.();
+  }
+});
+
+test('ChatView stacked banners use responsive reviewOverlay cap and Contact Rename avoids keyboard while enforcing soft 60-grapheme limit', async () => {
+  const flattenStyle = (style: unknown) =>
+    Object.assign({}, ...[style].flat(Infinity).filter(Boolean)) as Record<string, unknown>;
+  const keyboardListeners: Record<string, Set<(event?: { endCoordinates?: { height?: number } }) => void>> = {};
+  const addListenerSpy = jest.spyOn(Keyboard, 'addListener').mockImplementation((event: string, listener: any) => {
+    (keyboardListeners[event] ??= new Set()).add(listener);
+    return {
+      remove: () => { keyboardListeners[event]?.delete(listener); },
+    } as any;
+  });
+
+  try {
+    // Open chat while offline + trustRequired + held message so 2 stacked banners render in reviewOverlay.
+    jest.mocked(Messenger.refreshAccess).mockRejectedValueOnce(new ApiError(0, 'offline'));
+    jest.mocked(Messenger.getContacts).mockResolvedValue([
+      { ...contact, trustRequired: true },
+    ]);
+    jest.mocked(Messenger.getMessages).mockResolvedValue([
+      { id: 'held-1', text: 'Waiting on verification', isSent: true, timestamp: 1000, held: true },
+    ]);
+    jest.mocked(Messenger.renameContact).mockResolvedValue(undefined);
+
+    render(<AppShell />);
+    await tap(await screen.findByText('Friend'));
+
+    // Both stacked banners are rendered inside reviewOverlay with a responsive numeric cap and visible scrollbar.
+    expect(screen.getByText('Offline · Retry')).toBeTruthy();
+    expect(screen.getByText('Compare security codes')).toBeTruthy();
+    expect(screen.getByText('Cancel held messages')).toBeTruthy();
+    const overlay = screen.getByTestId('chat-review-overlay');
+    const overlayStyle = flattenStyle(overlay.props.style);
+    expect(typeof overlayStyle.maxHeight).toBe('number');
+    expect(overlayStyle.maxHeight).toBeGreaterThanOrEqual(240);
+    expect(overlayStyle.maxHeight).not.toBe('45%');
+    const reviewScroll = overlay.children[0] as any;
+    expect(reviewScroll.props.showsVerticalScrollIndicator).toBe(true);
+
+    // Open Contact Profile -> Edit display name.
+    await tap(screen.getByLabelText('View profile for Friend'));
+    await tap(screen.getByLabelText('Edit display name'));
+
+    // Android keyboardDidShow updates modal bottom padding and upper-half alignment.
+    act(() => {
+      keyboardListeners.keyboardDidShow?.forEach((fn) => fn({ endCoordinates: { height: 310 } }));
+    });
+    const kav = screen.getByTestId('contact-modal-keyboard-avoiding');
+    expect(kav.props.behavior).toBe('height');
+    expect(kav.props.enabled).toBe(true);
+    const modalScrollStyle = flattenStyle(screen.getByTestId('contact-modal-scroll').props.contentContainerStyle);
+    expect(modalScrollStyle.justifyContent).toBe('flex-start');
+    expect(modalScrollStyle.paddingBottom).toBe(16 + 310);
+
+    // Soft limit blocks Save at 62 chars, allows Save at 60 chars, and persists via Messenger.renameContact.
+    const input = screen.getByLabelText('Contact name');
+    fireEvent(input, 'focus');
+    fireEvent.changeText(input, 'a'.repeat(62));
+    expect(screen.getByText('-2')).toBeTruthy();
+    expect(screen.getByRole('alert')).toHaveTextContent('Display name must be 60 characters or less.');
+    expect(screen.getByRole('button', { name: 'Save' }).props.disabled).toBe(true);
+    await tap(screen.getByRole('button', { name: 'Save' }));
+    expect(Messenger.renameContact).not.toHaveBeenCalled();
+
+    const validName = 'a'.repeat(60);
+    fireEvent.changeText(input, validName);
+    expect(screen.getByText('0 left')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save' }).props.disabled).toBe(false);
+
+    await tap(screen.getByRole('button', { name: 'Save' }));
+    expect(Messenger.renameContact).toHaveBeenCalledWith('peer', validName);
+  } finally {
+    addListenerSpy.mockRestore();
   }
 });

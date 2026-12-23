@@ -1,12 +1,14 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import { Alert, Platform, StyleSheet } from 'react-native';
+import { Alert, Keyboard, Platform, StyleSheet } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import ChatView from '../src/views/ChatView';
 import ChatOverview, { type Chat } from '../src/views/ChatOverview';
 import { ScreenPrivacy } from '../src/components/ScreenPrivacy';
 import type { ChatMessage } from '../src/service/Messenger';
-import { palettes } from '../src/theme/lucidColors';
+import { PROFILE_LIMITS } from '../src/service/profileLimits';
+import { palettes, type ThemeMode } from '../src/theme/lucidColors';
 import { ThemeContext } from '../src/theme/useTheme';
+import { INPUT_WARNING_COLORS } from '../src/views/profileInputLimit';
 import { chatProps } from '../test/chatProps';
 
 const mockInputFocus = jest.fn();
@@ -937,6 +939,242 @@ describe('ChatView message actions', () => {
     expect(onRename).toHaveBeenCalledTimes(2);
     await act(async () => { resolveSecond(); });
     expect(screen.getByText('Safety number')).toBeTruthy();
+  });
+
+  it('applies soft grapheme limits with progressive disclosure, reserved supporting row, and 4-state ladder to Contact Rename', async () => {
+    const onRename = jest.fn(async () => {});
+    renderChat([textMsg()], {
+      onRename,
+      onReadProtection: async () => false,
+      onReadGrant: async () => false,
+    });
+
+    await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+    await tap(screen.getByLabelText('Edit display name'));
+
+    const input = screen.getByLabelText('Contact name');
+    const saveBtn = () => screen.getByRole('button', { name: 'Save' });
+    expect(input.props.maxLength).toBeUndefined();
+    expect(input.props.accessibilityHint).toBe(`Maximum ${PROFILE_LIMITS.displayName} characters`);
+    expect(input.props['aria-invalid']).toBe(false);
+
+    // Reserved supporting row below input with tabular-nums counter hidden from assistive tech when silent.
+    const supportingRow = screen.getByTestId('contact-name-supporting-row');
+    expect(StyleSheet.flatten(supportingRow.props.style).minHeight).toBeGreaterThanOrEqual(20);
+    const field = supportingRow.parent!;
+    let inputBranch = input;
+    while (inputBranch.parent && inputBranch.parent !== field) {
+      inputBranch = inputBranch.parent;
+    }
+    expect(inputBranch.parent).toBe(field);
+    expect(field.children.indexOf(supportingRow)).toBeGreaterThan(field.children.indexOf(inputBranch));
+    const hiddenCounter = screen.getByTestId('contact-name-counter', { includeHiddenElements: true });
+    expect(StyleSheet.flatten(hiddenCounter.props.style).fontVariant).toEqual(['tabular-nums']);
+    expect(hiddenCounter.props.accessibilityLiveRegion).toBeUndefined();
+    expect(hiddenCounter.props['aria-live']).toBeUndefined();
+    expect(hiddenCounter.props['aria-hidden']).toBe(true);
+    expect(hiddenCounter.props.accessibilityElementsHidden).toBe(true);
+
+    // 44 chars (<75% / 16 left): stays hidden while focused.
+    fireEvent(input, 'focus');
+    fireEvent.changeText(input, 'a'.repeat(44));
+    expect(screen.queryByText(/left/)).toBeNull();
+    expect(StyleSheet.flatten(input.props.style).borderColor).toBe(palettes.dark.primary);
+    expect(saveBtn().props.disabled).toBe(false);
+
+    // 45 chars (75% / 15 left): muted while focused, hidden when blurred.
+    fireEvent.changeText(input, 'a'.repeat(45));
+    const mutedCounter = screen.getByText('15 left');
+    expect(StyleSheet.flatten(mutedCounter.props.style).color).toBe(palettes.dark.onSurfaceVariant);
+    expect(mutedCounter.props.accessibilityLabel).toBe('15 characters remaining');
+    expect(mutedCounter.props.accessibilityLiveRegion).toBeUndefined();
+    fireEvent(input, 'blur');
+    expect(screen.queryByText('15 left')).toBeNull();
+
+    // 54 chars (6 left, last 10%): warning amber, focused border, valid.
+    fireEvent(input, 'focus');
+    fireEvent.changeText(input, 'a'.repeat(54));
+    const warnCounter = screen.getByText('6 left');
+    expect(StyleSheet.flatten(warnCounter.props.style).color).toBe(INPUT_WARNING_COLORS.dark);
+    expect(StyleSheet.flatten(input.props.style).borderColor).toBe(palettes.dark.primary);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(saveBtn().props.disabled).toBe(false);
+
+    // 60 chars (0 left): warning amber and valid, Save stays enabled, hides on blur.
+    fireEvent.changeText(input, 'a'.repeat(60));
+    const zeroCounter = screen.getByText('0 left');
+    expect(StyleSheet.flatten(zeroCounter.props.style).color).toBe(INPUT_WARNING_COLORS.dark);
+    expect(input.props['aria-invalid']).toBe(false);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(saveBtn().props.disabled).toBe(false);
+    fireEvent(input, 'blur');
+    expect(screen.queryByText('0 left')).toBeNull();
+
+    // 63 chars (-3): keeps full pasted text, red counter + red border + leading alert + Save disabled even blurred.
+    const overText = 'a'.repeat(63);
+    fireEvent.changeText(input, overText);
+    expect(input.props.value).toBe(overText);
+    expect(input.props['aria-invalid']).toBe(true);
+    const errorCounter = screen.getByText('-3');
+    expect(StyleSheet.flatten(errorCounter.props.style).color).toBe(palettes.dark.errorText);
+    expect(errorCounter.props.accessibilityLabel).toBe('3 characters over the 60-character limit');
+    expect(StyleSheet.flatten(input.props.style).borderColor).toBe(palettes.dark.errorText);
+    expect(screen.getByRole('alert')).toHaveTextContent('Display name must be 60 characters or less.');
+    expect(saveBtn().props.disabled).toBe(true);
+    expect(saveBtn().props.accessibilityState).toEqual({ disabled: true, busy: false });
+
+    // Neither pressing Save nor submitting via keyboard bypasses the limit error.
+    await tap(saveBtn());
+    await act(async () => { fireEvent(input, 'submitEditing'); });
+    expect(onRename).not.toHaveBeenCalled();
+
+    // Grapheme clusters & trimmed whitespace: 60 emojis or padded 60 chars are valid; 61 emojis are over limit.
+    fireEvent(input, 'focus');
+    fireEvent.changeText(input, '🚆'.repeat(60));
+    expect(screen.getByText('0 left')).toBeTruthy();
+    expect(saveBtn().props.disabled).toBe(false);
+
+    fireEvent.changeText(input, '👨‍👩‍👧‍👦'.repeat(61));
+    expect(screen.getByText('-1')).toBeTruthy();
+    expect(saveBtn().props.disabled).toBe(true);
+
+    fireEvent.changeText(input, `  ${'a'.repeat(60)}  `);
+    expect(screen.getByText('0 left')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(saveBtn().props.disabled).toBe(false);
+
+    await tap(saveBtn());
+    expect(onRename).toHaveBeenCalledWith(`  ${'a'.repeat(60)}  `);
+  });
+
+  it.each(['dark', 'light'] as ThemeMode[])('uses theme-matched amber warning and error colors in Contact Rename (%s mode)', async (mode) => {
+    render(
+      <ThemeContext.Provider value={mode}>
+        <ChatView
+          {...chatProps}
+          chatPartnerName="Alice"
+          messages={[textMsg()]}
+          peer="peer-1"
+          onReadProtection={async () => false}
+          onReadGrant={async () => false}
+        />
+      </ThemeContext.Provider>,
+    );
+    await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+    await tap(screen.getByLabelText('Edit display name'));
+
+    const input = screen.getByLabelText('Contact name');
+    fireEvent(input, 'focus');
+    fireEvent.changeText(input, 'a'.repeat(54));
+    expect(StyleSheet.flatten(screen.getByText('6 left').props.style).color).toBe(INPUT_WARNING_COLORS[mode]);
+
+    fireEvent.changeText(input, 'a'.repeat(62));
+    expect(StyleSheet.flatten(screen.getByText('-2').props.style).color).toBe(palettes[mode].errorText);
+    expect(StyleSheet.flatten(input.props.style).borderColor).toBe(palettes[mode].errorText);
+  });
+
+  it('tracks keyboard height and avoids keyboard occlusion in Contact Rename on both Android and iOS', async () => {
+    mockSafeAreaInsets = { top: 28, bottom: 34 };
+    const listeners: Record<string, Set<(event?: any) => void>> = {};
+    const addListenerSpy = jest.spyOn(Keyboard, 'addListener').mockImplementation((event: string, listener: any) => {
+      (listeners[event] ??= new Set()).add(listener);
+      return {
+        remove: () => {
+          listeners[event]?.delete(listener);
+        },
+      } as any;
+    });
+    const emitKeyboard = (event: string, payload?: any) =>
+      act(() => { listeners[event]?.forEach((fn) => fn(payload)); });
+
+    try {
+      // Android: keyboardDidShow/Hide + behavior="height" + upper-half alignment + dynamic paddingBottom.
+      Platform.OS = 'android';
+      const androidView = render(
+        <ChatView
+          {...chatProps}
+          chatPartnerName="Alice"
+          messages={[textMsg()]}
+          peer="peer-1"
+          onReadProtection={async () => false}
+          onReadGrant={async () => false}
+        />,
+      );
+
+      await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+      const profileScrollStyle = StyleSheet.flatten(screen.getByTestId('contact-modal-scroll').props.contentContainerStyle);
+      expect(profileScrollStyle.justifyContent).toBe('center');
+      expect(profileScrollStyle.paddingBottom).toBe(34 + 16);
+      // Only ChatView's outer keyboardDidShow/Hide listeners are registered while on profile card.
+      expect(listeners.keyboardDidShow?.size ?? 0).toBe(1);
+
+      await tap(screen.getByLabelText('Edit display name'));
+      expect(listeners.keyboardDidShow?.size).toBe(2);
+      expect(listeners.keyboardDidHide?.size).toBe(2);
+      expect(listeners.keyboardWillShow?.size ?? 0).toBe(0);
+
+      const kav = () => screen.getByTestId('contact-modal-keyboard-avoiding');
+      const modalScrollStyle = () => StyleSheet.flatten(screen.getByTestId('contact-modal-scroll').props.contentContainerStyle);
+      expect(kav().props.behavior).toBe('height');
+      expect(kav().props.enabled).toBe(false);
+      expect(modalScrollStyle().justifyContent).toBe('flex-start');
+      expect(modalScrollStyle().paddingTop).toBe(28 + 24);
+      expect(modalScrollStyle().paddingBottom).toBe(34 + 16);
+
+      emitKeyboard('keyboardDidShow', { endCoordinates: { height: 320 } });
+      expect(kav().props.behavior).toBe('height');
+      expect(kav().props.enabled).toBe(true);
+      expect(modalScrollStyle().paddingBottom).toBe(34 + 16 + 320);
+
+      emitKeyboard('keyboardDidHide');
+      expect(kav().props.enabled).toBe(false);
+      expect(modalScrollStyle().paddingBottom).toBe(34 + 16);
+
+      // Returning to profile removes rename keyboard listeners and restores centered layout.
+      await tap(screen.getByRole('button', { name: 'Cancel' }));
+      expect(listeners.keyboardDidShow?.size).toBe(1);
+      expect(listeners.keyboardDidHide?.size).toBe(1);
+      expect(modalScrollStyle().justifyContent).toBe('center');
+      expect(modalScrollStyle().paddingBottom).toBe(34 + 16);
+      androidView.unmount();
+
+      // iOS: registers keyboardWillShow/Hide AND keyboardDidShow/Hide + behavior="padding".
+      Platform.OS = 'ios';
+      const iosView = render(
+        <ChatView
+          {...chatProps}
+          chatPartnerName="Alice"
+          messages={[textMsg()]}
+          peer="peer-1"
+          onReadProtection={async () => false}
+          onReadGrant={async () => false}
+        />,
+      );
+
+      await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+      await tap(screen.getByLabelText('Edit display name'));
+      expect(listeners.keyboardWillShow?.size).toBe(2);
+      expect(listeners.keyboardWillHide?.size).toBe(2);
+      expect(listeners.keyboardDidShow?.size).toBe(1);
+      expect(listeners.keyboardDidHide?.size).toBe(1);
+
+      expect(kav().props.behavior).toBe('padding');
+      expect(kav().props.enabled).toBe(true);
+      expect(modalScrollStyle().justifyContent).toBe('flex-start');
+
+      emitKeyboard('keyboardWillShow', { endCoordinates: { height: 336 } });
+      expect(modalScrollStyle().paddingBottom).toBe(34 + 16 + 336);
+
+      emitKeyboard('keyboardWillHide');
+      expect(modalScrollStyle().paddingBottom).toBe(34 + 16);
+
+      await tap(screen.getByRole('button', { name: 'Cancel' }));
+      expect(listeners.keyboardDidShow?.size ?? 0).toBe(0);
+      expect(listeners.keyboardWillShow?.size).toBe(1);
+      iosView.unmount();
+    } finally {
+      addListenerSpy.mockRestore();
+    }
   });
 
   it('places selectable @username inside Identity Hero and orders Contact Info sections Hero -> Messaging -> Privacy and security -> Danger zone', async () => {
