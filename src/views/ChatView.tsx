@@ -86,8 +86,10 @@ type ChatViewProps = DeliveryGrantProps & {
   onRetry: (_peer: string, _id: string) => Promise<unknown>;
   onDeleteMessage?: (_peer: string, _id: string) => Promise<void>;
   onRename: (_name: string) => Promise<void>;
-  /** The contact's safety number as last seen in this chat. */
+  /** Symmetric 60-digit (12x5) decimal safety number for this conversation. */
   safetyNumber?: string;
+  /** Privacy-preserving QR payload ("D5:sn:1:...") for this conversation. */
+  safetyNumberQr?: string;
   /** Developer diagnostics flag to show verbose delivery captions in bubbles. */
   verboseDeliveryLabels?: boolean;
 };
@@ -115,6 +117,7 @@ export default function ChatView({
   onDeleteMessage,
   onRename,
   safetyNumber,
+  safetyNumberQr,
   verboseDeliveryLabels = false,
 }: ChatViewProps) {
   const mode = useTheme();
@@ -592,7 +595,13 @@ export default function ChatView({
           }}
           renderItem={({ item }) => {
             if (item.kind === 'identity-changed') {
-              return <IdentityChangedNotice name={chatPartnerName} fingerprint={item.fingerprint} timestamp={item.timestamp} />;
+              return (
+                <IdentityChangedNotice
+                  name={chatPartnerName}
+                  fingerprint={item.safetyNumber ?? item.fingerprint}
+                  timestamp={item.timestamp}
+                />
+              );
             }
             const optionsButton = (
               <TouchableOpacity
@@ -981,16 +990,35 @@ export default function ChatView({
               {!!username && <Text style={styles.emptySubtext}>@{username}</Text>}
               {activeModal === 'profile' && (
                 <View style={styles.safetyBlock}>
-                  <Text style={styles.safetyLabel}>Safety number</Text>
+                  <View style={styles.safetyHeaderRow}>
+                    <Text style={styles.safetyLabel}>Safety number</Text>
+                    {trust.isVerified && !trust.isRequired && (
+                      <View style={styles.verifiedBadge}>
+                        <Ionicons name="shield-checkmark" size={14} color={LucidColors.tertiaryText} {...DECORATIVE_ICON_PROPS} />
+                        <Text style={styles.verifiedBadgeText}>Verified</Text>
+                      </View>
+                    )}
+                  </View>
                   {trust.isRequired && !safetyNumber ? (
-                    <Text style={styles.safetyHint}>The current safety number is unavailable. Use Compare security codes to check again.</Text>
-                  ) : <SafetyNumber value={safetyNumber} label={`${chatPartnerName}’s safety number`} />}
-                  {!!safetyNumber && <Text style={styles.safetyHint}>
-                    Compare both safety numbers with {chatPartnerName} to verify this chat.
-                  </Text>}
+                    <Text style={styles.safetyHint}>
+                      The current safety number is unavailable. Use Verify safety number to check again.
+                    </Text>
+                  ) : (
+                    <SafetyNumber
+                      value={safetyNumber}
+                      qrValue={safetyNumberQr}
+                      label={`Safety number with ${chatPartnerName}`}
+                      qrAccessibilityLabel={`Safety number QR code for ${chatPartnerName}`}
+                    />
+                  )}
+                  {!!safetyNumber && (
+                    <Text style={styles.safetyHint}>
+                      You and {chatPartnerName} share this single safety number. Scan the QR code or verify all 12 groups to confirm this chat.
+                    </Text>
+                  )}
                   <TouchableOpacity
                     accessibilityRole="button"
-                    accessibilityLabel="Compare security codes"
+                    accessibilityLabel="Verify safety number"
                     onPress={() => {
                       if (Platform.OS === 'ios') {
                         pendingIdentityOpenRef.current = true;
@@ -1002,7 +1030,7 @@ export default function ChatView({
                     }}
                     style={[styles.profileAction, styles.safetyAction]}
                   >
-                    <Text style={styles.modalAction}>Compare security codes</Text>
+                    <Text style={styles.modalAction}>Verify safety number</Text>
                   </TouchableOpacity>
                 </View>
               )}
@@ -1246,6 +1274,19 @@ export default function ChatView({
 
 const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   safetyBlock: { alignSelf: 'stretch', gap: 8, marginTop: 8 },
+  safetyHeaderRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  verifiedBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    backgroundColor: LucidColors.surfaceContainerHigh,
+    borderWidth: 1,
+    borderColor: LucidColors.accentChipBorder,
+  },
+  verifiedBadgeText: { fontSize: 11, fontFamily: LucidFonts.interSemiBold, color: LucidColors.tertiaryText },
   safetyAction: { alignSelf: 'center' },
   safetyLabel: { fontSize: 12, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurfaceVariant, textTransform: 'uppercase', letterSpacing: 1.1 },
   safetyHint: { fontSize: 12, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant, textAlign: 'center' },

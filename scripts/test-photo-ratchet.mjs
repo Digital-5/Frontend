@@ -156,11 +156,13 @@ test('an old photo cannot follow a peer to a replacement device; a fresh session
   const sentBeforeCompare = alice.sent.length;
   const a = await alice.messenger.compareIdentity(bob.id), b = await bob.messenger.compareIdentity(alice.id);
   assert.match(a.fingerprint, /^[a-f0-9]{5}( [a-f0-9]{5}){11}$/i);
-  assert.notEqual(a.fingerprint, a.ownFingerprint);
-  assert.equal(a.fingerprint, await bob.messenger.getOwnSafetyNumber());
-  assert.equal(b.fingerprint, await alice.messenger.getOwnSafetyNumber());
-  assert.equal(a.fingerprint, b.ownFingerprint);
-  assert.equal(b.fingerprint, a.ownFingerprint);
+  assert.match(a.safetyNumber, /^\d{5}( \d{5}){11}$/);
+  assert.equal(a.safetyNumber, b.safetyNumber, 'both endpoints must derive the exact same symmetric safety number');
+  assert.equal(a.qrPayload, b.qrPayload, 'both endpoints must derive the exact same symmetric QR payload');
+  assert.ok(a.qrPayload.startsWith('D5:sn:1:'));
+  assert.equal(await alice.messenger.verifySafetyNumberQr(bob.id, b.qrPayload, a), 'match');
+  assert.equal(await bob.messenger.verifySafetyNumberQr(alice.id, a.qrPayload, b), 'match');
+  assert.equal(await alice.messenger.verifySafetyNumberQr(bob.id, 'not-a-safety-qr', a), 'invalid');
   assert.equal(alice.sent.length, sentBeforeCompare, 'comparison alone must not release held text');
   assert.equal(bob.inbox.length, 0);
   await alice.messenger.confirmIdentity(a); await bob.messenger.pollMessages();

@@ -59,6 +59,9 @@ beforeEach(() => {
   mockCrypto.mockImplementation(async (op, args) => {
     if (op === 'authToken') return 'auth';
     if (op === 'ownFingerprint') return 'self-fp';
+    if (op === 'safetyNumber') return `11111 22222 33333 44444 55555 66666 77777 88888 99999 00000 12345 ${args.remoteIdentityKey === 'new-key' ? '54321' : '67890'}`;
+    if (op === 'safetyNumberQr') return `D5:sn:1:self:${args.remoteIdentityKey}`;
+    if (op === 'verifySafetyNumberQr') return args.scanned === `D5:sn:1:self:${args.remoteIdentityKey}` ? 'match' : 'mismatch';
     if (op === 'bundlePeer') return { remoteIdentityKey: args.identityKey, fingerprint: args.identityKey === 'peer-key' ? 'fp' : 'new-fp' };
     if (op === 'sessionPeer') {
       if (args.session.startsWith('{')) {

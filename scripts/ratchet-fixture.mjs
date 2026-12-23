@@ -8,7 +8,14 @@ import { compileFunction } from 'node:vm';
 import ts from 'typescript';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-export const signal = createRequire(import.meta.url)('../../SignalProtocolReactLib/dist/index.js');
+const scriptRequire = createRequire(import.meta.url);
+let signalMod;
+try {
+  signalMod = scriptRequire('signal-protocol-react-lib');
+} catch {
+  signalMod = scriptRequire('../../SignalProtocolReactLib/dist/index.js');
+}
+export const signal = signalMod;
 export const jpeg = readFileSync(join(root, 'assets/profile.jpeg'), 'base64');
 
 // Metro normally resolves these TS modules. Keep each device's module singletons

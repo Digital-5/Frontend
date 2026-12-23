@@ -77,6 +77,7 @@ jest.mock('react-native', () => {
 jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(async () => true) }));
 jest.mock('../src/service/photoActions', () => ({ savePhotoToLibrary: jest.fn(), sharePhoto: jest.fn() }));
 jest.mock('expo-blur', () => ({ BlurView: 'View' }));
+jest.mock('react-native-qrcode-svg', () => 'QRCode');
 jest.mock('react-native-svg', () => ({ __esModule: true, default: 'Svg', Path: 'Path' }));
 jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
@@ -493,11 +494,12 @@ describe('ChatView message actions', () => {
     expect(screen.queryByText('Safety number')).toBeNull();
   });
 
-  it('defers opening the identity modal until Profile modal onDismiss on iOS, opens directly on Android, and centers Compare security codes', async () => {
+  it('defers opening the identity modal until Profile modal onDismiss on iOS, opens directly on Android, and centers Verify safety number', async () => {
     const onCompare = jest.fn(async () => ({
       peer: 'peer-1',
-      ownFingerprint: '11111 22222',
       fingerprint: '33333 44444',
+      safetyNumber: '01234 56789 12345 67890 23456 78901 34567 89012 45678 90123 56789 01234',
+      qrPayload: `D5:sn:1:${'A'.repeat(43)}:${'B'.repeat(43)}`,
       revision: 1,
       heldIds: [],
     }));
@@ -518,7 +520,7 @@ describe('ChatView message actions', () => {
     );
 
     await tap(screen.getByRole('button', { name: 'Open contact profile' }));
-    const compareButton = screen.getByLabelText('Compare security codes');
+    const compareButton = screen.getByLabelText('Verify safety number');
     expect(StyleSheet.flatten(compareButton.props.style).alignSelf).toBe('center');
 
     // Find the currently visible Profile Modal before dismissing it
@@ -529,18 +531,18 @@ describe('ChatView message actions', () => {
     // Profile modal closed, identity modal NOT yet open on iOS!
     expect(screen.queryByText('Safety number')).toBeNull();
     expect(onCompare).not.toHaveBeenCalled();
-    expect(screen.queryByText('Codes match — verify')).toBeNull();
+    expect(screen.queryByText('Mark as verified')).toBeNull();
 
     // Once iOS finishes dismissing the Profile modal, onDismiss opens the identity modal.
     await act(async () => {
       profileModal!.props.onDismiss?.();
     });
     expect(onCompare).toHaveBeenCalledTimes(1);
-    expect(await screen.findByText('Codes match — verify')).toBeTruthy();
+    expect(await screen.findByText('Mark as verified')).toBeTruthy();
 
     // Closing identity modal and later closing profile normally must NOT re-open identity modal on onDismiss.
     await tap(screen.getByText('Not now'));
-    expect(screen.queryByText('Codes match — verify')).toBeNull();
+    expect(screen.queryByText('Mark as verified')).toBeNull();
     await tap(screen.getByRole('button', { name: 'Open contact profile' }));
     await tap(screen.getByText('Close'));
     await act(async () => {
@@ -558,17 +560,18 @@ describe('ChatView message actions', () => {
       onReadGrant: async () => false,
     });
     await tap(screen.getByRole('button', { name: 'Open contact profile' }));
-    await tap(screen.getByLabelText('Compare security codes'));
+    await tap(screen.getByLabelText('Verify safety number'));
     expect(screen.queryByText('Safety number')).toBeNull();
     expect(onCompare).toHaveBeenCalledTimes(1);
-    expect(await screen.findByText('Codes match — verify')).toBeTruthy();
+    expect(await screen.findByText('Mark as verified')).toBeTruthy();
   });
 
   it('remounts IdentityReview when peer changes so stale mismatch notices cannot leak between peers', async () => {
     const onCompare = jest.fn(async () => ({
       peer: 'peer-1',
-      ownFingerprint: '11111 22222',
       fingerprint: '33333 44444',
+      safetyNumber: '01234 56789 12345 67890 23456 78901 34567 89012 45678 90123 56789 01234',
+      qrPayload: `D5:sn:1:${'A'.repeat(43)}:${'B'.repeat(43)}`,
       revision: 1,
       heldIds: [],
     }));
@@ -586,9 +589,9 @@ describe('ChatView message actions', () => {
     );
 
     await tap(screen.getByRole('button', { name: 'Open identity review' }));
-    await tap(await screen.findByText('Codes don’t match'));
+    await tap(await screen.findByText('Numbers don’t match'));
     expect(onMismatch).toHaveBeenCalledTimes(1);
-    expect(screen.getByText('Contact marked unverified. Reach out another way before sending.')).toBeTruthy();
+    expect(screen.getByText(/Contact marked unverified\./)).toBeTruthy();
 
     rerender(
       <ChatView
@@ -599,7 +602,7 @@ describe('ChatView message actions', () => {
         trust={trust}
       />,
     );
-    expect(screen.queryByText('Contact marked unverified. Reach out another way before sending.')).toBeNull();
+    expect(screen.queryByText(/Contact marked unverified\./)).toBeNull();
   });
 
   it('exposes button role and disabled state on Send and >=44x44 touch target on replyPreviewClose', async () => {

@@ -162,7 +162,7 @@ describe('ChatView input bar sizing and scroll behavior', () => {
   it('keeps the oldest message below the identity review as it expands and collapses', () => {
     render(<ChatView {...chatProps} trust={{ ...chatProps.trust, isRequired: true }} />);
     const original = lastFlatListProps.contentContainerStyle;
-    const review = screen.getByText('Compare security codes');
+    const review = screen.getByText('Verify safety number');
     fireEvent(review, 'layout', { nativeEvent: { layout: { height: 211.5 } } });
     expect(lastFlatListProps.contentContainerStyle.paddingBottom).toBe(original.paddingBottom + 212);
     fireEvent(review, 'layout', { nativeEvent: { layout: { height: 64 } } });
@@ -177,7 +177,7 @@ describe('ChatView input bar sizing and scroll behavior', () => {
     expect(overlayStyle.maxHeight).toBe('45%');
     const scrollView = overlay.findByType('ScrollView' as any);
     expect(scrollView.props.bounces).toBe(false);
-    expect(screen.getByText('Compare security codes')).toBeTruthy();
+    expect(screen.getByText('Verify safety number')).toBeTruthy();
     expect(screen.getByText('Cancel held messages')).toBeTruthy();
   });
 

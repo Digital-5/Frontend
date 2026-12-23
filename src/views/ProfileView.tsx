@@ -20,7 +20,6 @@ import LucidFonts, { LucidTypeScale } from '../theme/lucidFonts';
 import { encodeContactQr } from '../service/contactQr';
 import { errorText } from '../service/errorDetails';
 import { PROFILE_LIMITS, type Account, type Profile } from '../service/Messenger';
-import { SafetyNumber } from '../components';
 import ActionButton, { ActionRow, NavigationCard } from '../components/ActionButton';
 import Icon from '../components/Icon';
 import ScreenHeader from '../components/ScreenHeader';
@@ -32,8 +31,6 @@ type Props = {
   onSave: (profile: Profile) => Promise<void>;
   onBack: () => void;
   onMoveToNewPhone: () => void;
-  /** This phone's own safety number, once loaded. */
-  safetyNumber?: string;
 };
 
 const gutter = 16;
@@ -127,7 +124,7 @@ function ProfileEditor({ profile, username, onSave, onClose }: {
   );
 }
 
-export default function ProfileView({ account, profile, avatar, onSave, onBack, onMoveToNewPhone, safetyNumber }: Props) {
+export default function ProfileView({ account, profile, avatar, onSave, onBack, onMoveToNewPhone }: Props) {
   const colors = palettes[useTheme()];
   const styles = useStyles();
   const { bottom, left = 0, right = 0 } = useSafeAreaInsets();
@@ -139,7 +136,7 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
   const quietZone = Math.ceil(tileSize / 6);
   let qrValue: string | null = null;
   try {
-    qrValue = encodeContactQr(account.username, safetyNumber);
+    qrValue = encodeContactQr(account.username);
   } catch {
     qrValue = null;
   }
@@ -214,15 +211,6 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
           {!qrValue && (
             <Text style={[styles.hint, styles.qrHint]}>Friends can enter your username in New Chat to add you.</Text>
           )}
-        </View>
-
-        <Text accessibilityRole="header" style={styles.sectionLabel}>Your safety number</Text>
-        <View style={styles.card}>
-          <SafetyNumber value={safetyNumber} />
-          <Text style={styles.hint}>
-            Your contacts see this number for you, for example when you move to a new phone. Compare it with
-            what their phone shows to be sure your messages reach only you.
-          </Text>
         </View>
 
         <Text accessibilityRole="header" style={styles.sectionLabel}>Device</Text>

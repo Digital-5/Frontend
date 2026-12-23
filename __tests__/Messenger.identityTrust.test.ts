@@ -32,14 +32,32 @@ jest.mock('../src/service/LocalStore', () => {
   } };
 });
 jest.mock('../src/crypto/engine', () => ({ call: async (op: string, args: {
-  identity?: string; bundle?: { identityKey: string }; identityKey?: string; session?: string; content?: string; text?: string;
+  identity?: string; localId?: string; remoteId?: string; remoteIdentityKey?: string; scanned?: string;
+  bundle?: { identityKey: string }; identityKey?: string; session?: string; content?: string; text?: string;
 }) => {
   const key = args.bundle?.identityKey ?? args.identityKey ?? args.session ?? args.content;
   const pin = { fingerprint: `code-${key}`, remoteIdentityKey: key };
+  const expectedSafety = (id?: string, local?: string, remote?: string, remoteKey?: string) => {
+    const tag = `${id}:${local}:${remote}:${remoteKey}`;
+    let h = 0;
+    for (let i = 0; i < tag.length; i++) h = (h * 31 + tag.charCodeAt(i)) % 100000;
+    const prefix = String(h).padStart(5, '0');
+    return Array.from({ length: 12 }, (_, i) => String((Number(prefix) + i * 7919) % 100000).padStart(5, '0')).join(' ');
+  };
+  const expectedQr = (id?: string, local?: string, remote?: string, remoteKey?: string) =>
+    `D5:sn:1:${id}-${local}:${remote}-${remoteKey}`;
   switch (op) {
     case 'authToken': return 'fixture-auth';
     case 'signTransfer': return 'fixture-signature';
     case 'ownFingerprint': return args.identity === 'fixture' ? 'code-self' : 'code-other';
+    case 'safetyNumber': return expectedSafety(args.identity, args.localId, args.remoteId, args.remoteIdentityKey);
+    case 'safetyNumberQr': return expectedQr(args.identity, args.localId, args.remoteId, args.remoteIdentityKey);
+    case 'verifySafetyNumberQr': {
+      if (!args.scanned?.startsWith('D5:sn:1:')) return 'invalid';
+      return args.scanned === expectedQr(args.identity, args.localId, args.remoteId, args.remoteIdentityKey)
+        ? 'match'
+        : 'mismatch';
+    }
     case 'bundlePeer': case 'sessionPeer': return pin;
     case 'initiate': case 'encrypt': return { ...pin, session: key, content: `fixture:${args.text}`, type: op === 'initiate' ? 'INITIAL' : 'RATCHET' };
     case 'decrypt': return null;
@@ -235,7 +253,13 @@ test('username lookup is not verification; a compared key survives restart and a
   const contact = await m.startChat('fixture');
   expect(contact.verifiedFingerprint).toBeUndefined(); expect(mockBundle).not.toHaveBeenCalled();
   const comparison = await m.compareIdentity('peer');
-  expect(comparison).toMatchObject({ peer: 'peer', fingerprint: 'code-first', ownFingerprint: 'code-self', heldIds: [] });
+  expect(comparison).toMatchObject({
+    peer: 'peer',
+    fingerprint: 'code-first',
+    safetyNumber: expect.stringMatching(/^\d{5}( \d{5}){11}$/),
+    qrPayload: expect.stringMatching(/^D5:sn:1:/),
+    heldIds: [],
+  });
   expect((await m.getContacts())[0].verifiedFingerprint).toBeUndefined();
   await m.confirmIdentity(comparison); await m.renameContact('peer', 'Alias');
   m = launch(); expect((await m.getContacts())[0]).toMatchObject({ name: 'Alias', verifiedFingerprint: 'code-first' });
@@ -457,4 +481,69 @@ test('verification never adopts an unbound legacy transfer hold as a draft', asy
   await m.confirmIdentity(review); await m.pollMessages();
   expect(sentTo('second')).toEqual(['fixture:reviewable']);
   expect((await m.getMessages('peer')).find(row => row.id === 'legacy')?.textOutcome).toBe('delivery uncertain');
+});
+
+test('verifySafetyNumberQr returns match, mismatch, and invalid and rejects stale or wrong-peer reviews', async () => {
+  await m.startChat('fixture');
+  const review = await m.compareIdentity('peer');
+  expect(review.safetyNumber).toMatch(/^\d{5}( \d{5}){11}$/);
+  expect(review.qrPayload).toBe('D5:sn:1:fixture-self:peer-first');
+
+  // Cached on contact for Contact Info display
+  expect((await m.getContacts())[0]).toMatchObject({
+    safetyNumber: review.safetyNumber,
+    safetyNumberQr: review.qrPayload,
+    remoteIdentityKey: 'first',
+  });
+
+  await expect(m.verifySafetyNumberQr('peer', review.qrPayload, review)).resolves.toBe('match');
+  await expect(m.verifySafetyNumberQr('peer', 'D5:sn:1:other-self:peer-wrong', review)).resolves.toBe('mismatch');
+  await expect(m.verifySafetyNumberQr('peer', 'https://example.com/not-a-qr', review)).resolves.toBe('invalid');
+  await expect(m.verifySafetyNumberQr('wrong-peer', review.qrPayload, review)).rejects.toThrow(/compare again/i);
+
+  // Rotating peer identity or changing local identity invalidates QR verification for the old review.
+  mockKeys.set('identity', 'different');
+  m = launch();
+  await expect(m.verifySafetyNumberQr('peer', review.qrPayload, review)).rejects.toThrow(/compare again/i);
+});
+
+test('clearIdentityVerification removes verified status without blocking sends and invalidates prior reviews', async () => {
+  await m.sendText('peer', 'hello');
+  const review = await m.compareIdentity('peer');
+  await m.confirmIdentity(review);
+  expect((await m.getContacts())[0]).toMatchObject({ verifiedFingerprint: 'code-first', trustRequired: false });
+
+  await m.clearIdentityVerification(review);
+  const afterClear = (await m.getContacts())[0];
+  expect(afterClear.verifiedFingerprint).toBeUndefined();
+  expect(afterClear.trustRequired).toBe(false);
+
+  // Stale review from before clearing verification cannot be replayed.
+  await expect(m.confirmIdentity(review)).rejects.toThrow(/compare again/i);
+  await expect(m.clearIdentityVerification(review)).rejects.toThrow(/compare again/i);
+
+  // Messaging still works after clearing verification (returns to default encrypted TOFU state).
+  await m.sendText('peer', 'still works');
+  expect(sentTo('first')).toEqual(['fixture:hello', 'fixture:still works']);
+});
+
+test('identity rotation clears rejected safetyNumber and publishes the replacement symmetric safetyNumber on the notice', async () => {
+  await m.sendText('peer', 'before');
+  const firstReview = await m.compareIdentity('peer');
+  currentKey = 'second';
+  mockBundle.mockRejectedValueOnce(Error('offline'));
+  await m.sendText('peer', 'held while offline');
+
+  // While replacement lookup is offline, the rejected safety number must not remain cached.
+  const offlineContact = (await m.getContacts())[0];
+  expect(offlineContact.trustRequired).toBe(true);
+  expect(offlineContact.safetyNumber).toBeUndefined();
+  expect(offlineContact.safetyNumberQr).toBeUndefined();
+
+  // Once the replacement key is fetched during compareIdentity, the new symmetric code is stored and recorded.
+  const secondReview = await m.compareIdentity('peer');
+  expect(secondReview.safetyNumber).not.toBe(firstReview.safetyNumber);
+  expect(secondReview.qrPayload).not.toBe(firstReview.qrPayload);
+  const notice = (await m.getMessages('peer')).find(row => row.kind === 'identity-changed');
+  expect(notice).toMatchObject({ fingerprint: 'code-second', safetyNumber: secondReview.safetyNumber });
 });

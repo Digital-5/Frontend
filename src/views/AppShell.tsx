@@ -138,7 +138,6 @@ function AppContent({
   const [account, setAccount] = useState<Account | null>(null);
   const [profile, setProfile] = useState<Profile>({ displayName: '', status: '' });
   const [contacts, setContacts] = useState<Contact[]>([]);
-  const [safetyNumber, setSafetyNumber] = useState<string | undefined>();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [messagesError, setMessagesError] = useState('');
@@ -238,16 +237,6 @@ function AppContent({
     });
     return () => { active = false; };
   }, [startup, refresh, recordError]);
-
-  useEffect(() => {
-    setSafetyNumber(undefined);
-    if (!localUserId) return;
-    let active = true;
-    Messenger.getOwnSafetyNumber()
-      .then((value) => { if (active) setSafetyNumber(value); })
-      .catch((e: unknown) => recordError('Load safety number', e));
-    return () => { active = false; };
-  }, [localUserId, recordError]);
 
   useEffect(() => {
     if (!localUserId) return;
@@ -608,7 +597,6 @@ function AppContent({
         avatar={require('../../assets/profile.jpeg')}
         onBack={() => setCurrentView('chats')}
         onMoveToNewPhone={() => setCurrentView('transferSend')}
-        safetyNumber={safetyNumber}
         onSave={async (changes) => {
           try {
             setProfile(await Messenger.updateProfile(changes));
@@ -637,7 +625,8 @@ function AppContent({
         <ChatView
           key={selectedChat.userId}
           connectionNotice={connectionNotice}
-          safetyNumber={contact?.fingerprint === contact?.rejectedFingerprint ? undefined : contact?.fingerprint}
+          safetyNumber={contact?.fingerprint === contact?.rejectedFingerprint ? undefined : contact?.safetyNumber}
+          safetyNumberQr={contact?.fingerprint === contact?.rejectedFingerprint ? undefined : contact?.safetyNumberQr}
           chatPartnerName={selectedChat.name}
           username={selectedChat.username}
           profilePicture={require('../../assets/profile.jpeg')}
@@ -651,6 +640,8 @@ function AppContent({
               await Messenger.confirmIdentity(review);
             },
             onMismatch: Messenger.cancelIdentity,
+            onClearVerification: Messenger.clearIdentityVerification,
+            onVerifyQr: (scannedQr, review) => Messenger.verifySafetyNumberQr(selectedChat.userId, scannedQr, review),
             onCancelHeld: () => Messenger.cancelHeldTexts(selectedChat.userId, messages.filter(m => m.held).map(m => m.id)),
           }}
           messages={messages}

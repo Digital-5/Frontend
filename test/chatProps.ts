@@ -8,5 +8,6 @@ export const chatProps: Parameters<typeof ChatView>[0] = {
   trust: {
     isRequired: false, isVerified: false, hasHeld: false,
     onCancelHeld: jest.fn(), onCompare: jest.fn(), onMatch: jest.fn(), onMismatch: jest.fn(),
+    onClearVerification: jest.fn(), onVerifyQr: jest.fn(),
   },
 };

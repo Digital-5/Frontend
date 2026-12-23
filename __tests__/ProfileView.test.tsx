@@ -69,28 +69,29 @@ test('a failed save keeps the draft for retry and never submits a username', asy
 test.each([
   { mode: 'light', width: 320, fontScale: 2, inset: 8, tileSize: 240 },
   { mode: 'dark', width: 768, fontScale: 1, inset: 0, tileSize: 320 },
-] as const)('keeps local details out of the contact QR and exposes transfer and safety information ($mode)', ({ mode, width, fontScale, inset, tileSize }) => {
+] as const)('keeps local details and safety numbers out of the profile and contact discovery QR ($mode)', ({ mode, width, fontScale, inset, tileSize }) => {
   const host = jest.requireMock<typeof import('react-native')>('react-native');
   jest.spyOn(host, 'useWindowDimensions').mockReturnValue({ width, height: 640, fontScale, scale: 2 });
   const safeArea = jest.requireMock<typeof import('react-native-safe-area-context')>('react-native-safe-area-context');
   jest.spyOn(safeArea, 'useSafeAreaInsets').mockReturnValue({ top: 0, bottom: 0, left: inset, right: inset });
-  const safetyNumber = 'abcde '.repeat(12).trim();
   render(
     <ThemeContext.Provider value={mode}>
-      <ProfileView {...props} safetyNumber={safetyNumber} />
+      <ProfileView {...props} />
     </ThemeContext.Provider>,
   );
   const frame = screen.getByRole('image', { name: 'Contact QR code for @fixture' });
   const { padding, borderRadius, alignSelf } = Object.assign({}, ...frame.props.style);
   const qr = screen.UNSAFE_getByType(QRCode).props;
-  expect(qr.value).toBe(encodeContactQr(account.username, safetyNumber));
+  expect(qr.value).toBe(encodeContactQr(account.username));
+  expect(qr.value).not.toContain('fp=');
   expect(padding - borderRadius * (1 - Math.SQRT1_2)).toBeGreaterThanOrEqual(4 * qr.size / 21);
   expect(alignSelf).toBe('center');
   expect(qr.size + 2 * padding).toBe(tileSize);
   expect(screen.queryByText(/friends can scan/i)).toBeNull();
   expect(qr.backgroundColor).toBe(palettes[mode].qrBackground);
   expect(qr.color).toBe(palettes[mode].qrForeground);
-  expect(screen.getByLabelText(`Safety number ${safetyNumber.split(' ').join(', ')}`)).toBeTruthy();
+  expect(screen.queryByText(/your safety number/i)).toBeNull();
+  expect(screen.queryByTestId('safety-number-card')).toBeNull();
   fireEvent.press(button('Move to a new phone'));
   expect(props.onMoveToNewPhone).toHaveBeenCalledTimes(1);
 });
@@ -126,28 +127,19 @@ test('keeps manual sharing instructions when a contact QR cannot be generated', 
   expect(screen.getByText(/enter your username in New Chat/i)).toBeOnTheScreen();
 });
 
-test('renders responsive SafetyNumber directly inside the card at 320x568 @ 2x without horizontal ScrollView or oversized minWidth', () => {
+test('does not render any standalone safety number card or personal key fingerprint on My Profile', () => {
   const host = jest.requireMock<typeof import('react-native')>('react-native');
   const metrics = { width: 320, height: 568, fontScale: 2, scale: 2 };
   jest.spyOn(host, 'useWindowDimensions').mockReturnValue(metrics);
   jest.spyOn(RN, 'useWindowDimensions').mockReturnValue(metrics);
   const safeArea = jest.requireMock<typeof import('react-native-safe-area-context')>('react-native-safe-area-context');
   jest.spyOn(safeArea, 'useSafeAreaInsets').mockReturnValue({ top: 0, bottom: 0, left: 0, right: 0 });
-  const safetyNumber = '1a2b3 4c5d6 7e8f9 0a1b2 3c4d5 6e7f8 9a0b1 2c3d4 5e6f7 8a9b0 c1d2e f3a4b';
 
-  render(<ProfileView {...props} safetyNumber={safetyNumber} />);
+  render(<ProfileView {...props} />);
 
-  const safetyCard = screen.getByLabelText(`Safety number ${safetyNumber.split(' ').join(', ')}`);
-  let ancestor = safetyCard.parent;
-  while (ancestor) {
-    expect(ancestor.props.horizontal).not.toBe(true);
-    const mergedStyle = Object.assign({}, ...[ancestor.props.style].flat(Infinity).filter(Boolean));
-    expect(mergedStyle.minWidth).toBeUndefined();
-    ancestor = ancestor.parent;
-  }
-
-  const firstGroup = screen.getByText('1a2b3');
-  expect(firstGroup.parent?.props.children).toHaveLength(2);
-  const rowStyle = Object.assign({}, ...[firstGroup.parent?.props.style].flat(Infinity).filter(Boolean));
-  expect(rowStyle.flexWrap).toBe('wrap');
+  expect(screen.queryByText(/safety number/i)).toBeNull();
+  expect(screen.queryByTestId('safety-number-card')).toBeNull();
+  expect(screen.queryByTestId('safety-number-grid')).toBeNull();
+  expect(screen.getByRole('header', { name: 'Share your account' })).toBeTruthy();
+  expect(screen.getByRole('header', { name: 'Device' })).toBeTruthy();
 });

@@ -27,8 +27,12 @@ jest.mock('expo-secure-store', () => ({ __esModule: true, getItemAsync: async ()
 jest.mock('expo-system-ui', () => ({ setBackgroundColorAsync: async () => {} }));
 jest.mock('expo-status-bar', () => ({ StatusBar: () => null }));
 jest.mock('expo-blur', () => ({ BlurView: 'View' }));
-jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn() }));
-jest.mock('expo-camera', () => ({ CameraView: 'Camera', useCameraPermissions: () => [{ granted: true }] }));
+jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(), getStringAsync: jest.fn(async () => '') }));
+jest.mock('expo-camera', () => ({
+  CameraView: 'Camera',
+  useCameraPermissions: () => [{ granted: true }, jest.fn(async () => ({ granted: true }))],
+}));
+jest.mock('react-native-qrcode-svg', () => 'QRCode');
 jest.mock('../src/service/photoActions', () => ({ savePhotoToLibrary: jest.fn(), sharePhoto: jest.fn() }));
 jest.mock('react-native-svg', () => ({ __esModule: true, default: 'Svg', Path: 'Path' }));
 jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
