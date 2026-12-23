@@ -1,3 +1,8 @@
+import { webcrypto } from 'node:crypto';
+
+beforeAll(() => Object.defineProperty(globalThis, 'crypto', { configurable: true, value: webcrypto }));
+const target = { identityKey: 'new-phone', secret: Buffer.alloc(32).toString('base64') };
+
 // Cold launches discard all module caches; only serialized fixture records survive.
 const mockDisk = new Map<string, string>();
 const mockKeys = new Map<string, string>();
@@ -266,7 +271,7 @@ test('transfer drains a verified replacement INITIAL without a reverse send bund
   mockBundle.mockClear().mockRejectedValue(Error('no reverse permission'));
   const api = require('../src/service/api');
   mockInbox.mockResolvedValueOnce([{ id: 72, senderUserId: 'peer', type: 'INITIAL', content: currentKey }]);
-  await m.approveTransfer('fixture-new-phone');
+  await m.approveTransfer(target);
   expect(mockIdentity).toHaveBeenCalledWith('fixture-auth', 72);
   expect(mockBundle).not.toHaveBeenCalled();
   expect((await m.getMessages('peer')).map(row => row.kind ?? row.text)).toEqual(['old', 'identity-changed', 'incoming']);
@@ -280,7 +285,7 @@ test.each(['denied', 'offline', 'superseded'])('transfer cannot discard an unver
   const api = require('../src/service/api');
   if (failure !== 'superseded') mockIdentity.mockRejectedValueOnce(new api.ApiError(failure === 'denied' ? 403 : 0, failure));
   mockInbox.mockResolvedValueOnce([{ id: 72, senderUserId: 'peer', type: 'INITIAL', content: 'second' }]);
-  await expect(m.approveTransfer('fixture-new-phone', undefined, [72])).rejects.toThrow('retry');
+  await expect(m.approveTransfer(target, undefined, [72])).rejects.toThrow('retry');
   expect(api.acknowledge).not.toHaveBeenCalled(); expect(api.approveTransfer).not.toHaveBeenCalled();
   expect(api.cancelTransfer).toHaveBeenCalled();
   expect(mockKeys.get('session_peer')).toBe('first');
@@ -295,7 +300,7 @@ test('a superseded INITIAL needs current-phone verification, fresh lookup and a 
   mockInbox.mockResolvedValue([old]);
   for (let attempt = 0; attempt < 2; attempt++) {
     m = launch();
-    await expect(m.approveTransfer('new-phone', undefined, [72], [72])).rejects.toThrow(/compare security codes/i);
+    await expect(m.approveTransfer(target, undefined, [72], [72])).rejects.toThrow(/compare security codes/i);
     expect(require('../src/service/api').acknowledge).not.toHaveBeenCalled();
   }
   mockInbox.mockResolvedValueOnce([old, { ...old, id: 73, content: currentKey }]);
@@ -305,12 +310,12 @@ test('a superseded INITIAL needs current-phone verification, fresh lookup and a 
   m = launch();
   const api = require('../src/service/api');
   await expect(m.pollMessages()).resolves.toBe(0);
-  await expect(m.approveTransfer('new-phone', undefined, [72])).rejects.toMatchObject({ ids: [72], previousPhoneIds: [72] });
+  await expect(m.approveTransfer(target, undefined, [72])).rejects.toMatchObject({ ids: [72], previousPhoneIds: [72] });
   mockIdentity.mockRejectedValueOnce(new Error('offline'));
-  await expect(m.approveTransfer('new-phone', undefined, [72], [72])).rejects.toThrow(/retry/);
+  await expect(m.approveTransfer(target, undefined, [72], [72])).rejects.toThrow(/retry/);
   expect(api.acknowledge).not.toHaveBeenCalled();
   mockInbox.mockResolvedValueOnce([old]).mockResolvedValue([]);
-  await m.approveTransfer('new-phone', undefined, [72], [72]);
+  await m.approveTransfer(target, undefined, [72], [72]);
   expect(api.acknowledge.mock.calls).toEqual([['fixture-auth', 72]]);
   expect(api.approveTransfer).toHaveBeenCalledTimes(1);
   expect(mockKeys.get('session_peer')).toBe('third');

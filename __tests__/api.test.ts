@@ -191,7 +191,7 @@ test('cancelTransfer bypasses local relay pause while transferChallenge and appr
 
   await expect(transferChallenge('token')).rejects.toMatchObject({ status: 403, code: 'ACCOUNT_INACTIVE' });
   await expect(approveTransfer('token', {
-    transferId: 't1', newIdentityKey: 'k1', signature: 's1',
+    transferId: 't1', newIdentityKey: 'k1', signature: 's1', ciphertext: 'c1', receiptHash: 'r1',
   })).rejects.toMatchObject({ status: 403, code: 'ACCOUNT_INACTIVE' });
   expect(fetch).not.toHaveBeenCalled();
 

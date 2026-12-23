@@ -229,6 +229,7 @@ function AppContent({
   const signupFeedback = useInviteResponseError();
   const clearSignupFeedback = signupFeedback.clear;
   const [pendingUsername, setPendingUsername] = useState<string>();
+  const [pendingMove, setPendingMove] = useState<Messenger.TransferApproval>();
   const [showActivation, setShowActivation] = useState(true);
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushPermission, setPushPermission] = useState<NotificationPermissionState>('undetermined');
@@ -443,7 +444,12 @@ function AppContent({
       try {
         await loadApiUrl();
         const pending = await Messenger.getPendingUsername();
+        const move = await Messenger.pendingPhoneMove();
         if (!active) return;
+        if (move) {
+          setPendingMove(move === 'receiving' ? undefined : move);
+          setCurrentView(move === 'receiving' ? 'transferReceive' : 'transferSend');
+        }
         setPendingUsername(pending);
         await refresh(() => active, true);
         if (active) setStartup('ready');
@@ -663,6 +669,7 @@ function AppContent({
   const onMoved = useCallback(() => {
     clearSignupFeedback();
     setDeliveryRequestCount(0);
+    setPendingMove(undefined);
     setAccount(null);
     setShowActivation(true);
     setContacts([]);
@@ -859,7 +866,8 @@ function AppContent({
     return present(
       <TransferSendView
         account={account}
-        onBack={() => setCurrentView('profile')}
+        pendingMove={pendingMove}
+        onBack={() => { setPendingMove(undefined); setCurrentView('profile'); }}
         onMoved={onMoved}
       />
     );
@@ -872,7 +880,7 @@ function AppContent({
         profile={profile}
         avatar={require('../../assets/profile.jpeg')}
         onBack={() => setCurrentView('chats')}
-        onMoveToNewPhone={() => setCurrentView('transferSend')}
+        onMoveToNewPhone={() => { setPendingMove(undefined); setCurrentView('transferSend'); }}
         safetyNumber={safetyNumber}
         onSave={async (changes) => {
           try {

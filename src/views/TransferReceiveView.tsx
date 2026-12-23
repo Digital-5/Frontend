@@ -30,6 +30,7 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
   const quietZone = Math.ceil(tileSize / 6);
   const [offer, setOffer] = useState<TransferOffer | null>(null);
   const [error, setError] = useState('');
+  const [restoring, setRestoring] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [prolongedWait, setProlongedWait] = useState(false);
   const [retryingPoll, setRetryingPoll] = useState(false);
@@ -91,7 +92,9 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
       }
       const execute = async () => {
         try {
-          const account = await Messenger.completeReceivingTransfer();
+          const account = await Messenger.completeReceivingTransfer(() => {
+            if (active && !settled.current) { setError(''); setRestoring(true); }
+          });
           if (!active || settled.current) return;
           if (account) {
             settled.current = true;
@@ -102,10 +105,18 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
           } else if (!cancelling.current) {
             setError('');
           }
-        } catch {
-          if (active && !cancelling.current && !settled.current) {
-            setError('Could not check for approval. Check your connection. D5 will keep trying.');
+        } catch (e) {
+          if (e instanceof Messenger.TransferRestoreError) {
+            clearInterval(timer);
+            clearTimeout(waitTimer);
           }
+          if (active && !cancelling.current && !settled.current) {
+            setError(e instanceof Messenger.TransferRestoreError
+              ? e.message
+              : 'Could not confirm the move. Check your connection. D5 will keep trying.');
+          }
+        } finally {
+          if (active) setRestoring(false);
         }
       };
       const run = execute();
@@ -131,18 +142,24 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
   }, [offer, onDone]);
 
   const cancel = () => {
-    if (cancelling.current || settled.current) return;
+    if (cancelling.current || settled.current || restoring) return;
     cancelling.current = true;
     setCancelState('pending');
     void Messenger.cancelReceivingTransfer().then(
-      () => {
+      (account) => {
         if (!mounted.current || settled.current) return;
         settled.current = true;
-        onBack();
+        if (account) onDone(account);
+        else onBack();
       },
-      () => {
+      (e: unknown) => {
         cancelling.current = false;
         if (!mounted.current || settled.current) return;
+        if (e instanceof Messenger.TransferRestoreError) {
+          setError(e.message);
+          setCancelState('idle');
+          return;
+        }
         setOffer(null);
         setError('');
         setCancelState('failed');
@@ -163,10 +180,11 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
   }, []);
 
   return (
-    <TransferScreen title="Move your account" onBack={cancel} disabled={isCancelling}>
+    <TransferScreen title="Move your account" onBack={cancel} disabled={isCancelling || restoring}>
       {!offer && !error && cancelState === 'idle' && <Progress text="Preparing your QR code…" />}
 
-      {offer && (
+      {restoring && <Progress text="Restoring your chats. Keep both phones open…" />}
+      {offer && !restoring && (
         <>
           <View style={styles.section}>
             <Step number={1} title="Scan with your old phone">
@@ -202,7 +220,7 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
           </View>
           <View style={styles.section}>
             <Step number={2} title="Compare the safety code">
-              Only approve if both codes match.
+              Keep the QR code private. Only approve if both safety codes match.
             </Step>
             <SafetyCode code={offer.safetyCode} />
           </View>
@@ -217,7 +235,7 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
         </Hero>
       )}
       <ActionRow>
-        <ActionButton variant="secondary" label="Cancel" busy={isCancelling} onPress={cancel} />
+        <ActionButton variant="secondary" label="Cancel" busy={isCancelling} disabled={restoring} onPress={cancel} />
         {!!error && (
           <ActionButton
             icon="refresh"

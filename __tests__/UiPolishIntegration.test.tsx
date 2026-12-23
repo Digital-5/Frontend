@@ -53,6 +53,7 @@ jest.mock('../src/service/Messenger', () => ({
   getPendingUsername: jest.fn(),
   retryRegistration: jest.fn(),
   refreshAccess: jest.fn(),
+  pendingPhoneMove: jest.fn(),
   claimInvite: jest.fn(),
   register: jest.fn(),
   SignupServerChanged: class extends Error {},
@@ -451,9 +452,13 @@ test('signupFeedback and push state are cleared across transfer onReceived and o
       jest.mocked(Messenger.getAccount).mockResolvedValue(movedAccount);
       return movedAccount;
     });
-    jest.mocked(Messenger.parseTransferQr).mockReturnValue('B' + 'B'.repeat(43));
+    jest.mocked(Messenger.parseTransferQr).mockReturnValue({ identityKey: 'B' + 'B'.repeat(43), secret: 'secret' });
     jest.mocked(Messenger.describeTransferKey).mockResolvedValue({ safetyCode: '11111 22222 33333 44444' });
-    jest.mocked(Messenger.approveTransfer).mockResolvedValue({ expiresAt: Date.now() + 60_000 });
+    jest.mocked(Messenger.approveTransfer).mockResolvedValue({
+      expiresAt: Date.now() + 60_000,
+      transferId: 'move',
+      receipt: 'proof',
+    });
     jest.mocked(Messenger.transferState).mockResolvedValue('moved');
     jest.mocked(Messenger.forgetMovedAccount).mockImplementationOnce(async () => {
       jest.mocked(Messenger.getAccount).mockResolvedValue(null);

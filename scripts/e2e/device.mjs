@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { hostAdapters, observeFetch } from './host.mjs';
 
 export function bootDevice(side, base, { dropResponse = false } = {}) {
-  assert(['sender', 'recipient'].includes(side));
+  assert(['sender', 'recipient', 'replacement'].includes(side));
   const worker = fork(new URL(import.meta.url), [side, base, String(dropResponse)], {
     serialization: 'advanced', stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
   });

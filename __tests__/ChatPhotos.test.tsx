@@ -28,7 +28,7 @@ jest.mock('../src/service/LocalStore', () => ({
 }));
 jest.mock('../src/service/Messenger', () => ({
   resumeAccountErasure: jest.fn(), getAccount: jest.fn(), getContacts: jest.fn(),
-  getPendingUsername: jest.fn(), retryRegistration: jest.fn(), refreshAccess: jest.fn(), claimInvite: jest.fn(),
+  getPendingUsername: jest.fn(), pendingPhoneMove: jest.fn(), retryRegistration: jest.fn(), refreshAccess: jest.fn(), claimInvite: jest.fn(),
   register: jest.fn(), SignupServerChanged: class extends Error {},
   getProfile: async () => ({ displayName: '', status: '' }), getOwnSafetyNumber: async () => '11111 22222',
   pollMessages: jest.fn(), replenishPreKeys: jest.fn(), markRead: async () => {}, subscribe: jest.fn(),

@@ -23,7 +23,7 @@ const onMoved = jest.fn();
 
 beforeEach(() => {
   jest.clearAllMocks();
-  jest.mocked(Messenger.parseTransferQr).mockReset().mockReturnValue('key');
+  jest.mocked(Messenger.parseTransferQr).mockReset().mockReturnValue({ identityKey: 'key', secret: 'secret' });
   jest.mocked(Messenger.describeTransferKey).mockReset().mockResolvedValue({ safetyCode: '12345' });
   jest.mocked(Messenger.approveTransfer).mockReset().mockRejectedValue(new Messenger.UnreadableEnvelopes([7, 13]));
   jest.mocked(Messenger.cancelTransfer).mockReset().mockResolvedValue(undefined);
@@ -40,7 +40,7 @@ describe('unreadable message review', () => {
   });
 
   test('after takeover only local cleanup can be retried, without approving the move again', async () => {
-    jest.mocked(Messenger.approveTransfer).mockResolvedValueOnce({ expiresAt: Date.now() + 60000 });
+    jest.mocked(Messenger.approveTransfer).mockResolvedValueOnce({ expiresAt: Date.now() + 60000, transferId: 'move', receipt: 'proof' });
     jest.mocked(Messenger.transferState).mockResolvedValueOnce('moved');
     jest.mocked(Messenger.forgetMovedAccount).mockRejectedValueOnce(new Error('storage unavailable')).mockResolvedValueOnce(undefined);
     await tap('Retry without discarding');
@@ -83,7 +83,7 @@ describe('unreadable message review', () => {
 describe('wrong QR recovery', () => {
   test('invalid QR shows Not a phone-move code with alert explanation and 1-tap Scan again', async () => {
     const onBack = jest.fn();
-    jest.mocked(Messenger.parseTransferQr).mockReturnValueOnce(null).mockReturnValueOnce('valid-key');
+    jest.mocked(Messenger.parseTransferQr).mockReturnValueOnce(null).mockReturnValueOnce({ identityKey: 'valid-key', secret: 'valid-secret' });
     render(<TransferSendView account={{ userId: 'fixture', username: 'fixture' }} onBack={onBack} onMoved={onMoved} />);
     await tap('Scan code on new phone');
     await act(async () => {
@@ -185,7 +185,11 @@ describe('waiting cancel guard and confirmation', () => {
   });
 
   const enterWaiting = async (expiresInMs = 60_000) => {
-    jest.mocked(Messenger.approveTransfer).mockResolvedValueOnce({ expiresAt: Date.now() + expiresInMs });
+    jest.mocked(Messenger.approveTransfer).mockResolvedValueOnce({
+      expiresAt: Date.now() + expiresInMs,
+      transferId: 'move',
+      receipt: 'proof',
+    });
     render(<TransferSendView account={{ userId: 'fixture', username: 'fixture' }} onBack={jest.fn()} onMoved={onMoved} />);
     await tap('Scan code on new phone');
     await act(async () => {
@@ -618,7 +622,11 @@ describe('responsive layout, accessibility, and reduced motion', () => {
   });
 
   test('announces expired phase with alert role and polite live region', async () => {
-    jest.mocked(Messenger.approveTransfer).mockResolvedValueOnce({ expiresAt: Date.now() + 60_000 });
+    jest.mocked(Messenger.approveTransfer).mockResolvedValueOnce({
+      expiresAt: Date.now() + 60_000,
+      transferId: 'move',
+      receipt: 'proof',
+    });
     jest.mocked(Messenger.transferState).mockResolvedValueOnce('expired');
 
     render(<TransferSendView account={{ userId: 'fixture', username: 'fixture' }} onBack={jest.fn()} onMoved={onMoved} />);

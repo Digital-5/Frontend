@@ -12,10 +12,11 @@ import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts, { LucidTypeScale } from '../theme/lucidFonts';
 import { errorText } from '../service/errorDetails';
 import * as Messenger from '../service/Messenger';
-import type { Account, TransferStep } from '../service/Messenger';
+import type { Account, TransferApproval, TransferStep, TransferTarget } from '../service/Messenger';
 
 type Props = {
   account: Account;
+  pendingMove?: TransferApproval;
   onBack: () => void;
   /** The new phone took over: this phone has forgotten the account. */
   onMoved: () => void;
@@ -26,10 +27,10 @@ type Phase =
   | { name: 'scan' }
   | { name: 'invalidCode' }
   | { name: 'cameraDenied'; canAskAgain: boolean }
-  | { name: 'confirm'; identityKey: string; safetyCode: string }
-  | { name: 'review'; identityKey: string; review: Messenger.UnreadableEnvelopes }
+  | { name: 'confirm'; target: TransferTarget; safetyCode: string }
+  | { name: 'review'; target: TransferTarget; review: Messenger.UnreadableEnvelopes }
   | { name: 'working'; step: TransferStep }
-  | { name: 'waiting'; expiresAt: number }
+  | { name: 'waiting'; approval: TransferApproval }
   | { name: 'cleaning' | 'cleanupFailed' }
   | { name: 'expired' }
   | { name: 'error'; message: string };
@@ -37,20 +38,22 @@ type Phase =
 const STEP_TEXT: Record<TransferStep, string> = {
   locking: 'Pausing your account…',
   fetching: 'Fetching your last messages…',
-  approving: 'Approving the new phone…',
+  encrypting: 'Encrypting chats for the new phone…',
+  approving: 'Sending encrypted chats…',
 };
 const POLL_MS = 3000;
 
 /** Old phone: approves moving this account to the phone that shows the QR code. */
-export default function TransferSendView({ account, onBack, onMoved }: Props) {
+export default function TransferSendView({ account, pendingMove, onBack, onMoved }: Props) {
   const colors = palettes[useTheme()];
   const styles = useStyles();
   const { height } = useWindowDimensions();
-  const [phase, setPhase] = useState<Phase>({ name: 'intro' });
+  const [phase, setPhase] = useState<Phase>(pendingMove ? { name: 'waiting', approval: pendingMove } : { name: 'intro' });
   const [permission, requestPermission] = useCameraPermissions();
   const [now, setNow] = useState(Date.now());
   const [cancelling, setCancelling] = useState(false);
   const [cancelNotice, setCancelNotice] = useState('');
+  const [waitingError, setWaitingError] = useState('');
   const [pollFailed, setPollFailed] = useState(false);
   const [checkingNow, setCheckingNow] = useState(false);
   const scanned = useRef(false);
@@ -92,6 +95,7 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
       setPollFailed(false);
       setCheckingNow(false);
       setCancelNotice('');
+      setWaitingError('');
       inFlightPollRef.current = null;
       checkWaitingRef.current = null;
       return;
@@ -103,7 +107,8 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
     setPollFailed(false);
     setCheckingNow(false);
     setCancelNotice('');
-    const expiresAt = phase.expiresAt;
+    setWaitingError('');
+    const approval = phase.approval;
     const check = async (manual = false, fresh = false) => {
       if (!active || cancellingRef.current) return;
       if (!fresh && inFlightPollRef.current) {
@@ -126,10 +131,11 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
       const execute = async () => {
         setNow(Date.now());
         try {
-          const state = await Messenger.transferState(expiresAt);
+          const state = await Messenger.transferState(approval);
           if (!active || seq !== latestPollSeq) return;
           setNow(Date.now());
           setPollFailed(false);
+          setWaitingError('');
           if (state === 'moved') setPhase({ name: 'cleaning' });
           else if (state === 'expired') setPhase({ name: 'expired' });
           else setCancelNotice(current => (current ? 'Could not cancel. Try again.' : current));
@@ -138,6 +144,7 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
           if (active && seq === latestPollSeq) {
             setNow(Date.now());
             setPollFailed(true);
+            setWaitingError('Could not confirm the move. Keeping your chats here and retrying.');
           }
         }
       };
@@ -234,35 +241,36 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
   const onScanned = async (data: string) => {
     if (scanned.current) return;
     const seq = scanSeq.current;
-    const identityKey = Messenger.parseTransferQr(data);
-    if (!identityKey) {
+    const target = Messenger.parseTransferQr(data);
+    if (!target) {
       scanned.current = true;
       setPhase({ name: 'invalidCode' });
       return;
     }
     scanned.current = true;
     try {
-      const { safetyCode } = await Messenger.describeTransferKey(identityKey);
+      const { safetyCode } = await Messenger.describeTransferKey(target);
       if (!mounted.current || scanSeq.current !== seq) return;
-      setPhase({ name: 'confirm', identityKey, safetyCode });
+      setPhase({ name: 'confirm', target, safetyCode });
     } catch (e) {
       if (!mounted.current || scanSeq.current !== seq) return;
       setPhase({ name: 'error', message: errorText(e) });
     }
   };
 
-  const approve = async (identityKey: string, review?: Messenger.UnreadableEnvelopes) => {
+  const approve = async (target: TransferTarget, review?: Messenger.UnreadableEnvelopes) => {
     if (approving.current) return;
     approving.current = true;
     setPhase({ name: 'working', step: 'locking' });
     try {
-      const { expiresAt } = await Messenger.approveTransfer(identityKey, (step) => setPhase({ name: 'working', step }),
+      const approval = await Messenger.approveTransfer(target, (step) => setPhase({ name: 'working', step }),
         review?.ids, review?.previousPhoneIds);
       setNow(Date.now());
-      setPhase({ name: 'waiting', expiresAt });
+      setWaitingError('');
+      setPhase({ name: 'waiting', approval });
     } catch (e) {
       setPhase(e instanceof Messenger.UnreadableEnvelopes
-        ? { name: 'review', identityKey, review: e }
+        ? { name: 'review', target, review: e }
         : { name: 'error', message: errorText(e) });
     } finally {
       approving.current = false;
@@ -290,7 +298,7 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
     if (failed) await checkWaitingRef.current?.(false, true);
   };
 
-  const remainingMs = phase.name === 'waiting' ? Math.max(0, phase.expiresAt - now) : 0;
+  const remainingMs = phase.name === 'waiting' ? Math.max(0, phase.approval.expiresAt - now) : 0;
   const secondsLeft = Math.ceil(remainingMs / 1000);
   const isExpired = phase.name === 'waiting' && remainingMs === 0;
   const expiredUnreachable = isExpired && pollFailed;
@@ -380,7 +388,7 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
           <SafetyCode code={phase.safetyCode} />
           <MoveNotice isOldPhone />
           <View style={styles.actions}>
-            <ActionButton icon="move-account" label="Codes match, move account" onPress={() => void approve(phase.identityKey)} />
+            <ActionButton icon="move-account" label="Codes match, move account" onPress={() => void approve(phase.target)} />
             <ActionButton variant="secondary" label="Cancel" onPress={returnToIntro} />
           </View>
         </>
@@ -404,17 +412,22 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
             )}
           </View>
           <View style={styles.actions}>
-            <ActionButton icon="refresh" label="Retry without discarding" onPress={() => void approve(phase.identityKey)} />
+            <ActionButton icon="refresh" label="Retry without discarding" onPress={() => void approve(phase.target)} />
             <ActionButton variant="secondary" label="Cancel move" onPress={returnToIntro} />
             <ActionButton variant="danger" label={`Discard ${phase.review.ids.length === 1 ? 'this message' : `these ${phase.review.ids.length} messages`} and continue`}
-              onPress={() => void approve(phase.identityKey, phase.review)} />
+              onPress={() => void approve(phase.target, phase.review)} />
           </View>
         </>
       )}
 
       {phase.name === 'waiting' && (
         <>
-          {!expiredUnreachable && <Progress text="Approved. Finishing on your new phone…" />}
+          {!expiredUnreachable && <Progress text="Waiting for confirmation from your new phone…" />}
+          {!!waitingError && !expiredUnreachable && !cancelNotice && (
+            <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.waitingAlert}>
+              {waitingError}
+            </Text>
+          )}
           <Text style={styles.body}>
             Keep D5 open on both phones. This phone signs out automatically when the move finishes.
           </Text>
@@ -575,10 +588,11 @@ export function MoveNotice({ isOldPhone = false }: { isOldPhone?: boolean }) {
         <Icon name={isOldPhone ? 'warning' : 'info'} size={20} color={isOldPhone ? colors.errorText : colors.primary} />
       </View>
       <Text style={styles.noticeText}>
-        <Text style={styles.emphasis}>Chat history does not move.</Text>{' '}
+        <Text style={styles.emphasis}>Chats move encrypted.</Text>{' '}
+        Includes contacts, texts and locally saved delivered photos, up to 8 MiB. Pending photos and verification checkmarks do not move.{' '}
         {isOldPhone
-          ? 'After the move, D5 signs you out and deletes chats, contacts and keys from this phone.'
-          : 'D5 deletes chats, contacts and keys from your old phone.'}
+          ? 'After confirmation, D5 signs you out and deletes chats, contacts and keys from this phone.'
+          : 'Keep this code private. D5 removes the account from your old phone after confirmation.'}
       </Text>
     </View>
   );
