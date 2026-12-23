@@ -801,7 +801,7 @@ test('Android hardware Back inside AppShell on TransferReceiveView routes throug
 
 test('GRACE user who continued to ChatOverview sees Offline · Retry on transient offline error and recovers cleanly without relay deadlock', async () => {
   const grace: AccountAccess = {
-    status: 1,
+    status: 0,
     mode: 'GRACE',
     canUseApp: true,
     canInvite: false,

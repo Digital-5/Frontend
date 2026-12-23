@@ -22,8 +22,13 @@ export const errorSummary = (details: string): string =>
 export default function ErrorDetails({ details, source = 'app', label, onError }: Props) {
   const styles = useStyles();
   const colors = palettes[useTheme()];
-  const [expandedFor, setExpandedFor] = useState<string | null>(null);
-  const expanded = expandedFor === details;
+  const [expandedState, setExpandedState] = useState(false);
+  const [prevDetails, setPrevDetails] = useState(details);
+  if (prevDetails !== details) {
+    setPrevDetails(details);
+    setExpandedState(false);
+  }
+  const expanded = prevDetails === details && expandedState;
   const summary = errorSummary(details);
   const canExpand = details.trim() !== summary.trim();
   const cardLabel = label ?? defaultLabels[source];
@@ -65,7 +70,7 @@ export default function ErrorDetails({ details, source = 'app', label, onError }
           accessibilityLabel={`${expanded ? 'Collapse' : 'Expand'} ${cardLabel}`}
           accessibilityState={{ expanded }}
           aria-expanded={expanded}
-          onPress={() => setExpandedFor((current) => (current === details ? null : details))}
+          onPress={() => setExpandedState((value) => !value)}
           style={styles.toggle}
         >
           <Ionicons

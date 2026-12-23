@@ -327,3 +327,24 @@ test('keeps status text accessibilityLiveRegion="polite" mounted continuously ac
   expect(screen.getByText('This request is no longer current. Check your inbox again before accepting.')).toBe(statusNode);
   expect(statusNode.props.accessibilityLiveRegion).toBe('polite');
 });
+
+test('stacks decision buttons on 360-412px phones so symmetric 30px padding never squeezes Accept/Decline/Block mid-word', async () => {
+  const actions = {
+    onReadProtection: jest.fn(async () => false),
+    onReadRequests: jest.fn(async () => [request]),
+    onEnableProtection: jest.fn(async () => {}),
+    onAccept: jest.fn(async () => {}),
+    onDecline: jest.fn(async () => {}),
+    onBlock: jest.fn(async () => {}),
+  };
+  const view = render(<InboxProtection actions={actions} />);
+  await screen.findByText('Inbox protection is off');
+
+  // 412px phone inside SettingsView (72px horizontal padding) -> 340px contentWidth: must stack.
+  fireEvent(view.UNSAFE_root.children[0] as any, 'layout', { nativeEvent: { layout: { width: 340, height: 200 } } });
+  expect(flatStyle(screen.getByLabelText('Decline request from reader').props.style).flexBasis).toBe('100%');
+
+  // Wider layout (>= 364px contentWidth at fontScale 1) has >= 56px text width per button: stays horizontal.
+  fireEvent(view.UNSAFE_root.children[0] as any, 'layout', { nativeEvent: { layout: { width: 380, height: 200 } } });
+  expect(flatStyle(screen.getByLabelText('Decline request from reader').props.style).flexBasis).toBe(116);
+});

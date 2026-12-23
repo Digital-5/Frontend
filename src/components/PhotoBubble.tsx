@@ -18,41 +18,47 @@ type PhotoBubbleProps = {
 
 type PhotoLoadState =
   | { status: 'loading' }
-  | { status: 'loaded'; base64: string }
-  | { status: 'missing' };
+  | { status: 'loaded'; key: string; base64: string }
+  | { status: 'missing'; key: string; state: string | undefined };
 
 export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPress, verboseStatus = false }: PhotoBubbleProps) {
   const { id, isSent } = message;
   const state = message.photo?.state;
+  const itemKey = `${peer}:${id}`;
   const styles = useStyles();
   const textStyle = isSent ? styles.sentText : styles.receivedText;
   const [photoState, setPhotoState] = useState<PhotoLoadState>({ status: 'loading' });
-  const rawBase64 = photoState.status === 'loaded' ? photoState.base64 : null;
+  // Derive load status synchronously during render so waiting -> delivered or item reuse
+  // never commits an intermediate "Photo unavailable" frame before useEffect runs.
+  const effectiveLoadStatus = photoState.status === 'loaded' && photoState.key === itemKey
+    ? 'loaded'
+    : photoState.status === 'missing' && photoState.key === itemKey && photoState.state === state
+      ? 'missing'
+      : 'loading';
+  const rawBase64 = effectiveLoadStatus === 'loaded' && photoState.status === 'loaded' ? photoState.base64 : null;
   const uri = rawBase64 ? `data:image/jpeg;base64,${rawBase64}` : null;
   const [isRetrying, setIsRetrying] = useState(false);
   const retryingRef = useRef(false);
   const mounted = useRef(false);
-  const loadedForRef = useRef(`${peer}:${id}:${state ?? ''}`);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
   useEffect(() => {
     let active = true;
-    const itemKey = `${peer}:${id}`;
-    const stateKey = `${itemKey}:${state ?? ''}`;
-    if (loadedForRef.current !== stateKey) {
-      const sameItem = loadedForRef.current.startsWith(`${itemKey}:`);
-      loadedForRef.current = stateKey;
-      setPhotoState(current => (!sameItem || current.status === 'missing' ? { status: 'loading' } : current));
-    }
     onLoad(peer, id).then(data => {
-      if (active) setPhotoState(data ? { status: 'loaded', base64: data } : { status: 'missing' });
+      if (active) {
+        setPhotoState(
+          data
+            ? { status: 'loaded', key: itemKey, base64: data }
+            : { status: 'missing', key: itemKey, state },
+        );
+      }
     }).catch(() => {
-      if (active) setPhotoState({ status: 'missing' });
+      if (active) setPhotoState({ status: 'missing', key: itemKey, state });
     });
     return () => { active = false; };
-  }, [id, peer, state, onLoad]);
+  }, [id, itemKey, peer, state, onLoad]);
 
   const effectiveMessage: ChatMessage = isRetrying && message.photo
     ? { ...message, photo: { ...message.photo, state: 'uploading' } }
@@ -90,7 +96,7 @@ export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPres
     }
   };
   // Without an image there is nothing else to see, so say why (only after load resolves missing).
-  const placeholder = photoState.status === 'loading'
+  const placeholder = effectiveLoadStatus === 'loading'
     ? (!isSent && effectiveState === 'waiting' ? 'Waiting for photo' : 'Photo')
     : isSent
       ? (effectiveState === 'delivered' ? 'Photo unavailable' : 'Photo')
@@ -117,12 +123,12 @@ export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPres
           style={styles.image}
           source={{ uri }}
           resizeMode="contain"
-          onError={() => setPhotoState({ status: 'missing' })}
+          onError={() => setPhotoState({ status: 'missing', key: itemKey, state })}
         />
       ) : (
         <Text
           style={textStyle}
-          accessibilityLiveRegion={photoState.status === 'missing' ? 'polite' : undefined}
+          accessibilityLiveRegion={effectiveLoadStatus === 'missing' && placeholder === 'Photo unavailable' ? 'polite' : undefined}
         >
           {placeholder}
         </Text>

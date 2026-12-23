@@ -36,6 +36,7 @@ export function useReducedMotion(): boolean {
     };
     listeners.add(onChange);
     startObserving();
+    setReducedMotion(cachedReducedMotion);
     const requestGen = generation;
     void AccessibilityInfo?.isReduceMotionEnabled?.()
       ?.then((enabled) => {

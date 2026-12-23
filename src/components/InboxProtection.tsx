@@ -18,7 +18,9 @@ type State = 'initial' | 'unknown' | 'unsupported' | 'stale' | { protectedInbox:
 type Operation = 'refresh' | 'enable' | `${'accept' | 'decline' | 'block'}:${string}`;
 
 const ACTION_GAP = 8;
-const ACTION_BASIS = 90;
+const DECISION_PADDING_X = 60;
+const ACTION_TEXT_BASIS = 56;
+const ACTION_BASIS = DECISION_PADDING_X + ACTION_TEXT_BASIS;
 
 export default function InboxProtection({ actions, disabled = false }: { actions: InboxActions; disabled?: boolean }) {
   const styles = useStyles();
@@ -28,7 +30,8 @@ export default function InboxProtection({ actions, disabled = false }: { actions
   const onLayout = useCallback(({ nativeEvent }: LayoutChangeEvent) => {
     setContentWidth(nativeEvent.layout.width);
   }, []);
-  const stackActions = contentWidth > 0 && contentWidth < 3 * ACTION_BASIS * Math.max(1, fontScale) + 2 * ACTION_GAP;
+  const decisionBasis = DECISION_PADDING_X + ACTION_TEXT_BASIS * Math.max(1, fontScale);
+  const stackActions = contentWidth > 0 && contentWidth < 3 * decisionBasis + 2 * ACTION_GAP;
   const [state, setState] = useState<State>('initial');
   const [pending, setPending] = useState<Operation | null>(null);
   const active = useRef<symbol | null>(null);

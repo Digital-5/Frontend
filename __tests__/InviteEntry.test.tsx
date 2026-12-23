@@ -575,6 +575,37 @@ describe('Account access claim feedback', () => {
     expect(requireRelayAccess).toThrow();
   });
 
+  test('claim superseding an in-flight GRACE refresh transitions stranded local=connecting to local=offline on failure', async () => {
+    let resolvePendingRefresh!: (access: AccountAccess) => void;
+    jest.mocked(Messenger.refreshAccess)
+      .mockResolvedValueOnce(grace)
+      .mockReturnValueOnce(new Promise<AccountAccess>(resolve => { resolvePendingRefresh = resolve; }));
+    jest.mocked(Messenger.claimInvite)
+      .mockRejectedValueOnce(new ApiError(400, 'invalid', { code: 'INVITE_INVALID' }));
+
+    const { result } = renderHook(() => useAccountAccess('user-1', stableOnError));
+    await act(async () => {});
+    expect(result.current.access).toEqual(grace);
+
+    // Explicit refresh puts GRACE into local='connecting' with relayPaused=true.
+    let pendingRefresh!: Promise<void>;
+    act(() => { pendingRefresh = result.current.refresh(); });
+    expect(result.current.local).toBe('connecting');
+
+    // User submits an invite code while refresh is still in flight; claim rejects with INVITE_INVALID.
+    await act(async () => { await result.current.claim(inviteCode); });
+    expect(result.current.access).toEqual(grace);
+    expect(result.current.local).toBe('offline');
+    expect(result.current.claimError).toBe('This code is invalid or has expired. Ask for a new one.');
+
+    // Late settlement of the superseded refresh must remain ignored.
+    await act(async () => {
+      resolvePendingRefresh(grace);
+      await pendingRefresh;
+    });
+    expect(result.current.local).toBe('offline');
+  });
+
   test('onAccountInactive while claimInvite is in flight does not drop the claim error or success result', async () => {
     let rejectFirstClaim!: (error: unknown) => void;
     let resolveSecondClaim!: (access: AccountAccess) => void;

@@ -181,6 +181,9 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
         pause(false, 'denied');
       } else if (isClaim) {
         reportClaimError?.(error);
+        setDecision(previous => previous?.userId === userId && previous.local === 'connecting'
+          ? { userId, access: previous.access, local: 'offline', failure: 'unreachable' }
+          : previous);
       } else {
         pause(unavailable(error), 'unreachable');
         if (reset && decisionRef.current?.userId === userId && decisionRef.current.access?.canClaimInvite) {

@@ -734,7 +734,7 @@ describe('PhotoViewerModal', () => {
     expect(Alert.alert).not.toHaveBeenCalled();
   });
 
-  test('received PhotoBubble transitioning waiting -> delivered does not flash Photo unavailable while reloading', async () => {
+  test('received PhotoBubble transitioning waiting -> delivered never commits an intermediate Photo unavailable frame while reloading', async () => {
     let resolveReload!: (value: string | null) => void;
     const onLoad = jest.fn()
       .mockResolvedValueOnce(null)
@@ -751,12 +751,31 @@ describe('PhotoViewerModal', () => {
       photo: { ...waitingMsg.photo!, state: 'delivered' },
     };
 
-    const { rerender } = render(
-      <PhotoBubble peer="peer-1" message={waitingMsg} onLoad={onLoad} onRetry={jest.fn()} />,
-    );
+    let canObserve = false;
+    const committedPlaceholders: Array<{ text: string; live: unknown }> = [];
+    const React = require('react');
+    const Observer = ({ msg }: { msg: ChatMessage }) => {
+      React.useLayoutEffect(() => {
+        if (!canObserve) return;
+        const node = screen.queryByText(/Photo unavailable|Waiting for photo|^Photo$/);
+        if (node) {
+          committedPlaceholders.push({
+            text: String(node.props.children),
+            live: node.props.accessibilityLiveRegion,
+          });
+        }
+      });
+      return <PhotoBubble peer="peer-1" message={msg} onLoad={onLoad} onRetry={jest.fn()} />;
+    };
+
+    const { rerender } = render(<Observer msg={waitingMsg} />);
     expect(await screen.findByText('Waiting for photo')).toBeTruthy();
 
-    rerender(<PhotoBubble peer="peer-1" message={deliveredMsg} onLoad={onLoad} onRetry={jest.fn()} />);
+    canObserve = true;
+    committedPlaceholders.length = 0;
+    rerender(<Observer msg={deliveredMsg} />);
+    expect(committedPlaceholders.length).toBeGreaterThanOrEqual(1);
+    expect(committedPlaceholders.some((c) => c.text === 'Photo unavailable')).toBe(false);
     expect(screen.queryByText('Photo unavailable')).toBeNull();
     expect(screen.getByText('Photo').props.accessibilityLiveRegion).toBeUndefined();
 
