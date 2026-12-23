@@ -6,7 +6,7 @@ import { pickChatPhoto, PhotoAccessError } from '../src/views/photoPicker';
 import { Alert, AppState, Platform, type AppStateStatus } from 'react-native';
 import * as Expo from 'expo';
 import * as SecureStore from 'expo-secure-store';
-import { accountInactive, ApiError, setRelayAccess, type AccountAccess } from '../src/service/api';
+import { accountInactive, ApiError, requireRelayAccess, setRelayAccess, type AccountAccess } from '../src/service/api';
 import { loadThemePreference } from '../src/service/config';
 import { palettes } from '../src/theme/lucidColors';
 import { formatMessageTime } from '../src/views/messageMeta';
@@ -20,10 +20,16 @@ jest.mock('../src/views/ChatOverview', () => ({ __esModule: true, default: ({ ch
   require('react').createElement('Text', { onPress: () => onChatPress(chats[0]) }, 'Open chat') }));
 jest.mock('../src/views/SettingsView', () => () => null);
 jest.mock('../src/service/config', () => ({ loadApiUrl: async () => {}, loadThemePreference: jest.fn(), POLL_INTERVAL_MS: 60000 }));
+let mockRestricted = false;
+jest.mock('../src/service/LocalStore', () => ({
+  read: async () => mockRestricted,
+  peek: () => mockRestricted,
+  write: async (_key: string, value: boolean) => { mockRestricted = value; },
+}));
 jest.mock('../src/service/Messenger', () => ({
   resumeAccountErasure: jest.fn(), getAccount: jest.fn(), getContacts: jest.fn(),
   getPendingUsername: jest.fn(), retryRegistration: jest.fn(), refreshAccess: jest.fn(), claimInvite: jest.fn(),
-  SignupServerChanged: class extends Error {},
+  register: jest.fn(), SignupServerChanged: class extends Error {},
   getProfile: async () => ({ displayName: '', status: '' }), getOwnSafetyNumber: async () => '11111 22222',
   pollMessages: jest.fn(), replenishPreKeys: jest.fn(), markRead: async () => {}, subscribe: jest.fn(),
   getMessages: jest.fn(), sendPhoto: jest.fn(), getPhotoData: jest.fn(), retryMessage: jest.fn(), sendText: jest.fn(),
@@ -40,6 +46,7 @@ async function openChat() {
 }
 beforeEach(() => {
   jest.resetAllMocks();
+  mockRestricted = false;
   jest.mocked(loadThemePreference).mockResolvedValue('dark');
   jest.mocked(Messenger.resumeAccountErasure).mockResolvedValue(undefined);
   jest.mocked(Messenger.getAccount).mockResolvedValue({ userId: 'me', username: 'self' });
@@ -51,6 +58,7 @@ beforeEach(() => {
   jest.mocked(Messenger.getMessages).mockResolvedValue([]);
 });
 afterEach(() => {
+  jest.useRealTimers();
   setRelayAccess(true);
   jest.restoreAllMocks();
 });
@@ -82,7 +90,7 @@ test('a pending signup can retry after a restart and must pass access before pol
   jest.mocked(Messenger.getAccount).mockResolvedValueOnce(null);
   jest.mocked(Messenger.getPendingUsername).mockResolvedValueOnce('reader');
   jest.mocked(Messenger.retryRegistration).mockResolvedValueOnce({ userId: 'self', username: 'reader' });
-  jest.mocked(Messenger.refreshAccess).mockRejectedValueOnce(new Error('offline'));
+  jest.mocked(Messenger.refreshAccess).mockRejectedValueOnce(new ApiError(0, 'offline'));
   render(<AppShell />);
   await tap(await screen.findByText('Retry signup'));
   expect(Messenger.retryRegistration).toHaveBeenCalledTimes(1);
@@ -92,6 +100,77 @@ test('a pending signup can retry after a restart and must pass access before pol
   await tap(screen.getByText('Check again'));
   expect(screen.getByText('Open chat')).toBeTruthy();
   expect(Messenger.pollMessages).toHaveBeenCalledTimes(1);
+});
+
+test.each(['Username', 'Invite code'])('editing the signup %s dismisses the previous rejection', async (field) => {
+  jest.mocked(Messenger.getAccount).mockResolvedValue(null);
+  jest.mocked(Messenger.register).mockRejectedValue(new ApiError(409, 'conflict'));
+  const taken = 'That username is taken. Choose another one.';
+  render(<AppShell />);
+  fireEvent.changeText(await screen.findByLabelText('Username'), 'reader');
+  fireEvent.changeText(screen.getByLabelText('Invite code'), 'A'.repeat(43));
+  await tap(screen.getByText('Create account'));
+  expect(screen.getByText(taken)).toBeVisible();
+  fireEvent.changeText(screen.getByLabelText(field), field === 'Username' ? 'writer' : 'B'.repeat(43));
+  expect(screen.queryByText(taken)).toBeNull();
+  await tap(screen.getByText('Create account'));
+  expect(screen.getByText(taken)).toBeVisible();
+});
+
+test('activation replaces a stale invite rejection but keeps an offline error on edit', async () => {
+  jest.mocked(Messenger.refreshAccess).mockResolvedValue({ ...suspended, status: 0, canClaimInvite: true });
+  const first = 'A'.repeat(43);
+  const second = 'B'.repeat(43);
+  const invalid = 'This code is invalid or has expired. Ask for a new one.';
+  const offline = 'Could not confirm account access. Check your connection and try again.';
+  jest.mocked(Messenger.claimInvite)
+    .mockRejectedValueOnce(new ApiError(400, 'invalid', { code: 'INVITE_INVALID' }))
+    .mockRejectedValueOnce(new ApiError(0, 'offline'));
+  render(<AppShell />);
+  fireEvent.changeText(await screen.findByLabelText('Invite code'), first);
+  await tap(screen.getByText('Activate account'));
+  expect(screen.getByText(invalid)).toBeVisible();
+  const getStringAsync = jest.fn<Promise<string>, []>().mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+  Object.assign(jest.requireMock('expo-clipboard'), { getStringAsync });
+  await tap(screen.getByText('Paste'));
+  expect(screen.getByText(invalid)).toBeVisible();
+  await tap(screen.getByText('Paste'));
+  expect(screen.queryByText(invalid)).toBeNull();
+  fireEvent.changeText(screen.getByLabelText('Invite code'), first);
+  expect(screen.queryByText(invalid)).toBeNull();
+  await tap(screen.getByText('Activate account'));
+  expect(screen.getByText(offline)).toBeVisible();
+  fireEvent.changeText(screen.getByLabelText('Invite code'), second);
+  expect(screen.getByText(offline)).toBeVisible();
+});
+
+test('a queued input edit prevents a late activation rejection from appearing', async () => {
+  jest.mocked(Messenger.refreshAccess).mockResolvedValue({ ...suspended, status: 0, canClaimInvite: true });
+  let reject!: (error: ApiError) => void;
+  jest.mocked(Messenger.claimInvite).mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+  render(<AppShell />);
+  const input = await screen.findByLabelText('Invite code');
+  fireEvent.changeText(input, 'A'.repeat(43));
+  const edit = screen.getByLabelText('Invite code').props.onChangeText;
+  await tap(screen.getByText('Activate account'));
+  // Simulate a native edit already queued when submission disabled the field.
+  act(() => edit('B'.repeat(43)));
+  await act(async () => reject(new ApiError(400, 'invalid', { code: 'INVITE_INVALID' })));
+  expect(screen.getByLabelText('Invite code')).toHaveDisplayValue('B'.repeat(43));
+  expect(screen.queryByText('This code is invalid or has expired. Ask for a new one.')).toBeNull();
+});
+
+test('activation submits the latest queued edit even before the field rerenders', async () => {
+  jest.mocked(Messenger.refreshAccess).mockResolvedValue({ ...suspended, status: 0, canClaimInvite: true });
+  jest.mocked(Messenger.claimInvite).mockResolvedValue(verified);
+  render(<AppShell />);
+  fireEvent.changeText(await screen.findByLabelText('Invite code'), 'A'.repeat(43));
+  act(() => {
+    fireEvent.changeText(screen.getByLabelText('Invite code'), 'B'.repeat(43));
+    fireEvent.press(screen.getByText('Activate account'));
+  });
+  await screen.findByText('Open chat');
+  expect(Messenger.claimInvite).toHaveBeenCalledWith('B'.repeat(43));
 });
 
 test('grace can be dismissed, but expiry requires activating the same account before polling resumes', async () => {
@@ -143,6 +222,52 @@ test('a denial supersedes an older foreground check and suspension does not eras
   await tap(screen.getByText('Check again'));
   expect(screen.getByText('Open chat')).toBeTruthy();
   expect(Messenger.replenishPreKeys).toHaveBeenCalledTimes(2);
+});
+
+test.each([
+  ['suspension', suspended],
+  ['deletion', { ...suspended, status: 2 } as AccountAccess],
+  ['unauthorized', new ApiError(401, 'unauthorized')],
+  ['forbidden', new ApiError(403, 'forbidden')],
+] as const)('a known %s cannot be bypassed by losing connection or restarting', async (_, decision) => {
+  const foreground = foregroundEvent();
+  const access = jest.mocked(Messenger.refreshAccess);
+  if (decision instanceof ApiError) access.mockRejectedValueOnce(decision);
+  else access.mockResolvedValueOnce(decision);
+  access.mockRejectedValueOnce(new ApiError(0, 'offline')).mockRejectedValueOnce(new ApiError(0, 'offline'));
+  render(<AppShell />);
+  await screen.findByText('Check again');
+  await foreground();
+  expect(screen.queryByText('Open chat')).toBeNull();
+  screen.unmount();
+  render(<AppShell />);
+  await screen.findByText('Check again');
+  expect(screen.queryByText('Open chat')).toBeNull();
+  expect(Messenger.pollMessages).not.toHaveBeenCalled();
+  expect(requireRelayAccess).toThrow();
+  await tap(screen.getByText('Check again'));
+  expect(screen.getByText('Open chat')).toBeTruthy();
+  expect(requireRelayAccess).not.toThrow();
+});
+
+test('a relay denial immediately closes local history even if the follow-up check times out', async () => {
+  await openChat();
+  jest.mocked(Messenger.refreshAccess).mockRejectedValueOnce(new ApiError(0, 'timeout'));
+  await act(async () => { accountInactive(); });
+  expect(screen.getByText('Could not check access')).toBeTruthy();
+  expect(screen.queryByText('Back')).toBeNull();
+  expect(requireRelayAccess).toThrow();
+});
+
+test('a failed poll pauses the relay; retry must recheck access before polling again', async () => {
+  jest.mocked(Messenger.pollMessages).mockRejectedValueOnce(new ApiError(0, 'offline'));
+  jest.mocked(Messenger.refreshAccess).mockResolvedValueOnce(verified).mockResolvedValueOnce(suspended);
+  await openChat();
+  expect(requireRelayAccess).toThrow();
+  await tap(screen.getByText('Offline · Retry'));
+  expect(screen.getByText('Account suspended')).toBeTruthy();
+  expect(Messenger.pollMessages).toHaveBeenCalledTimes(1);
+  expect(requireRelayAccess).toThrow();
 });
 
 test('startup does not read chats or poll while account cleanup is incomplete', async () => {
@@ -219,6 +344,57 @@ const message = (state: State, isSent = true): Messenger.ChatMessage => ({
 const time = formatMessageTime(1);
 const icon = (name: string) => screen.UNSAFE_queryAllByProps({ name }).length > 0;
 const oldLabels = ['Uploading', 'Queued', 'Delivered', 'Not sent', 'Delivery unconfirmed', 'Transfer stopped'];
+
+test('cold start opens local text and photos before access resolves; a timeout keeps the draft until reconnect', async () => {
+  let timeout!: (error: Error) => void;
+  jest.mocked(Messenger.refreshAccess).mockReturnValueOnce(new Promise((_resolve, reject) => { timeout = reject; }));
+  jest.mocked(Messenger.getMessages).mockResolvedValue([
+    message('delivered', false), { id: 'local', isSent: false, timestamp: 1, text: 'Saved text' },
+  ]);
+  jest.mocked(Messenger.getPhotoData).mockResolvedValue('/9j/');
+  await openChat();
+  expect(screen.getByText('Connecting…')).toBeTruthy();
+  expect(screen.getByText('Saved text')).toBeTruthy();
+  expect(screen.getByLabelText('Received photo').props.source.uri).toBe('data:image/jpeg;base64,/9j/');
+  fireEvent.changeText(screen.getByPlaceholderText('Type a message...'), 'draft');
+  await act(async () => timeout(new ApiError(0, 'timeout')));
+  expect(screen.getByText('Saved text')).toBeTruthy();
+  expect(screen.getByLabelText('Received photo')).toBeTruthy();
+  await tap(screen.getByLabelText('Send message'));
+  await tap(choose());
+  expect(Messenger.sendText).not.toHaveBeenCalled();
+  expect(pickChatPhoto).not.toHaveBeenCalled();
+  expect(Messenger.pollMessages).not.toHaveBeenCalled();
+  expect(Messenger.replenishPreKeys).not.toHaveBeenCalled();
+  expect(requireRelayAccess).toThrow();
+  await tap(screen.getByText('Offline · Retry'));
+  expect(screen.getByDisplayValue('draft')).toBeTruthy();
+  expect(Messenger.pollMessages).toHaveBeenCalledTimes(1);
+  expect(Messenger.replenishPreKeys).toHaveBeenCalledTimes(1);
+  expect(requireRelayAccess).not.toThrow();
+  jest.mocked(Messenger.sendText).mockResolvedValue(undefined);
+  await tap(screen.getByLabelText('Send message'));
+  expect(Messenger.sendText).toHaveBeenCalledWith('peer', 'draft', undefined);
+});
+
+test('foreground outage preserves the open chat, local updates and draft through automatic recovery', async () => {
+  jest.useFakeTimers();
+  const foreground = foregroundEvent();
+  await openChat();
+  fireEvent.changeText(screen.getByPlaceholderText('Type a message...'), 'unfinished');
+  jest.mocked(Messenger.refreshAccess).mockRejectedValueOnce(new ApiError(503, 'unavailable'));
+  await foreground();
+  expect(screen.getByText('Offline · Retry')).toBeTruthy();
+  expect(requireRelayAccess).toThrow();
+  jest.mocked(Messenger.getMessages).mockResolvedValue([{ id: 'local', isSent: false, timestamp: 1, text: 'Saved' }]);
+  await act(async () => notify());
+  expect(screen.getByText('Saved')).toBeTruthy();
+  await act(async () => { jest.advanceTimersByTime(15000); });
+  expect(screen.queryByText('Offline · Retry')).toBeNull();
+  expect(screen.getByDisplayValue('unfinished')).toBeTruthy();
+  expect(Messenger.pollMessages).toHaveBeenCalledTimes(2);
+  expect(requireRelayAccess).not.toThrow();
+});
 
 test.each(['light', 'dark'] as const)('photo bubbles use the chat bubble colors in %s mode', async mode => {
   jest.mocked(loadThemePreference).mockResolvedValue(mode);

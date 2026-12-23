@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import { Alert } from 'react-native';
+import { Alert, StyleSheet } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import ChatView from '../src/views/ChatView';
 import ChatOverview, { type Chat } from '../src/views/ChatOverview';
@@ -228,7 +228,117 @@ describe('ChatView message actions', () => {
   });
 });
 
+describe('ChatOverview search', () => {
+  const renderSearch = () => render(
+    <ChatOverview
+      chats={[sampleChat, { ...sampleChat, uuid: 'peer-2', name: 'Bob', username: 'robert' }]}
+      isAddingChat={false}
+      onAddingChatChange={jest.fn()}
+      onAddChat={jest.fn()}
+      onOpenSettings={jest.fn()}
+      onOpenProfile={jest.fn()}
+    />,
+  );
+
+  it('filters by name or username and restores the list when the query is cleared', async () => {
+    renderSearch();
+    const search = screen.getByLabelText('Search chats');
+    const clear = () => screen.queryByRole('button', { name: 'Clear search' });
+    expect(clear()).toBeNull();
+
+    fireEvent.changeText(search, ' ALICE ');
+    expect(screen.getByText('Alice')).toBeVisible();
+    expect(screen.queryByText('Bob')).toBeNull();
+
+    fireEvent.changeText(search, 'OBERT');
+    expect(screen.getByText('Bob')).toBeVisible();
+    expect(screen.queryByText('Alice')).toBeNull();
+
+    fireEvent.changeText(search, 'missing');
+    expect(screen.getByText('No matching chats')).toBeVisible();
+    await tap(screen.getByRole('button', { name: 'Clear search' }));
+    expect(search).toHaveDisplayValue('');
+    expect(clear()).toBeNull();
+    expect(screen.getByText('Alice')).toBeVisible();
+    expect(screen.getByText('Bob')).toBeVisible();
+  });
+
+  it('keeps full touch targets and gives the input more room at 320 dp with 2× text', () => {
+    const native = jest.requireMock<typeof import('react-native')>('react-native');
+    const dimensions = jest.spyOn(native, 'useWindowDimensions');
+    try {
+      dimensions.mockReturnValue({ width: 320, height: 640, scale: 2, fontScale: 2 });
+      renderSearch();
+      const search = screen.getByPlaceholderText('Search chats');
+      const inputStyle = StyleSheet.flatten(search.props.style);
+      expect(inputStyle).toMatchObject({ minHeight: 48, flex: 1, minWidth: 0 });
+      expect(inputStyle.height).toBeUndefined();
+      expect(search).toHaveProp('allowFontScaling', true);
+      expect(screen.UNSAFE_queryAllByProps({ name: 'search' })).toHaveLength(0);
+
+      fireEvent.changeText(search, 'robert');
+      const clear = screen.getByRole('button', { name: 'Clear search' });
+      expect(clear).toHaveStyle({ minHeight: 48, width: 48, flexShrink: 0 });
+      expect(screen.getByText('Bob')).toBeVisible();
+    } finally {
+      dimensions.mockRestore();
+    }
+  });
+});
+
 describe('ChatOverview chat management', () => {
+  it('opens options for the selected chat without opening the conversation', async () => {
+    const bob = { ...sampleChat, uuid: 'peer-2', name: 'Bob', username: 'robert' };
+    const onChatPress = jest.fn();
+    render(
+      <ChatOverview
+        chats={[sampleChat, bob]}
+        isAddingChat={false}
+        onAddingChatChange={jest.fn()}
+        onAddChat={jest.fn()}
+        onOpenSettings={jest.fn()}
+        onOpenProfile={jest.fn()}
+        onChatPress={onChatPress}
+      />,
+    );
+
+    const options = screen.getByRole('button', { name: 'Chat options for Bob' });
+    expect(options).toHaveStyle({ width: 48, minHeight: 48 });
+    await tap(options);
+    expect(screen.getAllByText('Bob')).toHaveLength(2);
+    expect(screen.getByText('Delete chat')).toBeVisible();
+    expect(onChatPress).not.toHaveBeenCalled();
+
+    await tap(screen.getByText('Cancel'));
+    await tap(screen.getByText('Bob'));
+    expect(onChatPress).toHaveBeenCalledTimes(1);
+    expect(onChatPress).toHaveBeenCalledWith(bob);
+    expect(screen.queryByText('Delete chat')).toBeNull();
+  });
+
+  it('dismisses the chat options sheet with VoiceOver escape', async () => {
+    const onClearChat = jest.fn();
+    const onDeleteChat = jest.fn();
+    render(
+      <ChatOverview
+        chats={[sampleChat]}
+        isAddingChat={false}
+        onAddingChatChange={jest.fn()}
+        onAddChat={jest.fn()}
+        onOpenSettings={jest.fn()}
+        onOpenProfile={jest.fn()}
+        onClearChat={onClearChat}
+        onDeleteChat={onDeleteChat}
+      />,
+    );
+
+    await tap(screen.getByRole('button', { name: 'Chat options for Alice' }));
+    fireEvent(screen.getByText('Clear chat history'), 'accessibilityEscape');
+    expect(screen.queryByText('Clear chat history')).toBeNull();
+    expect(onClearChat).not.toHaveBeenCalled();
+    expect(onDeleteChat).not.toHaveBeenCalled();
+  });
+
   it('long-pressing a chat row opens management sheet and requires confirmation for Clear and Delete', async () => {
     const onClearChat = jest.fn(async () => {});
     const onDeleteChat = jest.fn(async () => {});

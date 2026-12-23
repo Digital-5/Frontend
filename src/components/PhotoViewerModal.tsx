@@ -113,7 +113,7 @@ function ViewerContent({ base64, label, timestamp, onClose }: ViewerContentProps
   const imageHeight = Math.max(height - insets.top - insets.bottom - 140, 200);
 
   return (
-    <View style={styles.backdrop} accessibilityViewIsModal>
+    <View style={styles.backdrop} accessibilityViewIsModal onAccessibilityEscape={onClose}>
       <View style={[styles.header, { paddingTop: insets.top + 12 }]}>
         <View style={styles.titleBlock}>
           <Text style={styles.title} numberOfLines={1}>{label}</Text>

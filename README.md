@@ -159,6 +159,8 @@ If a contact’s identity changes, old photo jobs stop rather than forwarding an
 
 ### Release checks
 
+Use the [UI/UX library](docs/ui-ux-library.md) for design decisions and web and native verification.
+
 Run `npm run typecheck`, `npm run lint`, `npm test -- --runInBand` and `node --test scripts/test-*.mjs`. Check the paired builds with the [cold retry journey](scripts/e2e/README.md). On two Android devices, verify denial, approval, manual retry and revocation in the app.
 
 For a release check, turn off push and take the recipient offline, then send a photo followed by text. Close the sender, restart a staging API with the same database, and open only the recipient. Verify both appear and that delivery is confirmed when the sender returns. Also check the gallery-cancel and expired-retry flows on a native build; mock picker tests do not exercise OS permissions or the native JPEG encoder.

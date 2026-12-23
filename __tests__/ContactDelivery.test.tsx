@@ -11,6 +11,7 @@ import * as Messenger from '../src/service/Messenger';
 
 jest.mock('../src/components', () => ({ Icon: 'Icon', SafetyNumber: jest.requireActual('../src/components/SafetyNumber').default, ChatHeader: jest.requireActual('../src/components/ChatHeader').default }));
 jest.mock('../src/service/AppStats', () => ({ getAppStats: () => ({}) }));
+jest.mock('../src/service/LocalStore', () => ({ read: async () => false, peek: () => false }));
 jest.mock('../src/service/crashLog', () => ({ loadCrashReport: async () => '' }));
 jest.mock('../src/service/api', () => ({ ...jest.requireActual('../src/service/api'), checkServer: async () => ({ state: 'Online', checkedAt: 1, durationMs: 1 }) }));
 jest.mock('../src/service/config', () => ({ getApiUrl: () => 'https://example.test', loadApiUrl: async () => {}, loadThemePreference: async () => 'light', POLL_INTERVAL_MS: 60000 }));
@@ -18,7 +19,7 @@ jest.mock('../src/service/Messenger', () => ({
   resumeAccountErasure: async () => {},
   getPendingUsername: async () => undefined,
   loadInvitation: jest.fn(),
-  refreshAccess: async () => ({ status: 1, mode: 'ENFORCED', canUseApp: true, canInvite: true, canClaimInvite: false }),
+  refreshAccess: jest.fn(),
   confirmIdentity: jest.fn(), getOwnSafetyNumber: async () => 'own-code', getAccount: async () => ({ userId: 'me' }), getContacts: jest.fn(), getProfile: async () => ({ displayName: '', status: '' }),
   getMessages: jest.fn(), getPhotoData: async () => null, sendPhoto: jest.fn(), retryMessage: jest.fn(), sendText: jest.fn(), subscribe: () => () => {}, markRead: async () => {},
   pollMessages: async () => 0, replenishPreKeys: async () => {},
@@ -36,6 +37,9 @@ async function openProfile(name: string) {
 const read = jest.mocked(Messenger.getDeliveryGrant), save = jest.mocked(Messenger.setDeliveryGrant);
 beforeEach(() => {
   jest.resetAllMocks();
+  jest.mocked(Messenger.refreshAccess).mockResolvedValue({
+    status: 1, mode: 'ENFORCED', canUseApp: true, canInvite: true, canClaimInvite: false,
+  });
   jest.mocked(Messenger.getContacts).mockResolvedValue([]);
   jest.mocked(Messenger.startChat).mockImplementation(async name => ({ name, username: name, userId: `${name}-id`,
     lastMessage: '', updatedAt: 0, unread: 0 }));
@@ -46,6 +50,26 @@ beforeEach(() => {
   read.mockResolvedValue(false); save.mockResolvedValue(undefined);
 });
 afterEach(() => { jest.restoreAllMocks(); });
+
+test('offline chat list keeps settings and local profiles accessible without checking delivery grants', async () => {
+  jest.mocked(Messenger.refreshAccess).mockRejectedValueOnce(new ApiError(0, 'offline'));
+  jest.mocked(Messenger.getContacts).mockResolvedValue([
+    { name: 'alice', userId: 'alice-id', lastMessage: '', updatedAt: 0, unread: 0 },
+  ]);
+  render(<AppShell />);
+  await screen.findByText('Offline · Retry');
+  await tap(screen.getByLabelText('Settings'));
+  expect(Messenger.loadInvitation).not.toHaveBeenCalled();
+  expect(Messenger.getInboxProtection).not.toHaveBeenCalled();
+  await tap(screen.getByLabelText('Back'));
+  await tap(screen.getByText('alice'));
+  await tap(screen.getByLabelText('View profile for alice'));
+  expect(read).not.toHaveBeenCalled();
+  await tap(screen.getByText('Close'));
+  await tap(screen.getByText('Offline · Retry'));
+  await tap(screen.getByLabelText('View profile for alice'));
+  expect(read).toHaveBeenCalledWith('alice-id');
+});
 
 test('new contact entry waits for protection, then the chat and profile remain protected through a background edit', async () => {
   jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue('false');

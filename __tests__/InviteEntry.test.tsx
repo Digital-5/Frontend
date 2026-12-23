@@ -9,6 +9,7 @@ const getStringAsync = jest.fn<Promise<string>, []>();
 Object.assign(jest.requireMock('expo-clipboard'), { getStringAsync });
 
 const inviteCode = 'Ab-_9'.repeat(8) + 'xY0';
+const usernameNotice = 'You can’t change your username after signup.';
 const platform = Platform.OS;
 const control = (label: string) => screen.getByLabelText(label);
 const tap = (label: string) => act(async () => { await fireEvent.press(control(label)); });
@@ -67,10 +68,14 @@ describe('Invite entry', () => {
   test('checks the username and rejects malformed codes on explicit submit without silently repairing them', async () => {
     const onSubmit = jest.fn();
     render(<SignupView onSubmit={onSubmit} />);
+    expect(screen.getByText(usernameNotice)).toBeVisible();
+    expect(control('Username')).toHaveProp('accessibilityHint', expect.stringContaining(usernameNotice));
     fireEvent.changeText(control('Username'), 'Upper');
     fireEvent.changeText(control('Invite code'), inviteCode);
     await tap('Create account');
     expect(control('Username')).toHaveProp('aria-invalid', true);
+    expect(screen.getByText(usernameNotice)).toBeVisible();
+    expect(screen.getByText(/Invalid username\. Use 4-30 lowercase letters or numbers\./)).toBeVisible();
     fireEvent.changeText(control('Username'), 'user123');
     for (const code of [inviteCode.slice(1), inviteCode + 'x', inviteCode.replace('-', '- '), inviteCode.replace('_', '/')]) {
       fireEvent.changeText(control('Invite code'), code);
@@ -104,6 +109,7 @@ describe('Invite entry', () => {
     fireEvent.changeText(control('Invite code'), inviteCode);
     view.rerender(<SignupView {...props} pendingUsername="saved123" error="Try again later." />);
     expect(screen.getByText('@saved123')).toBeTruthy();
+    expect(screen.queryByText(usernameNotice)).toBeNull();
     expect(screen.getByText('Try again later.')).toBeTruthy();
     for (const label of ['Username', 'Invite code', 'Paste', 'Create account', 'Move from my old phone']) {
       expect(screen.queryByLabelText(label)).toBeNull();
@@ -122,6 +128,8 @@ describe('Invite entry', () => {
     getStringAsync.mockResolvedValue(inviteCode);
     render(<ThemeContext.Provider value="light"><SignupView {...props} /></ThemeContext.Provider>);
     expect(control('Username')).toBeDisabled();
+    const notice = screen.getByText(usernameNotice);
+    expect(control('Username').props['aria-describedby'].split(' ')).toContain(notice.props.nativeID);
     expect(screen.getByText(/use the mobile app/i)).toBeTruthy();
     expect(screen.queryByLabelText('Move from my old phone')).toBeNull();
     await tap('Paste');
@@ -140,6 +148,7 @@ describe('Invite entry', () => {
     const props = { username: 'user123', onSubmit: jest.fn(), onRefresh: jest.fn(), onOpenSettings: jest.fn() };
     const view = render(<ActivationView {...props} />);
     expect(screen.getByText(/signed in as @user123/i)).toBeTruthy();
+    expect(screen.queryByText(usernameNotice)).toBeNull();
     expect(screen.queryByLabelText('Continue')).toBeNull();
     expect(props.onRefresh).not.toHaveBeenCalled();
     await tap('Check again');

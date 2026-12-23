@@ -109,6 +109,7 @@ export function InviteScreen({
 type EntryFieldProps = Pick<TextInputProps, 'value' | 'onChangeText' | 'editable' | 'onSubmitEditing'> & {
   inputRef: RefObject<TextInput | null>;
   label: string;
+  notice?: string;
   hint: string;
   isInvalid: boolean;
   onPaste?: () => void;
@@ -116,7 +117,9 @@ type EntryFieldProps = Pick<TextInputProps, 'value' | 'onChangeText' | 'editable
   hasPasted?: boolean;
 };
 
-function EntryField({ inputRef, label, hint, isInvalid, onPaste, isPasting, hasPasted, ...input }: EntryFieldProps) {
+function EntryField({
+  inputRef, label, notice, hint, isInvalid, onPaste, isPasting, hasPasted, ...input
+}: EntryFieldProps) {
   const id = useId();
   const mode = useTheme();
   const styles = useInviteStyles();
@@ -126,14 +129,15 @@ function EntryField({ inputRef, label, hint, isInvalid, onPaste, isPasting, hasP
   return (
     <View style={styles.field}>
       <Text nativeID={`${id}-label`} style={styles.label}>{label}</Text>
+      {notice && <Text nativeID={`${id}-notice`} style={[styles.body, styles.notice]}>{notice}</Text>}
       <View style={[styles.controls, isFocused && styles.focused, isInvalid && styles.invalid]}>
         <TextInput
           {...input}
           ref={inputRef}
           accessibilityLabel={label}
-          accessibilityHint={hint}
+          accessibilityHint={notice ? `${notice} ${hint}` : hint}
           aria-labelledby={`${id}-label`}
-          aria-describedby={`${id}-hint`}
+          aria-describedby={notice ? `${id}-notice ${id}-hint` : `${id}-hint`}
           aria-invalid={isInvalid}
           keyboardAppearance={mode}
           returnKeyType={input.onSubmitEditing ? 'next' : 'done'}
@@ -173,7 +177,7 @@ function EntryField({ inputRef, label, hint, isInvalid, onPaste, isPasting, hasP
 
 export type SignupCredentials = { username: string; inviteCode: string };
 
-type InviteFormProps = { action: ReturnType<typeof useInviteAction> } & (
+type InviteFormProps = { action: ReturnType<typeof useInviteAction>; onRequestEdit?: () => void } & (
   | { isSignup: true; onSubmit?: (_credentials: SignupCredentials) => void | Promise<void> }
   | { isSignup: false; onSubmit: (_inviteCode: string) => Promise<void> }
 );
@@ -186,14 +190,24 @@ const codeHints = {
 };
 
 export function InviteForm(props: InviteFormProps) {
-  const { action, isSignup } = props;
+  const { action, isSignup, onRequestEdit } = props;
   const isWebPreview = Platform.OS === 'web';
   const usernameInput = useRef<TextInput>(null);
   const codeInput = useRef<TextInput>(null);
+  // Native edits and a submit can arrive before React renders the new values.
+  const draft = useRef({ username: '', code: '' });
   const [username, setUsername] = useState('');
   const [code, setCode] = useState('');
   const [isUsernameInvalid, setUsernameInvalid] = useState(false);
   const [codeStatus, setCodeStatus] = useState<keyof typeof codeHints>('idle');
+
+  const updateCode = (value: string, status: 'idle' | 'pasted') => {
+    const changed = value.trim() !== draft.current.code.trim();
+    draft.current.code = value;
+    if (changed) onRequestEdit?.();
+    setCode(value);
+    setCodeStatus(status);
+  };
 
   const paste = () => action.run('paste', async () => {
     try {
@@ -203,8 +217,7 @@ export function InviteForm(props: InviteFormProps) {
         setCodeStatus('failed');
         return;
       }
-      setCode(pasted);
-      setCodeStatus('pasted');
+      updateCode(pasted, 'pasted');
     } catch {
       setCodeStatus('failed');
     }
@@ -212,6 +225,7 @@ export function InviteForm(props: InviteFormProps) {
 
   const submit = () => {
     if (isWebPreview || action.isBusy || !props.onSubmit) return;
+    const { username, code } = draft.current;
     if (isSignup && !/^[a-z0-9]{4,30}$/.test(username)) {
       setUsernameInvalid(true);
       usernameInput.current?.focus();
@@ -234,10 +248,17 @@ export function InviteForm(props: InviteFormProps) {
       {isSignup && (
         <EntryField
           label="Username"
+          notice="You can’t change your username after signup."
           inputRef={usernameInput}
           value={username}
           editable={!isWebPreview && !action.isBusy}
-          onChangeText={(value) => { setUsername(value); setUsernameInvalid(false); }}
+          onChangeText={(value) => {
+            const changed = value !== draft.current.username;
+            draft.current.username = value;
+            if (changed) onRequestEdit?.();
+            setUsername(value);
+            setUsernameInvalid(false);
+          }}
           onSubmitEditing={() => codeInput.current?.focus()}
           isInvalid={isUsernameInvalid}
           hint={isWebPreview ? 'Use the mobile app to create or move an account.'
@@ -249,7 +270,7 @@ export function InviteForm(props: InviteFormProps) {
         inputRef={codeInput}
         value={code}
         editable={!action.isBusy}
-        onChangeText={(value) => { setCode(value); setCodeStatus('idle'); }}
+        onChangeText={(value) => updateCode(value, 'idle')}
         onPaste={paste}
         isPasting={action.current === 'paste'}
         hasPasted={codeStatus === 'pasted'}
@@ -296,6 +317,7 @@ export const useInviteStyles = themedStyles((colors) => StyleSheet.create({
   focused: { borderColor: colors.primary },
   invalid: { borderColor: colors.errorText },
   body: { color: colors.onSurfaceVariant, fontFamily: LucidFonts.interRegular, fontSize: 14, lineHeight: 20 },
+  notice: { color: colors.onSurface, fontFamily: LucidFonts.interMedium },
   successText: { color: colors.tertiaryText },
   errorText: { color: colors.errorText },
   serverError: { marginTop: 8 },

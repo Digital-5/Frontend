@@ -12,12 +12,13 @@ export type InboxActions = {
   onDecline: (_id: string) => Promise<void>;
   onBlock: (_id: string) => Promise<void>;
 };
-type State = 'busy' | 'unknown' | 'unsupported' | 'stale' | { protectedInbox: boolean; requests: DeliveryRequest[] };
+type State = 'initial' | 'unknown' | 'unsupported' | 'stale' | { protectedInbox: boolean; requests: DeliveryRequest[] };
+type Operation = 'refresh' | 'enable' | `${'accept' | 'decline' | 'block'}:${string}`;
 
 const ACTION_GAP = 8;
 const ACTION_BASIS = 72;
 
-export default function InboxProtection({ actions }: { actions: InboxActions }) {
+export default function InboxProtection({ actions, disabled = false }: { actions: InboxActions; disabled?: boolean }) {
   const styles = useStyles();
   const { fontScale } = useWindowDimensions();
   const [contentWidth, setContentWidth] = useState(0);
@@ -25,13 +26,21 @@ export default function InboxProtection({ actions }: { actions: InboxActions }) 
     setContentWidth(nativeEvent.layout.width);
   }, []);
   const stackActions = contentWidth > 0 && contentWidth < 3 * ACTION_BASIS * Math.max(1, fontScale) + 2 * ACTION_GAP;
-  const [state, setState] = useState<State>('busy');
+  const [state, setState] = useState<State>('initial');
+  const [pending, setPending] = useState<Operation | null>(null);
   const active = useRef<symbol | null>(null);
-  const check = useCallback(async (decision?: () => Promise<void>) => {
+  const check = useCallback(async (operation: Operation, decision?: () => Promise<void>) => {
     if (active.current) return;
     const op = Symbol(); active.current = op;
-    setState('busy');
+    setPending(operation);
     try {
+      if (operation === 'enable') {
+        // The PUT already verifies protectedInbox === true. It doesn't change pending requests.
+        await actions.onEnableProtection();
+        if (op === active.current) setState(previous =>
+          typeof previous === 'string' ? previous : { ...previous, protectedInbox: true });
+        return;
+      }
       if (decision) await decision();
       if (op !== active.current) return;
       // Never invite opt-in until this relay can also list requests for this account.
@@ -41,51 +50,65 @@ export default function InboxProtection({ actions }: { actions: InboxActions }) 
       if (op === active.current) setState(hasCode(e, 'STALE_DELIVERY_REQUEST') ? 'stale' :
         unsupportedDeliveryControls(e) ? 'unsupported' : 'unknown');
     } finally {
-      if (op === active.current) active.current = null;
+      if (op === active.current) {
+        active.current = null;
+        setPending(null);
+      }
     }
   }, [actions]);
   useEffect(() => {
-    void check();
+    void check('refresh');
     return () => { active.current = null; };
   }, [check]);
 
-  const button = (label: string, onPress: () => void, accessibilityLabel = label, decision?: 'primary' | 'neutral' | 'danger') => (
-    <TouchableOpacity
-      accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel}
-      onPress={onPress}
-      activeOpacity={decision ? 0.85 : undefined}
-      style={[
-        styles.button,
-        decision && styles.decision,
-        decision && stackActions && styles.stackedDecision,
-        decision === 'primary' && styles.primary,
-      ]}
-    >
-      <Text style={[
-        styles.label,
-        decision && styles.decisionLabel,
-        decision === 'primary' && styles.primaryLabel,
-        decision === 'danger' && styles.dangerLabel,
-      ]}>
-        {label}
-      </Text>
-    </TouchableOpacity>
-  );
+  const button = (label: string, operation: Operation, decision?: () => Promise<void>,
+    accessibilityLabel = label, variant?: 'primary' | 'neutral' | 'danger') => {
+    const busy = pending === operation;
+    const locked = disabled || !!pending;
+    return (
+      <TouchableOpacity
+        accessible
+        accessibilityRole="button"
+        accessibilityLabel={accessibilityLabel}
+        accessibilityState={{ busy, disabled: locked }}
+        aria-busy={busy}
+        disabled={locked}
+        onPress={() => void check(operation, decision)}
+        activeOpacity={0.85}
+        style={[
+          styles.button,
+          variant && styles.decision,
+          variant && stackActions && styles.stackedDecision,
+          variant === 'primary' && styles.primary,
+        ]}
+      >
+        <Text style={[
+          styles.label,
+          variant && styles.decisionLabel,
+          variant === 'primary' && styles.primaryLabel,
+          variant === 'danger' && styles.dangerLabel,
+        ]}>
+          {label}
+        </Text>
+      </TouchableOpacity>
+    );
+  };
   if (typeof state === 'string') return (
     <View style={styles.section} onLayout={onLayout}>
-      <Text accessibilityLiveRegion={state === 'busy' ? 'none' : 'polite'} style={styles.text}>{state === 'busy' ? 'Checking inbox controls…' : state === 'unsupported'
+      <Text accessibilityLiveRegion={state === 'initial' ? 'none' : 'polite'} style={styles.text}>{state === 'initial' ? 'Checking inbox controls…' : state === 'unsupported'
         ? 'This relay does not support inbox controls. Protection cannot be confirmed.'
         : state === 'stale' ? 'This request is no longer current. Check your inbox again before accepting.'
           : 'Could not confirm inbox settings and requests.'}</Text>
-      {state !== 'busy' && button('Check inbox again', () => void check())}
+      {state !== 'initial' && button('Check inbox again', 'refresh')}
     </View>
   );
   return (
     <View style={styles.section} onLayout={onLayout}>
-      <Text style={styles.heading}>{state.protectedInbox ? 'Inbox protection is on' : 'Inbox protection is off'}</Text>
+      <Text accessibilityLiveRegion={pending ? 'none' : 'polite'} style={styles.heading}>
+        {state.protectedInbox ? 'Inbox protection is on' : 'Inbox protection is off'}
+      </Text>
       <Text style={styles.text}>With protection on, only contacts you allow can send you new texts and photos. Existing chats do not grant permission. Once enabled, protection cannot be turned off.</Text>
-      {!state.protectedInbox && button('Enable inbox protection', () => void check(actions.onEnableProtection))}
+      {!state.protectedInbox && button('Enable inbox protection', 'enable')}
       <Text style={styles.heading}>Incoming delivery requests</Text>
       <Text style={styles.text}>Accept allows future delivery. Decline dismisses this request. Block stops new requests and deliveries from this sender.</Text>
       {!state.requests.length && <Text style={styles.text}>No pending requests</Text>}
@@ -93,13 +116,13 @@ export default function InboxProtection({ actions }: { actions: InboxActions }) 
         <View key={requestId} style={styles.section}>
           <Text style={styles.heading}>@{username}</Text>
           <View style={styles.row}>
-            {button('Accept', () => void check(() => actions.onAccept(senderId, requestId)), `Accept request from ${username}`, 'primary')}
-            {button('Decline', () => void check(() => actions.onDecline(senderId)), `Decline request from ${username}`, 'neutral')}
-            {button('Block', () => void check(() => actions.onBlock(senderId)), `Block request from ${username}`, 'danger')}
+            {button('Accept', `accept:${requestId}`, () => actions.onAccept(senderId, requestId), `Accept request from ${username}`, 'primary')}
+            {button('Decline', `decline:${requestId}`, () => actions.onDecline(senderId), `Decline request from ${username}`, 'neutral')}
+            {button('Block', `block:${requestId}`, () => actions.onBlock(senderId), `Block request from ${username}`, 'danger')}
           </View>
         </View>
       ))}
-      {button('Refresh requests', () => void check())}
+      {button('Refresh requests', 'refresh')}
     </View>
   );
 }
@@ -109,8 +132,8 @@ const useStyles = themedStyles(colors => StyleSheet.create({
   heading: { color: colors.onSurface, fontFamily: LucidFonts.interSemiBold },
   text: { color: colors.onSurfaceVariant, fontFamily: LucidFonts.interRegular },
   row: { flexDirection: 'row', flexWrap: 'wrap', gap: ACTION_GAP },
-  button: { minHeight: 44, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 10, borderRadius: 12, backgroundColor: colors.surfaceContainerHigh },
-  label: { color: colors.primary, fontFamily: LucidFonts.interSemiBold },
+  button: { minHeight: 48, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 10, paddingVertical: 8, borderRadius: 12, backgroundColor: colors.surfaceContainerHigh },
+  label: { color: colors.primary, fontFamily: LucidFonts.interSemiBold, textAlign: 'center' },
   decision: { flexGrow: 1, flexBasis: ACTION_BASIS, minHeight: 48, paddingHorizontal: 6, paddingVertical: 8 },
   stackedDecision: { flexBasis: '100%' },
   decisionLabel: { color: colors.onSurface, fontSize: 14, alignSelf: 'stretch', textAlign: 'center' },

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import {
   View,
   Text,
@@ -9,6 +9,7 @@ import {
   Image,
   TextInput,
   StyleSheet,
+  useWindowDimensions,
   // ScrollView,  // TODO: Wird wieder benötigt wenn Status-Funktion aktiviert wird
   ImageSourcePropType,
 } from 'react-native';
@@ -18,7 +19,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 import { palettes } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
-import LucidFonts from '../theme/lucidFonts';
+import LucidFonts, { LucidTypeScale } from '../theme/lucidFonts';
 import { Icon } from '../components';
 import ActionButton, { ActionRow } from '../components/ActionButton';
 import { PrivacyModal } from '../components/ScreenPrivacy';
@@ -51,9 +52,11 @@ export interface Chat {
 // ];
 
 const HEADER_CONTENT_HEIGHT = 64;
+const MIN_SEARCH_TARGET = 48;
 
 type ChatOverviewProps = {
   chats: Chat[];
+  connectionNotice?: ReactNode;
   onChatPress?: (_chat: Chat) => void;
   isAddingChat: boolean;
   onAddingChatChange: (_open: boolean) => void;
@@ -67,6 +70,7 @@ type ChatOverviewProps = {
 
 export default function ChatOverview({
   chats,
+  connectionNotice,
   onChatPress,
   isAddingChat,
   onAddingChatChange,
@@ -83,7 +87,12 @@ export default function ChatOverview({
   const insets = useSafeAreaInsets();
   const HEADER_HEIGHT = insets.top + HEADER_CONTENT_HEIGHT;
 
+  const { width, fontScale = 1 } = useWindowDimensions();
+  // Give the single-line input priority over its decorative icon.
+  const showSearchIcon = width >= 180 * Math.max(1, fontScale);
+  const searchInputRef = useRef<TextInput>(null);
   const [searchText, setSearchText] = useState('');
+  const [searchFocused, setSearchFocused] = useState(false);
   const [action, setAction] = useState<{ chat: Chat; confirm?: 'clear' | 'delete' } | null>(null);
   const closeActions = () => setAction(null);
 
@@ -126,16 +135,39 @@ export default function ChatOverview({
   const renderListHeader = () => (
     <View style={styles.listHeader}>
       {/* Search bar */}
-      <View style={styles.searchContainer}>
-        <Ionicons name="search" size={18} color={LucidColors.outline} style={styles.searchIcon} />
+      <View style={[styles.searchContainer, searchFocused && styles.searchFocused]}>
+        {showSearchIcon && (
+          <Ionicons name="search" size={16} color={LucidColors.outline} style={styles.searchIcon} accessible={false} allowFontScaling={false} />
+        )}
         <TextInput
+          ref={searchInputRef}
+          accessibilityLabel="Search chats"
+          allowFontScaling
           keyboardAppearance={mode}
+          returnKeyType="search"
+          underlineColorAndroid="transparent"
           style={styles.searchInput}
           placeholder="Search chats"
           value={searchText}
           onChangeText={setSearchText}
+          onFocus={() => setSearchFocused(true)}
+          onBlur={() => setSearchFocused(false)}
           placeholderTextColor={LucidColors.onSurfaceVariant}
         />
+        {searchText.length > 0 && (
+          <TouchableOpacity
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel="Clear search"
+            style={styles.clearSearch}
+            onPress={() => {
+              setSearchText('');
+              searchInputRef.current?.focus();
+            }}
+          >
+            <Ionicons name="close-circle-outline" size={18} color={LucidColors.onSurfaceVariant} accessible={false} allowFontScaling={false} />
+          </TouchableOpacity>
+        )}
       </View>
 
       {/* TODO: Status-Funktion — kann später reaktiviert werden
@@ -173,58 +205,71 @@ export default function ChatOverview({
   );
 
   const renderChatItem = ({ item }: { item: Chat }) => (
-    <TouchableOpacity
-      style={[styles.chatItem, item.unreadCount > 0 && styles.chatItemUnread]}
-      onPress={() => handleChatPress(item)}
-      onLongPress={() => setAction({ chat: item })}
-      activeOpacity={0.7}
-    >
-      <View style={styles.avatarContainer}>
-        <Image source={item.avatar} style={styles.avatarNoHalo} />
-      </View>
+    <View style={[styles.chatItem, item.unreadCount > 0 && styles.chatItemUnread]}>
+      <TouchableOpacity
+        style={styles.chatOpen}
+        accessible
+        accessibilityRole="button"
+        onPress={() => handleChatPress(item)}
+        onLongPress={() => setAction({ chat: item })}
+        activeOpacity={0.7}
+      >
+        <View style={styles.avatarContainer}>
+          <Image source={item.avatar} style={styles.avatarNoHalo} />
+        </View>
 
-      {/* Chat info */}
-      <View style={styles.chatContent}>
-        <View style={styles.chatMeta}>
-          <Text style={[styles.chatName, item.movedRecently && styles.chatNameWithChip]} numberOfLines={1}>{item.name}</Text>
-          {item.movedRecently && (
-            <LinearGradient
-              colors={[LucidColors.accentChipStart, LucidColors.accentChipEnd]}
-              start={{ x: 0, y: 0 }}
-              end={{ x: 1, y: 0 }}
-              style={styles.movedChip}
-              accessibilityLabel="Security code changed"
+        {/* Chat info */}
+        <View style={styles.chatContent}>
+          <View style={styles.chatMeta}>
+            <Text style={[styles.chatName, item.movedRecently && styles.chatNameWithChip]} numberOfLines={1}>{item.name}</Text>
+            {item.movedRecently && (
+              <LinearGradient
+                colors={[LucidColors.accentChipStart, LucidColors.accentChipEnd]}
+                start={{ x: 0, y: 0 }}
+                end={{ x: 1, y: 0 }}
+                style={styles.movedChip}
+                accessibilityLabel="Security code changed"
+              >
+                <Ionicons name="phone-portrait-outline" size={10} color={LucidColors.tertiaryText} />
+                <Text style={styles.movedChipText}>Code changed</Text>
+              </LinearGradient>
+            )}
+            <Text
+              style={[
+                styles.timestamp,
+                item.unreadCount > 0 && styles.timestampUnread,
+              ]}
             >
-              <Ionicons name="phone-portrait-outline" size={10} color={LucidColors.tertiaryText} />
-              <Text style={styles.movedChipText}>Code changed</Text>
-            </LinearGradient>
-          )}
-          <Text
-            style={[
-              styles.timestamp,
-              item.unreadCount > 0 && styles.timestampUnread,
-            ]}
-          >
-            {item.timestamp}
-          </Text>
+              {item.timestamp}
+            </Text>
+          </View>
+          <View style={styles.chatPreview}>
+            <Text style={styles.lastMessage} numberOfLines={1}>
+              {item.lastMessage}
+            </Text>
+            {item.unreadCount > 0 && (
+              <LinearGradient
+                colors={[LucidColors.actionGradientStart, LucidColors.primaryDim]}
+                start={{ x: 0, y: 0 }}
+                end={{ x: 1, y: 1 }}
+                style={styles.unreadBadge}
+              >
+                <Text style={styles.unreadText}>{item.unreadCount}</Text>
+              </LinearGradient>
+            )}
+          </View>
         </View>
-        <View style={styles.chatPreview}>
-          <Text style={styles.lastMessage} numberOfLines={1}>
-            {item.lastMessage}
-          </Text>
-          {item.unreadCount > 0 && (
-            <LinearGradient
-              colors={[LucidColors.actionGradientStart, LucidColors.primaryDim]}
-              start={{ x: 0, y: 0 }}
-              end={{ x: 1, y: 1 }}
-              style={styles.unreadBadge}
-            >
-              <Text style={styles.unreadText}>{item.unreadCount}</Text>
-            </LinearGradient>
-          )}
-        </View>
-      </View>
-    </TouchableOpacity>
+      </TouchableOpacity>
+      <TouchableOpacity
+        accessible
+        accessibilityRole="button"
+        accessibilityLabel={`Chat options for ${item.name}`}
+        style={styles.chatOptions}
+        onPress={() => setAction({ chat: item })}
+      >
+        <Ionicons name="ellipsis-vertical" size={20} color={LucidColors.onSurfaceVariant} accessible={false} allowFontScaling={false} />
+      </TouchableOpacity>
+    </View>
   );
 
   const renderEmptyList = () => (
@@ -290,6 +335,7 @@ export default function ChatOverview({
             </TouchableOpacity>
             <Text style={styles.headerTitle}>Chats</Text>
           </View>
+          {connectionNotice}
           <View style={styles.headerRight}>
             <TouchableOpacity accessibilityLabel="Settings" style={styles.headerIconBtn} activeOpacity={0.7} onPress={onOpenSettings}>
               <Ionicons name="settings-outline" size={22} color={LucidColors.onSurfaceVariant} />
@@ -339,7 +385,7 @@ export default function ChatOverview({
             onPress={closeActions}
           />
           {action?.confirm ? renderConfirmation(action.chat, action.confirm) : action && (
-            <View style={styles.actionSheet} accessibilityViewIsModal>
+            <View style={styles.actionSheet} accessibilityViewIsModal onAccessibilityEscape={closeActions}>
               <Text style={styles.actionTitle} numberOfLines={1}>{action.chat.name}</Text>
               <View style={styles.actionDivider} />
               <TouchableOpacity
@@ -394,19 +440,30 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     backgroundColor: LucidColors.surfaceContainerLowest,
     borderRadius: 9999,
     borderWidth: 1,
-    borderColor: 'rgba(72, 69, 92, 0.15)',   // outlineVariant @ 15%
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    marginBottom: 20,
+    borderColor: LucidColors.outlineVariant,
+  },
+  searchFocused: {
+    borderColor: LucidColors.primary,
   },
   searchIcon: {
-    marginRight: 10,
+    marginStart: 12,
+    flexShrink: 0,
   },
   searchInput: {
     flex: 1,
-    fontSize: 14,
-    fontFamily: LucidFonts.interRegular,
+    minWidth: 0,
+    minHeight: MIN_SEARCH_TARGET,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    ...LucidTypeScale.bodyMd,
     color: LucidColors.onSurface,
+  },
+  clearSearch: {
+    width: MIN_SEARCH_TARGET,
+    minHeight: MIN_SEARCH_TARGET,
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 
   // TODO: Status-Funktion — Styles können später reaktiviert werden
@@ -459,9 +516,22 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   chatItem: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 20,
+    paddingEnd: 8,
+  },
+  chatOpen: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingStart: 20,
     paddingVertical: 14,
     gap: 14,
+  },
+  chatOptions: {
+    width: 48,
+    minHeight: 48,
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   chatItemUnread: {
     backgroundColor: LucidColors.surfaceContainerLow,

@@ -35,9 +35,11 @@ export const LucidColors = {
   onAction:              '#ffffff',
   qrBackground:          '#ffffff',
   qrForeground:          '#000000',
-  sentBubble:            '#0078fe',
+  sentBubble:            '#0045b5',   // White text also passes on the lightened reply quote
+  pendingSentBubble:     '#2155ae',   // Muted blue fill, without fading the bubble contents
   receivedBubble:        '#dedede',
   onReceivedBubble:      '#000000',
+  onReceivedReplyQuote:  '#6036c2',
 
   // ─── Secondary (blue) ─────────────────────────────────────────────────────
   secondary:                '#6e9bff',

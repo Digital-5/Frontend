@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   Image,
   ImageSourcePropType,
@@ -8,13 +8,15 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
+import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import QRCode from 'react-native-qrcode-svg';
 import { palettes } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
-import LucidFonts from '../theme/lucidFonts';
+import LucidFonts, { LucidTypeScale } from '../theme/lucidFonts';
 import { encodeContactQr } from '../service/contactQr';
 import { errorText } from '../service/errorDetails';
 import { PROFILE_LIMITS, type Account, type Profile } from '../service/Messenger';
@@ -34,23 +36,27 @@ type Props = {
   safetyNumber?: string;
 };
 
-export default function ProfileView({ account, profile, avatar, onSave, onBack, onMoveToNewPhone, safetyNumber }: Props) {
+const gutter = 16;
+const cardPadding = 16;
+const maxContentWidth = 600;
+const maxQrTileSize = 320;
+const wrapLongWords = Platform.OS === 'web' ? { overflowWrap: 'anywhere' as const } : {};
+
+function ProfileEditor({ profile, username, onSave, onClose }: {
+  profile: Profile;
+  username: string;
+  onSave: Props['onSave'];
+  onClose: () => void;
+}) {
   const mode = useTheme();
   const colors = palettes[mode];
   const styles = useStyles();
-  const insets = useSafeAreaInsets();
-  const [editing, setEditing] = useState(false);
+  const statusInput = useRef<TextInput>(null);
+  const [focused, setFocused] = useState<keyof Profile | null>(null);
   const [displayName, setDisplayName] = useState(profile.displayName);
   const [status, setStatus] = useState(profile.status);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-
-  const startEditing = () => {
-    setDisplayName(profile.displayName);
-    setStatus(profile.status);
-    setError('');
-    setEditing(true);
-  };
 
   const save = async () => {
     if (saving) return;
@@ -58,7 +64,7 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
     setError('');
     try {
       await onSave({ displayName, status });
-      setEditing(false);
+      onClose();
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -66,7 +72,73 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
     }
   };
 
-  const shownName = profile.displayName || account.username;
+  return (
+    <>
+      <View style={styles.field}>
+        <View style={styles.fieldHeading}>
+          <Text style={styles.label}>Display name</Text>
+          <Text style={styles.counter}>{displayName.length} / {PROFILE_LIMITS.displayName}</Text>
+        </View>
+        <TextInput
+          keyboardAppearance={mode}
+          accessibilityLabel="Display name"
+          autoFocus
+          editable={!saving}
+          maxLength={PROFILE_LIMITS.displayName}
+          placeholder={username}
+          placeholderTextColor={colors.onSurfaceVariant}
+          value={displayName}
+          onChangeText={setDisplayName}
+          returnKeyType="next"
+          submitBehavior="submit"
+          onSubmitEditing={() => statusInput.current?.focus()}
+          onFocus={() => setFocused('displayName')}
+          onBlur={() => setFocused(null)}
+          style={[styles.input, focused === 'displayName' && styles.focused]}
+        />
+      </View>
+      <View style={styles.field}>
+        <View style={styles.fieldHeading}>
+          <Text style={styles.label}>Status</Text>
+          <Text style={styles.counter}>{status.length} / {PROFILE_LIMITS.status}</Text>
+        </View>
+        <TextInput
+          ref={statusInput}
+          keyboardAppearance={mode}
+          accessibilityLabel="Status"
+          editable={!saving}
+          maxLength={PROFILE_LIMITS.status}
+          multiline
+          placeholder="What’s on your mind?"
+          placeholderTextColor={colors.onSurfaceVariant}
+          value={status}
+          onChangeText={setStatus}
+          onFocus={() => setFocused('status')}
+          onBlur={() => setFocused(null)}
+          style={[styles.input, styles.statusInput, focused === 'status' && styles.focused]}
+        />
+      </View>
+      {!!error && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.error}>{error}</Text>}
+      <ActionRow>
+        <ActionButton label="Cancel" variant="secondary" disabled={saving} onPress={onClose} />
+        <ActionButton label="Save" busy={saving} onPress={() => void save()} />
+      </ActionRow>
+    </>
+  );
+}
+
+export default function ProfileView({ account, profile, avatar, onSave, onBack, onMoveToNewPhone, safetyNumber }: Props) {
+  const colors = palettes[useTheme()];
+  const styles = useStyles();
+  const { bottom, left = 0, right = 0 } = useSafeAreaInsets();
+  const { width, fontScale = 1 } = useWindowDimensions();
+  const [editing, setEditing] = useState(false);
+  const cardWidth = Math.min(width - left - right, maxContentWidth) - 2 * (gutter + cardPadding);
+  // SafetyNumber uses four five-digit groups per row for side-by-side comparison.
+  const safetyWidth = 252 * fontScale;
+  const tileSize = Math.min(maxQrTileSize, Math.max(6, cardWidth));
+  // Keep a white margin around the code, including at the rounded corners.
+  const quietZone = Math.ceil(tileSize / 6);
   let qrValue: string | null = null;
   try {
     qrValue = encodeContactQr(account.username, safetyNumber);
@@ -80,101 +152,88 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
 
       <ScrollView
         keyboardShouldPersistTaps="handled"
-        contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + 24 }]}
+        style={{ marginLeft: left, marginRight: right }}
+        contentContainerStyle={[styles.content, { paddingBottom: bottom + 24 }]}
       >
-        <View style={styles.profileCard}>
-          <Image source={avatar} style={styles.profileAvatar} accessible={false} />
-          <Text style={styles.profileName}>{shownName}</Text>
-          <Text style={styles.subtext}>@{account.username}</Text>
-          {!!profile.status && <Text style={styles.statusText}>{profile.status}</Text>}
-        </View>
-
-        <Text style={styles.sectionLabel}>Username</Text>
-        <View style={[styles.card, styles.lockedRow]}>
-          <View style={styles.lockedText}>
-            <Text selectable style={styles.rowValue}>@{account.username}</Text>
-            <Text style={styles.hint}>Your username is permanent and cannot be changed.</Text>
+        <View style={[styles.card, styles.profileCard]}>
+          <View style={styles.identity}>
+            <LinearGradient
+              colors={[colors.primary, colors.tertiaryText]}
+              start={{ x: 0, y: 0 }}
+              end={{ x: 1, y: 1 }}
+              style={styles.avatarRing}
+            >
+              <Image source={avatar} style={[styles.avatar, editing && styles.smallAvatar]} accessible={false} />
+            </LinearGradient>
+            {!editing && !!profile.displayName && <Text style={styles.profileName}>{profile.displayName}</Text>}
+            <Text
+              selectable
+              accessibilityLabel={`Username @${account.username}`}
+              style={!editing && !profile.displayName ? styles.profileName : styles.username}
+            >
+              @{account.username}
+            </Text>
           </View>
-          <View accessible accessibilityLabel="Locked">
-            <Icon name="lock" size={18} color={colors.onSurfaceVariant} />
-          </View>
-        </View>
-
-        <Text style={styles.sectionLabel}>Profile</Text>
-        <View style={styles.card}>
           {editing ? (
             <>
-              <Text style={styles.rowLabel}>Display name</Text>
-              <TextInput
-                keyboardAppearance={mode}
-                accessibilityLabel="Display name"
-                autoFocus
-                editable={!saving}
-                maxLength={PROFILE_LIMITS.displayName}
-                placeholder={account.username}
-                placeholderTextColor={colors.onSurfaceVariant}
-                value={displayName}
-                onChangeText={setDisplayName}
-                style={styles.input}
+              <ProfileEditor
+                profile={profile}
+                username={account.username}
+                onSave={onSave}
+                onClose={() => setEditing(false)}
               />
-              <Text style={[styles.rowLabel, styles.rowGap]}>Status</Text>
-              <TextInput
-                keyboardAppearance={mode}
-                accessibilityLabel="Status"
-                editable={!saving}
-                maxLength={PROFILE_LIMITS.status}
-                multiline
-                placeholder="Tell others something about you"
-                placeholderTextColor={colors.onSurfaceVariant}
-                value={status}
-                onChangeText={setStatus}
-                style={[styles.input, styles.statusInput]}
-              />
-              <Text style={styles.hint}>Saved only on this device.</Text>
-              {!!error && <Text accessibilityRole="alert" style={[styles.hint, styles.error]}>{error}</Text>}
-              <View style={styles.rowGap}>
-                <ActionRow>
-                  <ActionButton label="Cancel" variant="secondary" disabled={saving} onPress={() => setEditing(false)} />
-                  <ActionButton label={saving ? 'Saving…' : 'Save'} busy={saving} onPress={() => void save()} />
-                </ActionRow>
+              <View style={styles.privacy}>
+                <View aria-hidden><Icon name="phone" size={16} color={colors.onSurfaceVariant} /></View>
+                <Text style={styles.privacyText}>Your display name and status stay on this device.</Text>
               </View>
             </>
           ) : (
             <>
-              <Text style={styles.rowLabel}>Display name</Text>
-              <Text style={styles.rowValue}>{profile.displayName || 'Not set'}</Text>
-              <Text style={[styles.rowLabel, styles.rowGap]}>Status</Text>
-              <Text style={styles.rowValue}>{profile.status || 'Not set'}</Text>
-              <View style={styles.rowGap}>
-                <ActionButton label="Edit profile" icon="edit" variant="secondary" onPress={startEditing} />
-              </View>
+              {!!profile.status && <Text selectable style={styles.statusText}>{profile.status}</Text>}
+              <ActionButton label="Edit profile" icon="edit" variant="secondary" onPress={() => setEditing(true)} />
             </>
           )}
         </View>
 
-        <Text style={styles.sectionLabel}>Share your account</Text>
-        <View style={[styles.card, styles.qrCard]}>
+        <Text accessibilityRole="header" style={styles.sectionLabel}>Share your account</Text>
+        <View style={styles.card}>
           {qrValue && (
-            <View style={styles.qrWrapper}>
-              <QRCode value={qrValue} size={180} ecl="M" backgroundColor={colors.qrBackground} color={colors.qrForeground} />
+            <View
+              accessible
+              accessibilityRole="image"
+              accessibilityLabel={`Contact QR code for @${account.username}`}
+              style={[styles.qrWrapper, { padding: quietZone }]}
+            >
+              <QRCode
+                value={qrValue}
+                size={tileSize - 2 * quietZone}
+                ecl="M"
+                backgroundColor={colors.qrBackground}
+                color={colors.qrForeground}
+              />
             </View>
           )}
-          <Text selectable style={styles.qrUsername}>@{account.username}</Text>
-          <Text style={[styles.hint, styles.qrHint]}>
-            Friends can scan this code in New Chat to add you without typing your username.
-          </Text>
+          {!qrValue && (
+            <Text style={[styles.hint, styles.qrHint]}>Friends can enter your username in New Chat to add you.</Text>
+          )}
         </View>
 
-        <Text style={styles.sectionLabel}>Your safety number</Text>
+        <Text accessibilityRole="header" style={styles.sectionLabel}>Your safety number</Text>
         <View style={styles.card}>
-          <SafetyNumber value={safetyNumber} />
+          {safetyNumber && safetyWidth > cardWidth ? (
+            <ScrollView horizontal>
+              <View style={{ minWidth: safetyWidth }}>
+                <SafetyNumber value={safetyNumber} />
+              </View>
+            </ScrollView>
+          ) : <SafetyNumber value={safetyNumber} />}
           <Text style={styles.hint}>
             Your contacts see this number for you, for example when you move to a new phone. Compare it with
             what their phone shows to be sure your messages reach only you.
           </Text>
         </View>
 
-        <Text style={styles.sectionLabel}>Device</Text>
+        <Text accessibilityRole="header" style={styles.sectionLabel}>Device</Text>
         <NavigationCard
           label="Move to a new phone"
           description="Scan the code on your new phone."
@@ -188,44 +247,39 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
 
 const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   container: { flex: 1, backgroundColor: LucidColors.surface },
-  content: { paddingHorizontal: 20, gap: 8 },
-  profileCard: { alignItems: 'center', padding: 28, gap: 8, borderRadius: 24, backgroundColor: LucidColors.surfaceContainerLow },
-  profileAvatar: { width: 96, height: 96, borderRadius: 48, marginBottom: 8, borderWidth: 2, borderColor: LucidColors.primary },
-  profileName: { fontSize: 22, fontFamily: LucidFonts.manropeBold, color: LucidColors.onSurface, textAlign: 'center' },
-  subtext: { fontSize: 14, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant, textAlign: 'center' },
-  statusText: { fontSize: 14, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurface, textAlign: 'center', marginTop: 4 },
-  sectionLabel: {
-    fontSize: 12,
-    fontFamily: LucidFonts.interSemiBold,
-    color: LucidColors.onSurfaceVariant,
-    textTransform: 'uppercase',
-    letterSpacing: 1.1,
-    marginTop: 16,
-    marginBottom: 4,
-    paddingHorizontal: 4,
-  },
-  card: { backgroundColor: LucidColors.surfaceContainerLow, borderRadius: 16, padding: 16 },
-  qrCard: { alignItems: 'center', gap: 8 },
-  qrWrapper: { alignSelf: 'center', padding: 16, borderRadius: 20, backgroundColor: LucidColors.qrBackground },
-  qrUsername: { fontSize: 16, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurface, marginTop: 4 },
-  qrHint: { textAlign: 'center', marginTop: 0 },
-  lockedRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  lockedText: { flex: 1 },
-  rowLabel: { fontSize: 12, fontFamily: LucidFonts.interMedium, color: LucidColors.onSurfaceVariant },
-  rowGap: { marginTop: 12 },
-  rowValue: { fontSize: 16, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurface, marginTop: 2 },
-  hint: { fontSize: 11, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant, marginTop: 6 },
-  error: { color: LucidColors.errorText },
+  content: { width: '100%', maxWidth: maxContentWidth, alignSelf: 'center', paddingHorizontal: gutter, paddingTop: 8, gap: 10 },
+  card: { backgroundColor: LucidColors.surfaceContainerLow, borderRadius: 16, padding: cardPadding, gap: 12 },
+  profileCard: { borderRadius: 24, paddingTop: 22, gap: 16 },
+  identity: { gap: 4 },
+  avatarRing: { padding: 3, borderRadius: 54, alignSelf: 'center', marginBottom: 8 },
+  avatar: { width: 100, height: 100, borderRadius: 50, borderWidth: 4, borderColor: LucidColors.surfaceContainerLow },
+  smallAvatar: { width: 60, height: 60, borderRadius: 30 },
+  profileName: { ...LucidTypeScale.headlineSm, color: LucidColors.onSurface, textAlign: 'center', ...wrapLongWords },
+  username: { ...LucidTypeScale.bodyMdMedium, color: LucidColors.onSurfaceVariant, textAlign: 'center', ...wrapLongWords },
+  statusText: { fontSize: 16, lineHeight: 23, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurface, textAlign: 'center', ...wrapLongWords },
+  privacy: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
+  privacyText: { flexShrink: 1, fontSize: 13, lineHeight: 18, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant },
+  sectionLabel: { ...LucidTypeScale.titleMd, color: LucidColors.onSurface, marginTop: 14, marginHorizontal: 4 },
+  qrWrapper: { alignSelf: 'center', borderRadius: 16, backgroundColor: LucidColors.qrBackground },
+  qrHint: { textAlign: 'center' },
+  hint: { ...LucidTypeScale.bodyMd, color: LucidColors.onSurfaceVariant },
+  error: { ...LucidTypeScale.bodyMdMedium, color: LucidColors.errorText },
+  field: { gap: 8 },
+  fieldHeading: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'baseline', justifyContent: 'space-between', gap: 4 },
+  label: { ...LucidTypeScale.bodyMdMedium, color: LucidColors.primary, flexShrink: 1 },
+  counter: { ...LucidTypeScale.bodyMd, color: LucidColors.onSurfaceVariant, fontVariant: ['tabular-nums'] },
   input: {
-    backgroundColor: LucidColors.surfaceContainerHigh,
+    backgroundColor: LucidColors.surface,
+    borderWidth: 1,
+    borderColor: LucidColors.outline,
     borderRadius: 14,
     minHeight: 48,
     paddingHorizontal: 14,
     paddingVertical: 12,
-    marginTop: 8,
-    fontSize: 14,
+    fontSize: 16,
     fontFamily: LucidFonts.interRegular,
     color: LucidColors.onSurface,
   },
-  statusInput: { minHeight: 72, textAlignVertical: 'top' },
+  focused: { borderColor: LucidColors.primary },
+  statusInput: { minHeight: 104, textAlignVertical: 'top' },
 }));

@@ -15,6 +15,7 @@ jest.mock('react-native', () => {
     useColorScheme: () => 'dark', AppState: { currentState: 'active', addEventListener: () => ({ remove() {} }) }, Alert: { alert: jest.fn() },
     Animated: {
       View: 'View',
+      Text: 'Text',
       Value: class { setValue() {} interpolate() { return 0; } stopAnimation() {} },
       spring: () => ({ start: () => {}, stop: () => {} }),
     },

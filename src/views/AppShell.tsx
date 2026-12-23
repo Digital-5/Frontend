@@ -1,17 +1,18 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { ActivityIndicator, Alert, AppState, BackHandler, Platform, ScrollView, Text, View } from 'react-native';
+import { Alert, AppState, BackHandler, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as SystemUI from 'expo-system-ui';
 import ChatOverview from './ChatOverview';
 import SignupView from './SignupView';
 import ActivationView from './ActivationView';
-import { invitationError, useAccountAccess } from './useAccountAccess';
+import { useAccountAccess, useInviteResponseError } from './useAccountAccess';
 import { useScreenSecurity } from './useScreenSecurity';
 import ChatView from './ChatView';
 import { pickChatPhoto } from './photoPicker';
 import SettingsView from './SettingsView';
 import ProfileView from './ProfileView';
 import ActionButton from '../components/ActionButton';
+import LoadingView from '../components/LoadingView';
 import { PrivacyCover, ScreenPrivacy } from '../components/ScreenPrivacy';
 import TransferSendView from './TransferSendView';
 import TransferReceiveView from './TransferReceiveView';
@@ -19,6 +20,7 @@ import { palettes, type ThemePreference } from '../theme/lucidColors';
 import { LucidTypeScale } from '../theme/lucidFonts';
 import { ThemeContext, useTheme, useThemeMode } from '../theme/useTheme';
 import { loadApiUrl, loadThemePreference, POLL_INTERVAL_MS, saveThemePreference } from '../service/config';
+import { requireRelayAccess } from '../service/api';
 import { errorDetails, errorText } from '../service/errorDetails';
 import { pushAvailable, syncPushToken, watchPush } from '../service/Notifications';
 import * as Messenger from '../service/Messenger';
@@ -44,15 +46,6 @@ const inboxActions = {
 
 // How long the chat list highlights a changed identity.
 const MOVED_CHIP_MS = 3 * 24 * 60 * 60 * 1000;
-
-function LoadingView() {
-  const colors = palettes[useTheme()];
-  return (
-    <View style={{ flex: 1, backgroundColor: colors.surface, justifyContent: 'center' }}>
-      <ActivityIndicator color={colors.primary} />
-    </View>
-  );
-}
 
 export default function AppShell() {
   const [preference, setPreference] = useState<ThemePreference>('system');
@@ -107,21 +100,26 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [error, setError] = useState(initialError);
-  const [signupError, setSignupError] = useState('');
+  const signupFeedback = useInviteResponseError();
   const [pendingUsername, setPendingUsername] = useState<string>();
   const [showActivation, setShowActivation] = useState(true);
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushError, setPushError] = useState('');
-  const { access, checking, pollNow, refresh: checkAccess, claim, claimError } = useAccountAccess(account?.userId);
+  const recordError = useCallback((operation: string, e: unknown) => {
+    setError(`${operation}\n${errorDetails(e)}`);
+  }, []);
+  const { access, local, checking, pollNow, refresh: checkAccess, claim, claimError, onClaimEdit, restore, onRelayError } =
+    useAccountAccess(account?.userId, recordError);
   const accountUserId = access?.canUseApp ? account?.userId : undefined;
-  const needsActivation = access?.canClaimInvite && (showActivation || !access.canUseApp);
+  const localUserId = local ? account?.userId : accountUserId;
+  const needsActivation = access?.canClaimInvite && (!access.canUseApp || (showActivation && currentView !== 'chat'));
   // 'chats' also hosts signup and activation. Only known non-sensitive destinations may opt out.
-  const isChatList = currentView === 'chats' && !!accountUserId && !needsActivation;
+  const isChatList = currentView === 'chats' && !!localUserId && !needsActivation;
   const isGeneralSettings = currentView === 'settings' && !account;
   const security = useScreenSecurity(!isChatList && !isGeneralSettings);
   const chatSession = useRef(0);
   const selectedChatRef = useRef<Contact | null>(null);
-  selectedChatRef.current = currentView === 'chat' ? selectedChat : null;
+  selectedChatRef.current = currentView === 'chat' && localUserId && !needsActivation ? selectedChat : null;
 
   // Open and subscription reads share one ordering, including a quick reopen
   // of the same peer. A slow snapshot must not undo a newer delivery receipt.
@@ -139,19 +137,17 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
     }
   }, []);
 
-  const recordError = useCallback((operation: string, e: unknown) => {
-    setError(`${operation}\n${errorDetails(e)}`);
-  }, []);
-
-  const refresh = useCallback(async (isCurrent: () => boolean = () => true) => {
+  const refresh = useCallback(async (isCurrent: () => boolean = () => true, restoring = false) => {
     const savedAccount = await Messenger.getAccount();
     if (!savedAccount || !isCurrent()) return;
-    const [savedContacts, savedProfile] = await Promise.all([Messenger.getContacts(), Messenger.getProfile()]);
+    const [savedContacts, savedProfile] = await Promise.all([
+      Messenger.getContacts(), Messenger.getProfile(), restoring && restore(savedAccount.userId),
+    ]);
     if (!isCurrent()) return;
     setAccount(savedAccount);
     setContacts(savedContacts);
     setProfile(savedProfile);
-  }, []);
+  }, [restore]);
 
   useEffect(() => {
     if (startup !== 'loading') return;
@@ -164,7 +160,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
         const pending = await Messenger.getPendingUsername();
         if (!active) return;
         setPendingUsername(pending);
-        await refresh(() => active);
+        await refresh(() => active, true);
         if (active) setStartup('ready');
       } catch {
         if (!active) return;
@@ -183,18 +179,39 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
 
   useEffect(() => {
     setSafetyNumber(undefined);
-    if (!accountUserId) return;
+    if (!localUserId) return;
     let active = true;
     Messenger.getOwnSafetyNumber()
       .then((value) => { if (active) setSafetyNumber(value); })
       .catch((e: unknown) => recordError('Load safety number', e));
     return () => { active = false; };
-  }, [accountUserId, recordError]);
+  }, [localUserId, recordError]);
+
+  useEffect(() => {
+    if (!localUserId) return;
+    let active = true;
+    const unsubscribe = Messenger.subscribe(() => {
+      if (!active) return;
+      void refresh(() => active).catch((e: unknown) => { if (active) recordError('Refresh app data', e); });
+      const peer = selectedChatRef.current?.userId;
+      if (peer) void loadChatMessages(peer).catch((e: unknown) => { if (active) recordError('Load messages', e); });
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [localUserId, loadChatMessages, recordError, refresh]);
 
   useEffect(() => {
     if (!accountUserId) return;
-    Messenger.replenishPreKeys().catch((e: unknown) => recordError('Replenish prekeys', e));
-  }, [accountUserId, recordError]);
+    let active = true;
+    Messenger.replenishPreKeys().catch((e: unknown) => {
+      if (!active) return;
+      onRelayError(e);
+      recordError('Replenish prekeys', e);
+    });
+    return () => { active = false; };
+  }, [accountUserId, onRelayError, recordError]);
 
   useEffect(() => {
     if (currentView === 'chats') return;
@@ -230,7 +247,10 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
         failures = 0;
         nextPollAt = 0;
       } catch (e) {
-        if (active) recordError('Poll messages', e);
+        if (active) {
+          onRelayError(e);
+          recordError('Poll messages', e);
+        }
         failures++;
         nextPollAt = Date.now() + Math.min(POLL_INTERVAL_MS * 2 ** failures, 60000);
       } finally {
@@ -251,21 +271,13 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
         if (active) setPushEnabled(enabled);
       }).catch(showPushError);
     }
-    const unsubscribe = Messenger.subscribe(() => {
-      if (!active) return;
-      void refresh(() => active).catch((e: unknown) => { if (active) recordError('Refresh app data', e); });
-      const peer = selectedChatRef.current?.userId;
-      if (peer) void loadChatMessages(peer).catch((e: unknown) => { if (active) recordError('Load messages', e); });
-    });
     return () => {
       active = false;
       clearInterval(timer);
       pollNow.current = null;
       stopPush?.();
-      unsubscribe();
-      selectedChatRef.current = null;
     };
-  }, [accountUserId, checking, loadChatMessages, pollNow, recordError, refresh]);
+  }, [accountUserId, checking, onRelayError, pollNow, recordError]);
 
   const openChat = async (contact: Contact) => {
     chatSession.current++;
@@ -368,7 +380,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
 
   if (!account) {
     const signup = async (input?: { username: string; inviteCode: string }) => {
-      setSignupError('');
+      const reportSignupError = signupFeedback.begin();
       try {
         const saved = input
           ? await Messenger.register(input.username, input.inviteCode)
@@ -377,7 +389,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
         setAccount(saved);
         setCurrentView('chats');
       } catch (e) {
-        setSignupError(invitationError(e));
+        reportSignupError(e);
         try {
           setPendingUsername(await Messenger.getPendingUsername());
           setAccount(await Messenger.getAccount());
@@ -392,7 +404,8 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
         pendingUsername={pendingUsername}
         onRetry={() => signup()}
         onMoveFromOldPhone={pendingUsername ? undefined : () => setCurrentView('transfer')}
-        error={signupError}
+        error={signupFeedback.message}
+        onRequestEdit={signupFeedback.onEdit}
         onOpenSettings={() => setCurrentView('settings')}
         onSubmit={signup}
       />
@@ -406,6 +419,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
         username={account.username}
         onSubmit={claim}
         error={claimError}
+        onRequestEdit={onClaimEdit}
         onRefresh={checkAccess}
         onContinue={access.canUseApp ? () => setShowActivation(false) : undefined}
         onOpenSettings={() => setCurrentView('settings')}
@@ -414,7 +428,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   }
 
   // A replacement may invalidate this phone while it is waiting to finish cleanup.
-  if (!access?.canUseApp && !(currentView === 'transfer' && access === null)) {
+  if (!localUserId && !(currentView === 'transfer' && access === null)) {
     return present(
       <ScrollView style={{ backgroundColor: LucidColors.surface }}
         contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', padding: 24, gap: 16 }}>
@@ -464,11 +478,21 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   }
 
   const contact = contacts.find(c => c.userId === selectedChat?.userId) ?? selectedChat;
+  const connectionNotice = local && (
+    <Pressable accessibilityRole="button" disabled={local === 'connecting'} onPress={() => void checkAccess()}
+      style={{ minHeight: 44, flexShrink: 1, justifyContent: 'center', paddingHorizontal: 8 }}>
+      <Text accessibilityLiveRegion={local === 'offline' ? 'polite' : 'none'}
+        style={[LucidTypeScale.bodyMdMedium, { color: LucidColors.primary }]}>
+        {local === 'connecting' ? 'Connecting…' : 'Offline · Retry'}
+      </Text>
+    </Pressable>
+  );
   return present(
     <View style={{ flex: 1, backgroundColor: LucidColors.surface }}>
       {currentView === 'chat' && selectedChat && (
         <ChatView
           key={selectedChat.userId}
+          connectionNotice={connectionNotice}
           safetyNumber={contact?.fingerprint === contact?.rejectedFingerprint ? undefined : contact?.fingerprint}
           chatPartnerName={selectedChat.name}
           username={selectedChat.username}
@@ -478,7 +502,10 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
             isVerified: !!contact?.verifiedFingerprint && contact.verifiedFingerprint === contact.fingerprint,
             hasHeld: messages.some(m => m.held),
             onCompare: () => Messenger.compareIdentity(selectedChat.userId),
-            onMatch: Messenger.confirmIdentity,
+            onMatch: async review => {
+              if (review.heldIds.length) requireRelayAccess();
+              await Messenger.confirmIdentity(review);
+            },
             onMismatch: Messenger.cancelIdentity,
             onCancelHeld: () => Messenger.cancelHeldTexts(selectedChat.userId, messages.filter(m => m.held).map(m => m.id)),
           }}
@@ -491,11 +518,15 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
           onReadGrant={Messenger.getDeliveryGrant}
           onSetGrant={Messenger.setDeliveryGrant}
           onLoadPhoto={Messenger.getPhotoData}
-          onRetry={Messenger.retryMessage}
+          onRetry={async (peer, id) => {
+            requireRelayAccess();
+            await Messenger.retryMessage(peer, id);
+          }}
           onChoosePhoto={async () => {
             const session = chatSession.current;
             const jpeg = await pickChatPhoto();
             if (jpeg && chatSession.current === session && selectedChatRef.current?.userId === selectedChat.userId) {
+              requireRelayAccess();
               await Messenger.sendPhoto(selectedChat.userId, jpeg);
             }
           }}
@@ -524,6 +555,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
       )}
       {(currentView === 'chats' || currentView === 'newChat') && (
         <ChatOverview
+          connectionNotice={connectionNotice}
           isAddingChat={currentView === 'newChat'}
           onAddingChatChange={open => setCurrentView(open ? 'newChat' : 'chats')}
           chats={contacts.map((contact) => ({
@@ -547,6 +579,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
             });
           }}
           onAddChat={async (username) => {
+            if (local) throw new Error('Connect to the server to start a new chat.');
             try {
               await openChat(await Messenger.startChat(username));
             } catch (e) {

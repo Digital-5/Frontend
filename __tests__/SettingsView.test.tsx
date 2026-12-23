@@ -1,11 +1,11 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import { Share, StyleSheet } from 'react-native';
+import { Platform, Share, StyleSheet, ToastAndroid } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import InboxProtection from '../src/components/InboxProtection';
-import { ApiError } from '../src/service/api';
+import { ApiError, checkServer, type ServerCheck } from '../src/service/api';
 import { setApiUrl } from '../src/service/config';
 import SettingsView from '../src/views/SettingsView';
-import type { ThemePreference } from '../src/theme/lucidColors';
+import { palettes, type ThemePreference } from '../src/theme/lucidColors';
 import { ThemeContext } from '../src/theme/useTheme';
 
 jest.mock('react-native', () => ({
@@ -14,8 +14,12 @@ jest.mock('react-native', () => ({
   TextInput: 'TextInput',
   Switch: 'Switch',
   ScrollView: 'ScrollView',
+  Pressable: 'Pressable',
+  Platform: { OS: 'android', Version: 33 },
+  ToastAndroid: { show: jest.fn(), SHORT: 0 },
   TouchableOpacity: 'TouchableOpacity',
   ActivityIndicator: 'ActivityIndicator',
+  Animated: { Text: 'Text', Value: jest.fn() },
   Share: { share: jest.fn(async () => ({ action: 'sharedAction' })) },
   Alert: { alert: jest.fn() },
   AppState: {
@@ -71,6 +75,16 @@ const THEME_LABELS: Record<ThemePreference, string> = {
   dark: 'Dark',
 };
 
+function contrast(a: string, b: string) {
+  const luminance = (hex: string) => {
+    const channels = [1, 3, 5].map(index => parseInt(hex.slice(index, index + 2), 16) / 255)
+      .map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+  const x = luminance(a), y = luminance(b);
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+}
+
 test('large inbox actions use the first available width and reflow without reloading requests', async () => {
   const onReadRequests = jest.fn(async () => [{ senderId: 's1', username: 'reader', requestId: 'request-1' }]);
   render(<InboxProtection actions={{
@@ -115,8 +129,239 @@ describe('SettingsView account access', () => {
 
   const press = (label: string) => act(async () => { fireEvent.press(screen.getByLabelText(label)); });
 
+  it.each(['android', 'ios', 'web'] as const)('exposes Settings section headings on %s', async platform => {
+    const platformMock = jest.replaceProperty(Platform, 'OS', platform);
+    try {
+      const { props } = invitationSettings();
+      render(<SettingsView {...props} screenSecurity={{ enabled: true, busy: false, onChange: jest.fn() }} />);
+      await screen.findByText('Reachable');
+      const sections = ['Appearance', 'Privacy', 'Server', 'Account', 'Invitations', 'Inbox protection',
+        'Notifications', 'Developer diagnostics'];
+      for (const name of sections) {
+        const heading = screen.getByRole('header', { name });
+        if (platform === 'web') expect(heading.props['aria-level']).toBe(2);
+      }
+      expect(screen.queryByRole('header', { name: 'Backend base URL' })).toBeNull();
+    } finally {
+      platformMock.restore();
+    }
+  });
+
+  it.each(['android', 'web'] as const)('updates existing notification failure feedback on %s', async platform => {
+    const platformMock = jest.replaceProperty(Platform, 'OS', platform);
+    try {
+      const { props } = invitationSettings();
+      const onEnable = jest.fn(async () => {});
+      const failure = 'Allow notifications for D5 in Android settings and try again.';
+      const view = (error: string, enabled = false) => (
+        <SettingsView {...props} notifications={{ error, enabled, onEnable }} />
+      );
+      const { rerender } = render(view(''));
+      await screen.findByText('Reachable');
+      const expectLive = (feedback: ReturnType<typeof screen.getByText>) => {
+        if (platform === 'android') expect(feedback.props.accessibilityLiveRegion).toBe('polite');
+        else expect(feedback.props['aria-live']).toBe('polite');
+      };
+
+      await press('Enable notifications');
+      expect(onEnable).toHaveBeenCalledTimes(1);
+      rerender(view(failure));
+      const feedback = screen.getByText(failure);
+      expectLive(feedback);
+      expect(screen.getByLabelText('Enable notifications')).toBeEnabled();
+
+      rerender(view(''));
+      expect(screen.queryByText(failure)).toBeNull();
+      expect(feedback).toBeOnTheScreen();
+      expectLive(feedback);
+      await press('Enable notifications');
+      rerender(view(failure));
+      expect(screen.getByText(failure)).toBe(feedback);
+      expect(onEnable).toHaveBeenCalledTimes(2);
+
+      rerender(view('', true));
+      expect(screen.queryByText(failure)).toBeNull();
+      expect(screen.getByText('Enabled on this device')).toBeTruthy();
+    } finally {
+      platformMock.restore();
+    }
+  });
+
+  it('keeps the previous inbox mounted and locks decisions until refresh completes', async () => {
+    const { props } = invitationSettings();
+    const request = { senderId: 's1', username: 'reader', requestId: 'request-1' };
+    const onReadRequests = jest.fn(async () => [request]);
+    let finish!: () => void;
+    render(<SettingsView {...props} inboxActions={{ ...props.inboxActions, onReadRequests }} />);
+    const accept = await screen.findByLabelText('Accept request from reader');
+    onReadRequests.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve([]); }));
+    await press('Refresh requests');
+    expect(screen.getByLabelText('Accept request from reader')).toBe(accept);
+    expect(accept).toBeDisabled();
+    expect(screen.getByText('Inbox protection is on')).toBeTruthy();
+    expect(screen.getByLabelText('Refresh requests').props.accessibilityState.busy).toBe(true);
+    await press('Refresh requests');
+    await press('Accept request from reader');
+    expect(onReadRequests).toHaveBeenCalledTimes(2);
+    expect(props.inboxActions.onAccept).not.toHaveBeenCalled();
+    await act(async () => finish());
+    expect(screen.getByText('No pending requests')).toBeTruthy();
+    expect(screen.getByLabelText('Refresh requests')).toBeEnabled();
+  });
+
+  it('shows pending protection immediately and uses only the confirmed write to update the inbox', async () => {
+    const { props } = invitationSettings();
+    const { inboxActions } = props;
+    inboxActions.onReadProtection.mockResolvedValue(false);
+    let finish!: () => void;
+    inboxActions.onEnableProtection.mockImplementation(() => new Promise<void>(resolve => { finish = resolve; }));
+    render(<SettingsView {...props} />);
+    await screen.findByText('Inbox protection is off');
+    await press('Enable inbox protection');
+    expect(screen.getByRole('button', { name: 'Enable inbox protection', busy: true })).toBeDisabled();
+    expect(screen.queryByText('Inbox protection is on')).toBeNull();
+    expect(screen.getByText('No pending requests')).toBeTruthy();
+    await press('Enable inbox protection');
+    await act(async () => finish());
+    expect(screen.getByText('Inbox protection is on')).toBeTruthy();
+    expect(inboxActions.onEnableProtection).toHaveBeenCalledTimes(1);
+    expect(inboxActions.onReadProtection).toHaveBeenCalledTimes(1);
+    expect(inboxActions.onReadRequests).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks status quietly in the background and joins an in-flight check on demand', async () => {
+    jest.useFakeTimers();
+    const { props } = invitationSettings();
+    render(<SettingsView {...props} />);
+    await act(async () => {});
+    const lastStatus = screen.getByText('Reachable');
+    let finish!: (result: ServerCheck) => void;
+    jest.mocked(checkServer).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    act(() => jest.advanceTimersByTime(15_000));
+    expect(screen.getByLabelText('Check now')).toBeEnabled();
+    await press('Check now');
+    expect(screen.getByText('Reachable')).toBe(lastStatus);
+    expect(screen.getByLabelText('Check now')).toBeDisabled();
+    expect(checkServer).toHaveBeenCalledTimes(2);
+    await act(async () => finish({ state: 'Unreachable', checkedAt: Date.now(), durationMs: 1000 }));
+    expect(screen.getByText('Unreachable')).toBeTruthy();
+    expect(screen.getByLabelText('Check now')).toBeEnabled();
+  });
+
+  it('keeps the URL editor and authenticated controls mounted while saving and confirms save and reset inline', async () => {
+    const { actions, props, invite } = invitationSettings();
+    actions.onLoad.mockResolvedValue(invite);
+    const { rerender } = render(<SettingsView {...props} />);
+    const code = await screen.findByText(invite.inviteCode);
+    const editor = screen.getByDisplayValue('https://example.com');
+    let finish!: (url: string) => void;
+    jest.mocked(setApiUrl).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    fireEvent.changeText(editor, 'https://example.test');
+    await press('Save');
+    expect(screen.getByText(invite.inviteCode)).toBe(code);
+    expect(screen.getByLabelText('Copy code')).toBeDisabled();
+    expect(screen.getByLabelText('Refresh requests')).toBeDisabled();
+    expect(screen.getByLabelText('Reset')).toBeDisabled();
+    expect(screen.queryByText('Server URL saved.')).toBeNull();
+    await act(async () => {
+      finish('https://example.test');
+      rerender(<SettingsView {...props} isRestricted />);
+    });
+    expect(screen.getByText('Server URL saved.').props.accessibilityLiveRegion).toBe('polite');
+    expect(screen.getByDisplayValue('https://example.test')).toBe(editor);
+    expect(screen.queryByText(invite.inviteCode)).toBeNull();
+    await press('Reset');
+    expect(screen.getByDisplayValue('https://example.com')).toBe(editor);
+    expect(screen.getByText('Default URL restored.')).toBeTruthy();
+    fireEvent.changeText(editor, '');
+    expect(screen.queryByText('Default URL restored.')).toBeNull();
+  });
+
+  it('leaves URL selection alone inside the editor and releases it on an outside tap even without a soft keyboard', async () => {
+    const { props } = invitationSettings();
+    const input = { blur: jest.fn(), setSelection: jest.fn() };
+    render(<SettingsView {...props} />, { createNodeMock: node => node.type === 'TextInput' ? input : null });
+    await screen.findByText('Reachable');
+    const editor = screen.getByLabelText('Backend base URL');
+    fireEvent(editor, 'selectionChange', { nativeEvent: { selection: { start: 2, end: 9 } } });
+    fireEvent(editor, 'touchEnd', { target: input });
+    expect(input.blur).not.toHaveBeenCalled();
+    expect(input.setSelection).not.toHaveBeenCalled();
+    fireEvent(screen.getByText('Appearance'), 'touchEnd', { target: {} });
+    expect(input.blur).toHaveBeenCalledTimes(1);
+    fireEvent(editor, 'blur');
+    expect(input.setSelection).toHaveBeenCalledWith(2, 2);
+    expect(setApiUrl).not.toHaveBeenCalled();
+  });
+
+  it.each(['Save', 'Reset'])('blurs before %s and theme changes even when activated without touch', async action => {
+    const { props } = invitationSettings();
+    const input = { blur: jest.fn() };
+    const view = (mode: 'light' | 'dark') => (
+      <ThemeContext.Provider value={mode}>
+        <SettingsView {...props} themePreference={mode} />
+      </ThemeContext.Provider>
+    );
+    const { rerender } = render(view('dark'), { createNodeMock: node => node.type === 'TextInput' ? input : null });
+    await screen.findByText('Reachable');
+    const editor = screen.getByLabelText('Backend base URL');
+    fireEvent.changeText(editor, 'https://example.test');
+    await press(action);
+    expect(input.blur.mock.invocationCallOrder[0]).toBeLessThan(jest.mocked(setApiUrl).mock.invocationCallOrder[0]);
+    input.blur.mockClear();
+    await act(async () => { fireEvent.press(screen.getByText('Light')); });
+    expect(input.blur.mock.invocationCallOrder[0]).toBeLessThan(props.onChangeTheme.mock.invocationCallOrder[0]);
+    rerender(view('light'));
+    expect(screen.getByLabelText('Backend base URL')).toBe(editor);
+  });
+
+  it('shows account and diagnostic values as selectable text without inline copy buttons', async () => {
+    const { props } = invitationSettings();
+    render(<SettingsView {...props} />);
+    await screen.findByText('Reachable');
+    for (const [label, value] of [
+      ['username', 'reader'], ['server URL', 'https://example.com'], ['app build', '1.0.0 (1) · Development'], ['app ID', 'app.d5.test'],
+    ]) {
+      expect(screen.getByText(value).props.selectable).toBe(true);
+      expect(screen.queryByLabelText(`Copy ${label}`)).toBeNull();
+    }
+    expect(Clipboard.setStringAsync).not.toHaveBeenCalled();
+    expect(ToastAndroid.show).not.toHaveBeenCalled();
+  });
+
   describe('Screen security', () => {
     const toggle = () => screen.getByRole('switch', { name: 'Screen security' });
+
+    it.each(['light', 'dark'] as const)('draws the switch from theme tokens and keeps it legible in %s mode', async mode => {
+      const { props } = invitationSettings();
+      const view = (enabled: boolean) => (
+        <ThemeContext.Provider value={mode}>
+          <SettingsView {...props} screenSecurity={{ enabled, busy: false, onChange: jest.fn() }} />
+        </ThemeContext.Provider>
+      );
+      const { rerender } = render(view(true));
+      const verified = await screen.findByText('Verified account');
+      const colors = palettes[mode];
+      const card = colors.surfaceContainerLow;
+      const hitArea = StyleSheet.flatten(toggle().props.style);
+      expect(hitArea.minWidth).toBeGreaterThanOrEqual(48);
+      expect(hitArea.minHeight).toBeGreaterThanOrEqual(48);
+      for (const enabled of [true, false]) {
+        rerender(view(enabled));
+        const track = StyleSheet.flatten(screen.getByTestId('security-track', { includeHiddenElements: true }).props.style);
+        const thumb = StyleSheet.flatten(screen.getByTestId('security-thumb', { includeHiddenElements: true }).props.style);
+        expect(track.alignItems).toBe(enabled ? 'flex-end' : 'flex-start');
+        expect(track.backgroundColor).toBe(enabled ? colors.primaryDim : colors.surfaceContainerHigh);
+        expect(track.borderColor).toBe(enabled ? colors.primaryDim : colors.outline);
+        expect(thumb.backgroundColor).toBe(enabled ? colors.onAction : colors.onSurfaceVariant);
+        const inset = track.padding + track.borderWidth;
+        expect(thumb.height + 2 * inset).toBeLessThanOrEqual(track.height);
+        expect(thumb.width + 2 * inset).toBeLessThan(track.width);
+        expect(contrast(track.borderColor, card)).toBeGreaterThanOrEqual(3);
+        expect(contrast(thumb.backgroundColor, track.backgroundColor)).toBeGreaterThanOrEqual(3);
+      }
+      expect(contrast(StyleSheet.flatten(verified.props.style).color, card)).toBeGreaterThanOrEqual(4.5);
+    });
 
     it('omits the Privacy section when screen security is unavailable', async () => {
       const { props } = invitationSettings();
@@ -189,7 +434,7 @@ describe('SettingsView account access', () => {
       expect(actions.onCreate).not.toHaveBeenCalled();
       await press('Create invite code');
       const code = screen.getByText(invite.inviteCode);
-      expect(code.props.selectable).toBe(true);
+      expect(code.props.selectable).toBe(false);
       expect(code.props.numberOfLines).toBeUndefined();
       expect(screen.getByText(`Expires ${new Date(invite.expiresAt).toLocaleString()}`)).toBeTruthy();
       expect(screen.queryByText(invite.privateField)).toBeNull();

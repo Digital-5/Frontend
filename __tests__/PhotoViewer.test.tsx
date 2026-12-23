@@ -193,6 +193,21 @@ describe('PhotoViewerModal', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  test('VoiceOver escape from the photo calls onClose', () => {
+    const onClose = jest.fn();
+    render(
+      <PhotoViewerModal
+        visible
+        base64={SAMPLE_BASE64}
+        label="Received photo"
+        onClose={onClose}
+      />,
+    );
+
+    fireEvent(screen.getByLabelText('Received photo'), 'accessibilityEscape');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   test('Share calls sharePhoto with base64', async () => {
     jest.mocked(sharePhoto).mockResolvedValue(undefined);
     render(

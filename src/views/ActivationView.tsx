@@ -5,6 +5,7 @@ import { InviteForm, InviteScreen, useInviteAction, useInviteStyles } from './In
 type ActivationViewProps = {
   username: string;
   error?: string;
+  onRequestEdit?: () => void;
   onSubmit: (_inviteCode: string) => Promise<void>;
   onContinue?: () => void;
   onRefresh: () => Promise<void>;
@@ -12,7 +13,7 @@ type ActivationViewProps = {
 };
 
 export default function ActivationView({
-  username, error, onSubmit, onContinue, onRefresh, onOpenSettings,
+  username, error, onRequestEdit, onSubmit, onContinue, onRefresh, onOpenSettings,
 }: ActivationViewProps) {
   const styles = useInviteStyles();
   const action = useInviteAction();
@@ -28,7 +29,7 @@ export default function ActivationView({
         <Text style={styles.label}>Signed in as @{username}</Text>
         <Text style={styles.body}>Your existing chats and identity stay intact.</Text>
       </View>
-      <InviteForm isSignup={false} action={action} onSubmit={onSubmit} />
+      <InviteForm isSignup={false} action={action} onSubmit={onSubmit} onRequestEdit={onRequestEdit} />
       <ActionButton
         variant="secondary"
         label="Check again"

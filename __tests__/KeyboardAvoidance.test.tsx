@@ -5,15 +5,18 @@ import { chatProps } from '../test/chatProps';
 
 const keyboardListeners: Record<string, Set<() => void>> = {};
 let lastFlatListProps: any = null;
+const mockScrollToOffset = jest.fn();
 
 // This project runs Jest in Node: replace native host views and capture keyboard listeners.
 jest.mock('react-native', () => {
   const React = require('react');
   return {
     View: 'View', Text: 'Text', Image: 'Image', TextInput: 'TextInput', ActivityIndicator: 'ActivityIndicator',
+    Alert: { alert: jest.fn() },
     KeyboardAvoidingView: 'KeyboardAvoidingView', Modal: () => null, TouchableOpacity: 'TouchableOpacity',
     Pressable: 'Pressable', ScrollView: 'ScrollView',
     FlatList: (props: any) => {
+      React.useImperativeHandle(props.ref, () => ({ scrollToOffset: mockScrollToOffset }));
       lastFlatListProps = props;
       return React.createElement('View', {}, props.data.map((item: any) =>
         React.createElement(React.Fragment, { key: item.id }, props.renderItem({ item }))));
@@ -47,7 +50,6 @@ jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({
 jest.mock('../src/components', () => ({
   Icon: 'Icon', IdentityChangedNotice: () => null, SafetyNumber: () => null, ChatHeader: () => null,
 }));
-jest.mock('../src/components/PhotoAction', () => ({ PhotoAction: () => null }));
 jest.mock('../src/components/PhotoBubble', () => ({ PhotoBubble: () => null }));
 jest.mock('../src/components/PhotoViewerModal', () => ({ PhotoViewerModal: () => null }));
 jest.mock('../src/components/MessageMeta', () => ({ MessageMeta: () => null }));
@@ -80,6 +82,21 @@ describe.each(Object.entries(views))('%s on Android', (_name, View) => {
 });
 
 describe('ChatView input bar sizing and scroll behavior', () => {
+  it('delays the chat loading indicator without replacing the messages area', () => {
+    jest.useFakeTimers();
+    try {
+      render(<ChatView {...chatProps} loadingMessages />);
+      expect(screen.getByTestId('chat-messages-area')).toBeTruthy();
+      expect(screen.UNSAFE_queryByType('ActivityIndicator' as any)).toBeNull();
+      act(() => jest.advanceTimersByTime(199));
+      expect(screen.queryByRole('progressbar', { name: 'Loading' })).toBeNull();
+      act(() => jest.advanceTimersByTime(1));
+      expect(screen.getByRole('progressbar', { name: 'Loading' })).toBeTruthy();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('uses minHeight without a fixed height on the input bar BlurView', () => {
     render(<ChatView {...chatProps} />);
     const inputBar = screen.UNSAFE_getByType('BlurView' as any);
@@ -127,7 +144,7 @@ describe('ChatView input bar sizing and scroll behavior', () => {
     expect(lastFlatListProps.bounces).toBe(true);
     expect(lastFlatListProps.overScrollMode).toBe('always');
     expect(lastFlatListProps.keyboardShouldPersistTaps).toBe('handled');
-    expect(lastFlatListProps.maintainVisibleContentPosition).toEqual({ minIndexForVisible: 0 });
+    expect(lastFlatListProps.maintainVisibleContentPosition).toBeUndefined();
     expect(lastFlatListProps.data.map((item: { id: string }) => item.id)).toEqual(['second', 'first']);
   });
 
@@ -140,6 +157,128 @@ describe('ChatView input bar sizing and scroll behavior', () => {
     fireEvent(review, 'layout', { nativeEvent: { layout: { height: 64 } } });
     expect(lastFlatListProps.contentContainerStyle.paddingBottom).toBe(original.paddingBottom + 64);
     expect(lastFlatListProps.contentContainerStyle.paddingTop).toBe(original.paddingTop);
+  });
+
+  const older = { id: 'older', text: 'Older message', timestamp: 1000, isSent: false };
+  const latest = { id: 'latest', text: 'Latest message', timestamp: 2000, isSent: false };
+  const incoming = { id: 'incoming', text: 'Incoming message', timestamp: 3000, isSent: false };
+  const scroll = (y: number) => act(() => lastFlatListProps.onScroll({ nativeEvent: { contentOffset: { y } } }));
+
+  beforeEach(() => mockScrollToOffset.mockClear());
+
+  it('follows incoming messages near the latest edge after layout without animation', () => {
+    const { rerender } = render(<ChatView {...chatProps} messages={[older, latest]} />);
+    scroll(12);
+    rerender(<ChatView {...chatProps} messages={[older, latest, incoming]} />);
+
+    // The native list must not preserve an old row over the latest edge here.
+    expect(lastFlatListProps.maintainVisibleContentPosition).toBeUndefined();
+    mockScrollToOffset.mockClear();
+    act(() => lastFlatListProps.onContentSizeChange?.(360, 950));
+    expect(mockScrollToOffset).toHaveBeenLastCalledWith({ offset: 0, animated: false });
+  });
+
+  it('does not snap back when old rows resize near the latest edge after following an arrival', () => {
+    const { rerender } = render(<ChatView {...chatProps} messages={[older, latest]} />);
+    act(() => lastFlatListProps.onContentSizeChange?.(360, 900));
+    rerender(<ChatView {...chatProps} messages={[older, latest, incoming]} />);
+    act(() => lastFlatListProps.onContentSizeChange?.(360, 950));
+
+    scroll(12);
+    mockScrollToOffset.mockClear();
+    act(() => lastFlatListProps.onContentSizeChange?.(360, 1100));
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
+  });
+
+  it('jumps to a new outgoing text row, not to incoming rows while waiting for the send', () => {
+    const onSend = jest.fn();
+    const { rerender } = render(<ChatView {...chatProps} onSend={onSend} messages={[older, latest]} />);
+    scroll(80);
+    fireEvent.changeText(screen.getByPlaceholderText('Type a message...'), '  My message  ');
+    fireEvent.press(screen.getByLabelText('Send message'));
+    expect(onSend).toHaveBeenCalledWith('My message');
+
+    rerender(<ChatView {...chatProps} onSend={onSend} messages={[older, latest, incoming]} />);
+    act(() => lastFlatListProps.onContentSizeChange?.(360, 950));
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
+    expect(screen.getByTestId('chat-scroll-to-bottom')).toBeTruthy();
+
+    const sent = { id: 'sent', text: 'My message', timestamp: 4000, isSent: true, pending: true };
+    const nextIncoming = { ...incoming, id: 'next', timestamp: 5000 };
+    rerender(<ChatView {...chatProps} onSend={onSend} messages={[older, latest, incoming, sent, nextIncoming]} />);
+    expect(mockScrollToOffset).toHaveBeenLastCalledWith({ offset: 0, animated: false });
+    expect(lastFlatListProps.maintainVisibleContentPosition).toBeUndefined();
+    expect(screen.queryByTestId('chat-scroll-to-bottom')).toBeNull();
+
+    mockScrollToOffset.mockClear();
+    act(() => lastFlatListProps.onContentSizeChange?.(360, 1000));
+    expect(mockScrollToOffset).toHaveBeenLastCalledWith({ offset: 0, animated: false });
+
+    scroll(80);
+    mockScrollToOffset.mockClear();
+    rerender(<ChatView {...chatProps} onSend={onSend}
+      messages={[older, latest, incoming, { ...sent, pending: false, failed: true }, nextIncoming]} />);
+    act(() => lastFlatListProps.onContentSizeChange?.(360, 1000));
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
+    expect(screen.getByTestId('chat-scroll-to-bottom')).toBeTruthy();
+  });
+
+  it('does not leave history when the photo picker closes without publishing a row', async () => {
+    const onChoosePhoto = jest.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('photo failed'));
+    const { rerender } = render(<ChatView {...chatProps} onChoosePhoto={onChoosePhoto} messages={[older, latest]} />);
+    scroll(80);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await act(async () => fireEvent.press(screen.getByRole('button', { name: 'Choose a photo' })));
+      expect(mockScrollToOffset).not.toHaveBeenCalled();
+    }
+    expect(onChoosePhoto).toHaveBeenCalledTimes(2);
+    rerender(<ChatView {...chatProps} onChoosePhoto={onChoosePhoto} messages={[older, latest, incoming]} />);
+    act(() => lastFlatListProps.onContentSizeChange?.(360, 950));
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
+    expect(screen.getByTestId('chat-scroll-to-bottom')).toBeTruthy();
+  });
+
+  it('jumps when a chosen photo publishes an uploading row, without waiting for a receipt', async () => {
+    const onChoosePhoto = jest.fn(() => new Promise<void>(() => {}));
+    const { rerender } = render(<ChatView {...chatProps} onChoosePhoto={onChoosePhoto} messages={[older, latest]} />);
+    scroll(80);
+    fireEvent.press(screen.getByRole('button', { name: 'Choose a photo' }));
+    expect(onChoosePhoto).toHaveBeenCalledTimes(1);
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
+
+    const photo = { id: 'photo', text: 'Photo', timestamp: 3000, isSent: true,
+      photo: { state: 'uploading' as const, transfer: 'transfer' } };
+    rerender(<ChatView {...chatProps} onChoosePhoto={onChoosePhoto} messages={[older, latest, photo]} />);
+    expect(mockScrollToOffset).toHaveBeenLastCalledWith({ offset: 0, animated: false });
+  });
+
+  it('preserves older rows on arrival and offers an accessible jump back to latest', () => {
+    const { rerender } = render(<ChatView {...chatProps} messages={[older, latest]} />);
+    // Even a modest scroll back should leave the jump reachable.
+    scroll(80);
+    rerender(<ChatView {...chatProps} messages={[older, latest, incoming]} />);
+    act(() => lastFlatListProps.onContentSizeChange?.(360, 950));
+
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
+    expect(lastFlatListProps.maintainVisibleContentPosition).toEqual({ minIndexForVisible: 0 });
+    fireEvent.press(screen.getByRole('button', { name: 'Scroll to latest messages' }));
+    expect(mockScrollToOffset).toHaveBeenLastCalledWith({ offset: 0, animated: false });
+
+    scroll(0);
+    expect(screen.queryByTestId('chat-scroll-to-bottom')).toBeNull();
+    mockScrollToOffset.mockClear();
+    rerender(<ChatView {...chatProps} messages={[older, latest, incoming, { ...incoming, id: 'next' }]} />);
+    act(() => lastFlatListProps.onContentSizeChange?.(360, 1000));
+    expect(mockScrollToOffset).toHaveBeenLastCalledWith({ offset: 0, animated: false });
+  });
+
+  it('follows a new latest message in an unchanged-size snapshot but not a status-only update', () => {
+    const { rerender } = render(<ChatView {...chatProps} messages={[older, latest]} />);
+    rerender(<ChatView {...chatProps} messages={[older, { ...latest, pending: true }]} />);
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
+
+    rerender(<ChatView {...chatProps} messages={[latest, incoming]} />);
+    expect(mockScrollToOffset).toHaveBeenLastCalledWith({ offset: 0, animated: false });
   });
 
   it('shows the scroll-to-bottom button only when scrolled up past the threshold', () => {

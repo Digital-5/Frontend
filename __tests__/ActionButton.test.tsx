@@ -1,0 +1,152 @@
+import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { AccessibilityInfo, ActivityIndicator, StyleSheet } from 'react-native';
+import { LinearGradient } from 'expo-linear-gradient';
+import ActionButton from '../src/components/ActionButton';
+import Icon from '../src/components/Icon';
+
+jest.mock('react-native', () => ({
+  View: 'View', Text: 'Text', Pressable: 'Pressable', TouchableOpacity: 'TouchableOpacity',
+  ActivityIndicator: 'ActivityIndicator',
+  AccessibilityInfo: {
+    isReduceMotionEnabled: jest.fn(async () => false),
+    addEventListener: jest.fn(() => ({ remove: jest.fn() })),
+  },
+  StyleSheet: {
+    create: (styles: unknown) => styles,
+    flatten: (style: unknown) => Array.isArray(style) ? Object.assign({}, ...style.flat(Infinity).filter(Boolean)) : style,
+  },
+}));
+jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
+jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'LinearGradient' }));
+
+Object.assign(globalThis, { IS_REACT_NATIVE_TEST_ENVIRONMENT: true, __DEV__: true });
+
+const advance = (ms: number) => act(() => { jest.advanceTimersByTime(ms); });
+const spinner = () => screen.UNSAFE_queryByType(ActivityIndicator);
+
+it('uses a static progress glyph when reduced motion is enabled', async () => {
+  jest.mocked(AccessibilityInfo.isReduceMotionEnabled).mockResolvedValueOnce(true);
+  render(<ActionButton label="Save" busy onPress={jest.fn()} />);
+  advance(200);
+  await act(async () => {});
+  expect(spinner()).toBeNull();
+  expect(screen.UNSAFE_getByType(Icon).props.name).toBe('clock');
+  expect(screen.getByRole('button', { name: 'Save', busy: true })).toBeDisabled();
+});
+
+beforeEach(() => {
+  jest.useFakeTimers();
+  jest.mocked(AccessibilityInfo.isReduceMotionEnabled).mockResolvedValue(true);
+});
+afterEach(() => { jest.useRealTimers(); });
+
+it('locks Save and Reset immediately without flashing the gradient or label on short writes', () => {
+  const onSave = jest.fn();
+  const buttons = (action?: 'save' | 'reset') => (
+    <>
+      <ActionButton deferBusyFeedback label="Save" busy={action === 'save'} disabled={!!action} onPress={onSave} />
+      <ActionButton deferBusyFeedback label="Reset" variant="secondary" busy={action === 'reset'} disabled={!!action} onPress={jest.fn()} />
+    </>
+  );
+  const { rerender } = render(buttons());
+  const gradient = screen.UNSAFE_getByType(LinearGradient);
+  const save = screen.getByText('Save');
+  const reset = screen.getByText('Reset');
+  const resetStyle = reset.props.style;
+  fireEvent.press(screen.getByLabelText('Save'));
+  expect(onSave).toHaveBeenCalledTimes(1);
+
+  for (const action of ['save', 'reset'] as const) {
+    rerender(buttons(action));
+    expect(screen.getByRole('button', { name: 'Save', busy: action === 'save' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Reset', busy: action === 'reset' })).toBeDisabled();
+    advance(199);
+    expect(spinner()).toBeNull();
+    expect(screen.UNSAFE_getByType(LinearGradient)).toBe(gradient);
+    expect(screen.getByText('Save')).toBe(save);
+    expect(screen.getByText('Reset')).toBe(reset);
+    expect(reset.props.style).toEqual(resetStyle);
+    rerender(buttons());
+    expect(screen.getByLabelText('Save')).toBeEnabled();
+    expect(screen.getByLabelText('Reset')).toBeEnabled();
+  }
+  advance(500);
+  expect(spinner()).toBeNull();
+});
+
+it('shows slow progress without moving the label or replacing the icon, even across rerenders', async () => {
+  jest.mocked(AccessibilityInfo.isReduceMotionEnabled).mockResolvedValue(false);
+  const check = (busy: boolean) => (
+    <ActionButton deferBusyFeedback label="Check now" variant="secondary" icon="refresh" busy={busy} onPress={jest.fn()} />
+  );
+  const { rerender } = render(check(false));
+  const label = screen.getByText('Check now');
+  const icon = screen.UNSAFE_getByType(Icon);
+  const buttonStyle = label.parent?.props.style;
+  await act(async () => { rerender(check(true)); });
+  advance(100);
+  rerender(check(true));
+  advance(99);
+  expect(spinner()).toBeNull();
+  advance(1);
+  expect(spinner()?.parent).toHaveStyle({ position: 'absolute' });
+  expect(screen.UNSAFE_getByType(Icon)).toBe(icon);
+  expect(screen.getByText('Check now')).toBe(label);
+  expect(label.parent?.props.style).toEqual(buttonStyle);
+
+  rerender(check(false));
+  expect(screen.getByRole('button', { name: 'Check now', busy: false })).toBeEnabled();
+  expect(spinner()).toBeNull();
+});
+
+it('starts a fresh delay on retry, including when the button stays disabled', async () => {
+  jest.mocked(AccessibilityInfo.isReduceMotionEnabled).mockResolvedValue(false);
+  const save = (busy: boolean) => (
+    <ActionButton deferBusyFeedback label="Save" busy={busy} disabled onPress={jest.fn()} />
+  );
+  const { rerender, unmount } = render(save(true));
+  await act(async () => { jest.advanceTimersByTime(200); });
+  expect(spinner()).not.toBeNull();
+  rerender(save(false));
+  expect(spinner()).toBeNull();
+  rerender(save(true));
+  advance(199);
+  expect(spinner()).toBeNull();
+  unmount();
+  expect(jest.getTimerCount()).toBe(0);
+});
+
+it.each(['primary', 'inline'] as const)('keeps a fast %s action visually stable while locked', (variant) => {
+  const onPress = jest.fn();
+  const button = (busy: boolean) => (
+    <ActionButton label={busy ? 'Creating…' : 'Create account'} variant={variant} icon="refresh" busy={busy} onPress={onPress} />
+  );
+  const { rerender } = render(button(false));
+  const idle = screen.getByRole('button', { name: 'Create account' });
+  fireEvent.press(idle);
+  const label = screen.getByText('Create account');
+  const icon = screen.UNSAFE_getByType(Icon);
+  const faceStyle = () => {
+    const style = label.parent?.props.style;
+    return StyleSheet.flatten(typeof style === 'function' ? style({ pressed: false }) : style);
+  };
+  const face = faceStyle();
+  const labelStyle = label.props.style;
+
+  rerender(button(true));
+  advance(199);
+  const pending = screen.getByRole('button', { name: 'Create account', busy: true });
+  expect(pending).toBeDisabled();
+  fireEvent.press(pending);
+  expect(onPress).toHaveBeenCalledTimes(1);
+  expect(spinner()).toBeNull();
+  expect(screen.getByText('Create account')).toBe(label);
+  expect(screen.UNSAFE_getByType(Icon)).toBe(icon);
+  expect(faceStyle()).toEqual(face);
+  expect(label.props.style).toEqual(labelStyle);
+
+  rerender(button(false));
+  expect(screen.getByRole('button', { name: 'Create account', busy: false })).toBeEnabled();
+  advance(500);
+  expect(spinner()).toBeNull();
+});

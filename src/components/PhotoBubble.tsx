@@ -74,7 +74,6 @@ export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPres
       accessibilityLabel={messageAccessibilityLabel(message)}
       accessibilityHint={state === 'permissionRequired' ? DELIVERY_DENIED_HINT :
         retryable ? 'Double tap to retry sending' : canOpen ? 'Double tap to view photo' : undefined}
-      needsOffscreenAlphaCompositing={status === 'sending'}
       style={[styles.bubble, isSent ? styles.sent : styles.received,
         status === 'failed' && styles.failed, status === 'sending' && styles.pending]}>
       {uri ? <Image accessible accessibilityLabel={label}
@@ -93,7 +92,7 @@ const useStyles = themedStyles(colors => StyleSheet.create({
   sent: { alignSelf: 'flex-end', backgroundColor: colors.sentBubble },
   received: { alignSelf: 'flex-start', backgroundColor: colors.receivedBubble },
   failed: { backgroundColor: colors.outline },
-  pending: { opacity: 0.6 },
+  pending: { backgroundColor: colors.pendingSentBubble },
   image: { width: 196, height: 148, maxWidth: '100%', borderRadius: 8 },
   sentText: { color: colors.onAction },
   receivedText: { color: colors.onReceivedBubble },

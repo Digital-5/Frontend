@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Alert, AppState, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, useWindowDimensions, View } from 'react-native';
+import { Alert, AppState, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { palettes, type ThemePreference } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
@@ -37,9 +37,14 @@ type Props = {
 
 const SERVER_CHECK_INTERVAL_MS = 15000;
 
+function SectionHeading({ children }: { children: string }) {
+  const styles = useStyles();
+  const webHeading = Platform.OS === 'web' ? { 'aria-level': 2 } : undefined;
+  return <Text accessibilityRole="header" {...webHeading} style={styles.sectionLabel}>{children}</Text>;
+}
+
 function ScreenSecurityCard({ enabled, busy, onChange }: ScreenSecuritySetting) {
   const styles = useStyles();
-  const colors = palettes[useTheme()];
   const [isFocused, setFocused] = useState(false);
   const [status, setStatus] = useState<'idle' | 'saving' | 'failed'>('idle');
   const isBusy = busy || status === 'saving';
@@ -61,7 +66,7 @@ function ScreenSecurityCard({ enabled, busy, onChange }: ScreenSecuritySetting) 
 
   return (
     <>
-      <Text accessibilityRole="header" style={styles.sectionLabel}>Privacy</Text>
+      <SectionHeading>Privacy</SectionHeading>
       <View style={[styles.card, styles.privacyCard]}>
         <View style={styles.switchRow}>
           <Text accessible={false} style={styles.rowValue}>Screen security</Text>
@@ -78,10 +83,14 @@ function ScreenSecurityCard({ enabled, busy, onChange }: ScreenSecuritySetting) 
               onValueChange={change}
               onFocus={() => setFocused(true)}
               onBlur={() => setFocused(false)}
-              trackColor={{ false: colors.outline, true: colors.tertiaryText }}
-              thumbColor={colors.surface}
               style={styles.securitySwitch}
             />
+            {/* Keep native input and accessibility, but avoid Android's multiply tint and overhanging thumb. */}
+            <View pointerEvents="none" aria-hidden style={styles.switchFace}>
+              <View testID="security-track" style={[styles.switchTrack, enabled && styles.switchTrackOn]}>
+                <View testID="security-thumb" style={[styles.switchThumb, enabled && styles.switchThumbOn]} />
+              </View>
+            </View>
           </View>
         </View>
         {status === 'failed' && (
@@ -102,9 +111,10 @@ function ScreenSecurityCard({ enabled, busy, onChange }: ScreenSecuritySetting) 
 
 function ServerStatus({ baseUrl }: { baseUrl: string }) {
   const styles = useStyles();
-  const [result, setResult] = useState<ServerCheck | null>(null);
-  const [checking, setChecking] = useState(true);
-  const [refresh, setRefresh] = useState(0);
+  const [last, setLast] = useState<{ url: string; result: ServerCheck }>();
+  const result = last?.url === baseUrl ? last.result : undefined;
+  const [manual, setManual] = useState(false);
+  const checkNow = useRef<() => void>(() => {});
 
   useEffect(() => {
     let active = true;
@@ -112,13 +122,17 @@ function ServerStatus({ baseUrl }: { baseUrl: string }) {
     const run = async () => {
       if (!active || running) return;
       running = true;
-      setChecking(true);
       const next = await checkServer(baseUrl);
       if (active) {
-        setResult(next);
-        setChecking(false);
+        setLast({ url: baseUrl, result: next });
+        setManual(false);
       }
       running = false;
+    };
+    // A tap during a background check joins that check rather than starting a second one.
+    checkNow.current = () => {
+      setManual(true);
+      void run();
     };
     void run();
     const timer = setInterval(() => {
@@ -132,29 +146,27 @@ function ServerStatus({ baseUrl }: { baseUrl: string }) {
       clearInterval(timer);
       appState.remove();
     };
-  }, [baseUrl, refresh]);
+  }, [baseUrl]);
 
   return (
     <View style={styles.card}>
       <Text style={styles.rowLabel}>Server status</Text>
-      <Text accessibilityLiveRegion="polite" style={styles.rowValue}>
+      <Text accessibilityLiveRegion={result ? 'polite' : 'none'} style={styles.rowValue}>
         {result?.state ?? 'Checking…'}
       </Text>
       <Text selectable style={styles.rowValueSmall}>{baseUrl}</Text>
-      {result && (
-        <>
-          <Text style={styles.hint}>
-            {result.httpStatus ? `HTTP ${result.httpStatus} · ` : ''}
-            {result.readiness ? `${result.readiness} · ` : ''}
-            {result.durationMs} ms · Checked at {new Date(result.checkedAt).toLocaleTimeString()}
-          </Text>
-          {!!result.details && <ErrorDetails source="server" details={result.details} />}
-        </>
-      )}
       <View style={styles.rowGap}>
-        <ActionButton variant="secondary" busy={checking} label={checking ? 'Checking now…' : 'Check now'}
-          onPress={() => setRefresh(value => value + 1)} />
+        <ActionButton variant="secondary" icon="refresh" busy={!result || manual} deferBusyFeedback label="Check now"
+          onPress={() => checkNow.current()} />
       </View>
+      {result && (
+        <Text style={styles.hint}>
+          {result.httpStatus ? `HTTP ${result.httpStatus} · ` : ''}
+          {result.readiness ? `${result.readiness} · ` : ''}
+          {result.durationMs} ms · Checked at {new Date(result.checkedAt).toLocaleTimeString()}
+        </Text>
+      )}
+      {!!result?.details && <ErrorDetails source="server" details={result.details} />}
     </View>
   );
 }
@@ -171,38 +183,46 @@ export default function SettingsView({
   const stackOptions = width - 72 < 3 * 76 * Math.max(fontScale, 1) + 16;
   const [baseUrl, setBaseUrl] = useState(getApiUrl);
   const [url, setUrl] = useState(baseUrl);
-  const [saved, setSaved] = useState(false);
-  const [savingUrl, setSavingUrl] = useState(false);
+  const urlInput = useRef<TextInput>(null);
+  const selectionStart = useRef<number | null>(null);
+  const [urlNotice, setUrlNotice] = useState<{ text: string; error?: boolean }>();
+  const [urlAction, setUrlAction] = useState<'save' | 'reset'>();
+  const savingUrl = !!urlAction;
+  const writing = useRef(false);
   const [savingTheme, setSavingTheme] = useState(false);
   const [enabling, setEnabling] = useState(false);
   const [crashReport, setCrashReport] = useState('');
   const { appVersion, appBuildNumber, appId } = getAppStats();
-  const hasServerAccess = !!account && !isRestricted && !savingUrl;
+  const hasServerAccess = !!account && !isRestricted;
   const invitations = hasServerAccess && !onActivateAccount ? invitationActions : undefined;
 
   useEffect(() => {
     loadCrashReport().then(setCrashReport).catch((e: unknown) => onError('Load crash report', e));
   }, [onError]);
 
-  const save = async (value: string) => {
-    if (savingUrl) return;
-    setSavingUrl(true);
-    setSaved(false);
+  const save = async (action: 'save' | 'reset') => {
+    if (writing.current) return;
+    urlInput.current?.blur();
+    writing.current = true;
+    setUrlAction(action);
+    setUrlNotice(undefined);
     try {
-      const applied = await setApiUrl(value);
+      const applied = await setApiUrl(action === 'reset' ? '' : url);
       setBaseUrl(applied);
       setUrl(applied);
-      setSaved(true);
+      setUrlNotice({ text: action === 'reset' ? 'Default URL restored.' : 'Server URL saved.' });
       if (applied !== baseUrl) onServerChange?.();
     } catch (e) {
       onError('Save server URL', e);
-      Alert.alert('Could not save server URL', errorText(e));
+      setUrlNotice({ text: `Could not save server URL. ${errorText(e)}`, error: true });
     } finally {
-      setSavingUrl(false);
+      writing.current = false;
+      setUrlAction(undefined);
     }
   };
 
   const changeTheme = async (nextPreference: ThemePreference) => {
+    urlInput.current?.blur();
     if (nextPreference === themePreference || savingTheme) return;
     setSavingTheme(true);
     try {
@@ -216,14 +236,18 @@ export default function SettingsView({
   };
 
   return (
-    <View style={styles.container}>
+    <View style={styles.container} onTouchEnd={event => {
+      // Android Back can hide the keyboard without blurring the field.
+      if (event.target !== urlInput.current) urlInput.current?.blur();
+    }}>
       <ScreenHeader title="Settings" onBack={onBack} />
 
       <ScrollView
+        keyboardDismissMode="on-drag"
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + 24 }]}
       >
-        <Text style={styles.sectionLabel}>Appearance</Text>
+        <SectionHeading>Appearance</SectionHeading>
         <View style={styles.card}>
           <Text style={styles.rowLabel}>Color mode</Text>
           <View style={[styles.options, stackOptions && styles.stackedOptions]}>
@@ -255,15 +279,54 @@ export default function SettingsView({
 
         {screenSecurity && <ScreenSecurityCard {...screenSecurity} />}
 
+        {/* Keep the editor above sections that disappear while access to a new server is checked. */}
+        <SectionHeading>Server</SectionHeading>
+        <View style={styles.card}>
+          <Text style={styles.rowLabel}>Backend base URL</Text>
+          <TextInput
+            ref={urlInput}
+            keyboardAppearance={mode}
+            accessibilityLabel="Backend base URL"
+            style={styles.input}
+            value={url}
+            onSelectionChange={({ nativeEvent: { selection } }) => {
+              selectionStart.current = selection.start === selection.end ? null : selection.start;
+            }}
+            onBlur={() => {
+              const start = selectionStart.current;
+              if (Platform.OS === 'android' && start !== null) urlInput.current?.setSelection(start, start);
+              selectionStart.current = null;
+            }}
+            onChangeText={(value) => { setUrl(value); setUrlNotice(undefined); }}
+            editable={!savingUrl}
+            autoCapitalize="none"
+            autoCorrect={false}
+            keyboardType="url"
+            returnKeyType="done"
+            placeholder={DEFAULT_API_URL}
+            placeholderTextColor={colors.onSurfaceVariant}
+          />
+          <View style={styles.rowGap}>
+            <ActionRow>
+              <ActionButton label="Save" disabled={savingUrl} busy={urlAction === 'save'} deferBusyFeedback onPress={() => void save('save')} />
+              <ActionButton label="Reset" variant="secondary" disabled={savingUrl} busy={urlAction === 'reset'} deferBusyFeedback onPress={() => void save('reset')} />
+            </ActionRow>
+          </View>
+          <Text accessibilityLiveRegion="polite" style={[styles.urlNotice, urlNotice?.error && styles.error]}>
+            {urlNotice?.text ?? ' '}
+          </Text>
+          <Text style={styles.rowLabel}>Default: {DEFAULT_API_URL}</Text>
+        </View>
+
         {account && (
           <>
-            <Text style={styles.sectionLabel}>Account</Text>
+            <SectionHeading>Account</SectionHeading>
             <View style={styles.card}>
               <Text style={styles.rowLabel}>Username</Text>
               <Text selectable style={styles.rowValue}>{account.username}</Text>
               {invitations && (
                 <View accessible accessibilityLabel="Verified account" style={styles.verified}>
-                  <Icon name="checkmark-single" size={17} color={colors.tertiaryText} />
+                  <Icon name="verify" size={17} color={colors.primary} />
                   <Text style={styles.verifiedText}>Verified account</Text>
                 </View>
               )}
@@ -276,9 +339,9 @@ export default function SettingsView({
             </View>
             {invitations && (
               <>
-                <Text style={styles.sectionLabel}>Invitations</Text>
+                <SectionHeading>Invitations</SectionHeading>
                 <View style={styles.card}>
-                  <Invitations key={`${baseUrl}:${account.userId}`} actions={invitations} />
+                  <Invitations key={`${baseUrl}:${account.userId}`} actions={invitations} disabled={savingUrl} />
                 </View>
               </>
             )}
@@ -287,16 +350,16 @@ export default function SettingsView({
 
         {hasServerAccess && (
           <>
-            <Text style={styles.sectionLabel}>Inbox protection</Text>
+            <SectionHeading>Inbox protection</SectionHeading>
             <View style={styles.card}>
-              <InboxProtection key={`${baseUrl}:${account.userId}`} actions={inboxActions} />
+              <InboxProtection key={`${baseUrl}:${account.userId}`} actions={inboxActions} disabled={savingUrl} />
             </View>
           </>
         )}
 
         {notifications && hasServerAccess && (
           <>
-            <Text style={styles.sectionLabel}>Notifications</Text>
+            <SectionHeading>Notifications</SectionHeading>
             <View style={styles.card}>
               <Text style={styles.rowValueSmall}>Alerts never show the sender or message text.</Text>
               {notifications.enabled && !notifications.error ? (
@@ -307,6 +370,7 @@ export default function SettingsView({
                     label={enabling ? 'Enabling…' : 'Enable notifications'}
                     variant="secondary"
                     busy={enabling}
+                    disabled={savingUrl}
                     onPress={async () => {
                       setEnabling(true);
                       try {
@@ -318,42 +382,24 @@ export default function SettingsView({
                   />
                 </View>
               )}
-              {!!notifications.error && <Text style={[styles.rowValueSmall, styles.error]}>{notifications.error}</Text>}
+              {/* Keep the live region mounted so failures update its contents in place. */}
+              <Text
+                accessibilityLiveRegion={Platform.OS === 'android' ? 'polite' : undefined}
+                aria-live={Platform.OS === 'web' ? 'polite' : undefined}
+                style={[styles.rowValueSmall, styles.error]}
+              >
+                {notifications.error}
+              </Text>
             </View>
           </>
         )}
 
-        <Text style={styles.sectionLabel}>Server</Text>
-        <View style={styles.card}>
-          <Text style={styles.rowLabel}>Backend base URL</Text>
-          <TextInput
-            keyboardAppearance={mode}
-            accessibilityLabel="Backend base URL"
-            style={styles.input}
-            value={url}
-            onChangeText={(value) => { setUrl(value); setSaved(false); }}
-            editable={!savingUrl}
-            autoCapitalize="none"
-            autoCorrect={false}
-            keyboardType="url"
-            placeholder={DEFAULT_API_URL}
-            placeholderTextColor={colors.onSurfaceVariant}
-          />
-          <View style={styles.rowGap}>
-            <ActionRow>
-              <ActionButton label={savingUrl ? 'Saving…' : saved ? 'Saved ✓' : 'Save'} busy={savingUrl} onPress={() => void save(url)} />
-              <ActionButton label="Reset" variant="secondary" disabled={savingUrl} onPress={() => void save('')} />
-            </ActionRow>
-          </View>
-          <Text style={styles.hint}>Default: {DEFAULT_API_URL}</Text>
-        </View>
-
-        <Text style={styles.sectionLabel}>Developer diagnostics</Text>
-        <ServerStatus key={baseUrl} baseUrl={baseUrl} />
+        <SectionHeading>Developer diagnostics</SectionHeading>
+        <ServerStatus baseUrl={baseUrl} />
         <View style={styles.card}>
           <Text style={styles.rowLabel}>App build</Text>
           <Text selectable style={styles.rowValueSmall}>
-            {appVersion ?? 'Unknown version'}{appBuildNumber ? ` (${appBuildNumber})` : ''} · {__DEV__ ? 'Development' : 'Release'}
+            {`${appVersion ?? 'Unknown version'}${appBuildNumber ? ` (${appBuildNumber})` : ''} · ${__DEV__ ? 'Development' : 'Release'}`}
           </Text>
           {!!appId && <Text selectable style={styles.rowValueSmall}>{appId}</Text>}
         </View>
@@ -402,13 +448,26 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   switchRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   switchFrame: { borderRadius: 14, borderWidth: 2, borderColor: LucidColors.surfaceContainerLow, paddingHorizontal: 4 },
   switchFocused: { borderColor: LucidColors.primary },
-  securitySwitch: { minWidth: 48, minHeight: 48 },
+  securitySwitch: { minWidth: 52, minHeight: 48 },
+  switchFace: {
+    ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center',
+    backgroundColor: LucidColors.surfaceContainerLow, borderRadius: 12,
+  },
+  switchTrack: {
+    width: 48, height: 28, padding: 3, borderRadius: 14, borderWidth: 1,
+    alignItems: 'flex-start', justifyContent: 'center',
+    backgroundColor: LucidColors.surfaceContainerHigh, borderColor: LucidColors.outline,
+  },
+  switchTrackOn: { alignItems: 'flex-end', backgroundColor: LucidColors.primaryDim, borderColor: LucidColors.primaryDim },
+  switchThumb: { width: 20, height: 20, borderRadius: 10, backgroundColor: LucidColors.onSurfaceVariant },
+  switchThumbOn: { backgroundColor: LucidColors.onAction },
   rowLabel: { fontSize: 12, fontFamily: LucidFonts.interMedium, color: LucidColors.onSurfaceVariant },
   rowGap: { marginTop: 12 },
   rowValue: { fontSize: 16, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurface, marginTop: 2 },
   rowValueSmall: { fontSize: 13, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurface, marginTop: 2 },
   verified: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8 },
-  verifiedText: { flexShrink: 1, fontSize: 13, fontFamily: LucidFonts.interMedium, color: LucidColors.tertiaryText },
+  verifiedText: { flexShrink: 1, fontSize: 13, fontFamily: LucidFonts.interMedium, color: LucidColors.primary },
+  urlNotice: { ...LucidTypeScale.bodyMdMedium, minHeight: 20, color: LucidColors.primary, marginTop: 8, marginBottom: 4 },
   activation: { gap: 12, marginTop: 12 },
   error: { color: LucidColors.errorText },
   input: {

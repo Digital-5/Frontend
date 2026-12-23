@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { Animated, Easing, LayoutAnimation, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useState } from 'react';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 import { palettes } from '../theme/lucidColors';
@@ -25,31 +25,10 @@ export default function IdentityChangedNotice({ name, fingerprint, timestamp }: 
   const LucidColors = palettes[useTheme()];
   const styles = useStyles();
   const [expanded, setExpanded] = useState(false);
-  const appear = useRef(new Animated.Value(0)).current;
-  const pulse = useRef(new Animated.Value(0)).current;
-
-  useEffect(() => {
-    Animated.spring(appear, { toValue: 1, friction: 7, tension: 60, useNativeDriver: true }).start();
-    const loop = Animated.loop(Animated.sequence([
-      Animated.timing(pulse, { toValue: 1, duration: 1400, easing: Easing.out(Easing.quad), useNativeDriver: true }),
-      Animated.timing(pulse, { toValue: 0, duration: 0, useNativeDriver: true }),
-    ]), { iterations: 3 });
-    loop.start();
-    return () => loop.stop();
-  }, [appear, pulse]);
-
-  const toggle = () => {
-    if (Platform.OS !== 'web') LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-    setExpanded((value) => !value);
-  };
+  const toggle = () => setExpanded((value) => !value);
 
   return (
-    <Animated.View
-      style={[styles.wrapper, {
-        opacity: appear,
-        transform: [{ scale: appear.interpolate({ inputRange: [0, 1], outputRange: [0.92, 1] }) }],
-      }]}
-    >
+    <View style={styles.wrapper}>
       <LinearGradient
         colors={[LucidColors.primaryDim, LucidColors.secondary, LucidColors.tertiaryDim]}
         start={{ x: 0, y: 0 }}
@@ -64,13 +43,6 @@ export default function IdentityChangedNotice({ name, fingerprint, timestamp }: 
         >
           <View style={styles.header}>
             <View style={styles.iconWrap}>
-              <Animated.View
-                pointerEvents="none"
-                style={[styles.halo, {
-                  opacity: pulse.interpolate({ inputRange: [0, 1], outputRange: [0.55, 0] }),
-                  transform: [{ scale: pulse.interpolate({ inputRange: [0, 1], outputRange: [1, 1.9] }) }],
-                }]}
-              />
               <LinearGradient
                 colors={[LucidColors.primary, LucidColors.primaryDim]}
                 start={{ x: 0, y: 0 }}
@@ -108,7 +80,7 @@ export default function IdentityChangedNotice({ name, fingerprint, timestamp }: 
           )}
         </Pressable>
       </LinearGradient>
-    </Animated.View>
+    </View>
   );
 }
 
@@ -133,13 +105,6 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   cardPressed: { backgroundColor: LucidColors.surfaceContainer },
   header: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   iconWrap: { width: 38, height: 38, alignItems: 'center', justifyContent: 'center' },
-  halo: {
-    position: 'absolute',
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    backgroundColor: LucidColors.primary,
-  },
   icon: { width: 38, height: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center' },
   badge: {
     position: 'absolute',
