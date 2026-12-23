@@ -8,19 +8,29 @@ import LucidFonts from '../theme/lucidFonts';
 type Props = {
   details: string;
   source?: 'app' | 'server' | 'crash';
+  label?: string;
   onError?: (operation: string, error: unknown) => void;
 };
 
 // Each diagnostics card represents one failure, not a history of events.
 const shareCounts = { app: 'App error: 1', server: 'Server check error: 1', crash: 'Uncaught error: 1' };
+const defaultLabels = { app: 'app error', server: 'server error', crash: 'crash report' };
 
-export const errorSummary = (details: string): string =>
-  details.split('\n').find((line) => line.trim())?.trim() ?? details;
+export const errorSummary = (details: string): string => {
+  const rawLines = details.split('\n').filter((line) => line.trim());
+  if (rawLines.length === 0) return details;
+  const firstLine = rawLines[0].trim();
+  const secondRaw = rawLines[1];
+  if (!secondRaw || /^\s+at\s/.test(secondRaw)) return firstLine;
+  return `${firstLine} — ${secondRaw.trim()}`;
+};
 
-export default function ErrorDetails({ details, source = 'app', onError }: Props) {
+export default function ErrorDetails({ details, source = 'app', label, onError }: Props) {
   const styles = useStyles();
   const colors = palettes[useTheme()];
   const [expanded, setExpanded] = useState(false);
+  const summary = errorSummary(details);
+  const cardLabel = label ?? defaultLabels[source];
 
   const share = () => {
     Share.share({ message: shareCounts[source] }).catch((e: unknown) => onError?.('Share error details', e));
@@ -29,23 +39,26 @@ export default function ErrorDetails({ details, source = 'app', onError }: Props
   return (
     <View>
       <TouchableOpacity
+        accessible
         accessibilityRole="button"
-        accessibilityLabel={`Error: ${errorSummary(details)}`}
+        accessibilityLabel={`Error: ${summary}`}
         accessibilityHint="Shares only the error category and count"
         onPress={share}
         style={styles.block}
       >
         <View style={styles.blockText}>
           {expanded ? (
-            <Text style={styles.error}>{details}</Text>
+            <Text selectable style={styles.error}>{details}</Text>
           ) : (
-            <Text numberOfLines={2} style={styles.error}>{errorSummary(details)}</Text>
+            <Text numberOfLines={2} style={styles.error}>{summary}</Text>
           )}
         </View>
         <Ionicons name="share-outline" size={16} color={colors.errorText} />
       </TouchableOpacity>
       <TouchableOpacity
+        accessible
         accessibilityRole="button"
+        accessibilityLabel={`${expanded ? 'Collapse' : 'Expand'} ${cardLabel}`}
         accessibilityState={{ expanded }}
         onPress={() => setExpanded((value) => !value)}
         style={styles.toggle}

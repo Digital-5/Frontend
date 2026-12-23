@@ -17,6 +17,7 @@ type Props = {
 };
 
 const POLL_MS = 3000;
+const PROLONGED_WAIT_MS = 60_000;
 
 /** New phone: shows a QR code for the old phone to scan, then takes over the account. */
 export default function TransferReceiveView({ onBack, onDone }: Props) {
@@ -30,6 +31,7 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
   const [offer, setOffer] = useState<TransferOffer | null>(null);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
+  const [prolongedWait, setProlongedWait] = useState(false);
   const [cancelState, setCancelState] = useState<'idle' | 'pending' | 'failed'>('idle');
   const cancelling = useRef(false);
   const isCancelling = cancelState === 'pending';
@@ -46,9 +48,16 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
 
   // Waits for the old phone's approval; completes as soon as the server accepts our keys.
   useEffect(() => {
-    if (!offer) return;
+    if (!offer) {
+      setProlongedWait(false);
+      return;
+    }
     let active = true;
     let running = false;
+    setProlongedWait(false);
+    const waitTimer = setTimeout(() => {
+      if (active && !cancelling.current) setProlongedWait(true);
+    }, PROLONGED_WAIT_MS);
     const check = async () => {
       if (!active || running || cancelling.current) return;
       running = true;
@@ -57,6 +66,8 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
         if (!active) return;
         if (account) {
           active = false;
+          clearInterval(timer);
+          clearTimeout(waitTimer);
           onDone(account);
         } else {
           setError('');
@@ -71,6 +82,7 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
     return () => {
       active = false;
       clearInterval(timer);
+      clearTimeout(waitTimer);
     };
   }, [offer, onDone]);
 
@@ -113,7 +125,16 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
             {!!error && (
               <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.warningText}>{error}</Text>
             )}
-            {!error && !isCancelling && <Progress text="Waiting for your old phone…" />}
+            {!error && !isCancelling && (
+              <>
+                <Progress text="Waiting for your old phone…" />
+                {prolongedWait && (
+                  <Text accessibilityLiveRegion="polite" style={styles.body}>
+                    Still waiting — make sure your old phone scanned this code and approved the move.
+                  </Text>
+                )}
+              </>
+            )}
           </View>
           <View style={styles.section}>
             <Step number={2} title="Compare the safety code">

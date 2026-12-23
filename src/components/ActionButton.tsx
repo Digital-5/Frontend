@@ -19,6 +19,7 @@ type ActionButtonProps = {
   testID?: string;
   accessibilityLabel?: string;
   accessibilityHint?: string;
+  accessibilityUserInputLabels?: string[];
 };
 
 // React Native Web also reports hover and focus in the Pressable style callback.
@@ -114,9 +115,14 @@ function Progress({ color, visible }: { color: string; visible: boolean }) {
   );
 }
 
+export function DelayedProgress({ busy, color }: { busy: boolean; color: string }) {
+  const visible = useDelayedProgress(busy);
+  return busy ? <Progress color={color} visible={visible} /> : null;
+}
+
 export default function ActionButton({
   label, onPress, variant = 'primary', icon, busy = false, disabled = false, testID, accessibilityLabel, accessibilityHint,
-  deferBusyFeedback = false,
+  accessibilityUserInputLabels, deferBusyFeedback = false,
 }: ActionButtonProps) {
   const colors = palettes[useTheme()];
   const showProgress = useDelayedProgress(busy);
@@ -132,12 +138,14 @@ export default function ActionButton({
   const color = showDisabled ? colors.onSurfaceVariant : {
     primary: colors.onAction, secondary: colors.onSurface, inline: colors.primary, link: colors.primary, danger: colors.errorText,
   }[variant];
+  const userInputLabels = accessibilityUserInputLabels ? ({ accessibilityUserInputLabels } as object) : undefined;
   const buttonProps = {
     testID,
     accessible: true,
     accessibilityRole: 'button' as const,
     accessibilityLabel: accessibilityLabel ?? displayLabel,
     accessibilityHint,
+    ...userInputLabels,
     'aria-busy': busy,
     accessibilityState: { disabled: isDisabled, busy },
     disabled: isDisabled,

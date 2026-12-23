@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { Alert, StyleSheet, Text } from 'react-native';
 import ChatView from '../src/views/ChatView';
 import SignupView from '../src/views/SignupView';
+import { PhotoAction } from '../src/components/PhotoAction';
 import { chatProps } from '../test/chatProps';
 
 const keyboardListeners: Record<string, Set<() => void>> = {};
@@ -149,7 +151,7 @@ describe('ChatView input bar sizing and scroll behavior', () => {
   });
 
   it('keeps the oldest message below the identity review as it expands and collapses', () => {
-    render(<ChatView {...chatProps} />);
+    render(<ChatView {...chatProps} trust={{ ...chatProps.trust, isRequired: true }} />);
     const original = lastFlatListProps.contentContainerStyle;
     const review = screen.getByText('Compare security codes');
     fireEvent(review, 'layout', { nativeEvent: { layout: { height: 211.5 } } });
@@ -290,11 +292,132 @@ describe('ChatView input bar sizing and scroll behavior', () => {
     act(() => {
       lastFlatListProps.onScroll({ nativeEvent: { contentOffset: { y: 260 } } });
     });
-    expect(screen.getByTestId('chat-scroll-to-bottom')).toBeTruthy();
+    const scrollToBottom = screen.getByTestId('chat-scroll-to-bottom');
+    expect(scrollToBottom).toBeTruthy();
+    const flat = StyleSheet.flatten(scrollToBottom.props.style);
+    const slop = scrollToBottom.props.hitSlop;
+    const slopObj = typeof slop === 'number'
+      ? { top: slop, bottom: slop, left: slop, right: slop }
+      : (slop ?? { top: 0, bottom: 0, left: 0, right: 0 });
+    expect((flat.width ?? 0) + (slopObj.left ?? 0) + (slopObj.right ?? 0)).toBeGreaterThanOrEqual(44);
+    expect((flat.height ?? 0) + (slopObj.top ?? 0) + (slopObj.bottom ?? 0)).toBeGreaterThanOrEqual(44);
 
     act(() => {
       lastFlatListProps.onScroll({ nativeEvent: { contentOffset: { y: 0 } } });
     });
     expect(screen.queryByTestId('chat-scroll-to-bottom')).toBeNull();
+  });
+
+  it('does not auto-follow incoming arrivals during an active drag near offset 24, while idle at 24 still follows', () => {
+    const { rerender } = render(<ChatView {...chatProps} messages={[older, latest]} />);
+
+    act(() => lastFlatListProps.onScrollBeginDrag?.());
+    scroll(24);
+    mockScrollToOffset.mockClear();
+
+    rerender(<ChatView {...chatProps} messages={[older, latest, incoming]} />);
+    act(() => lastFlatListProps.onContentSizeChange?.(360, 950));
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
+
+    // Ending the drag does not retroactively snap back from the suppressed arrival.
+    act(() => lastFlatListProps.onScrollEndDrag?.());
+    act(() => lastFlatListProps.onContentSizeChange?.(360, 960));
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
+
+    // While idle at offset 24, the next incoming arrival follows as expected.
+    const nextIncoming = { id: 'incoming-2', text: 'Idle arrival', timestamp: 4000, isSent: false };
+    rerender(<ChatView {...chatProps} messages={[older, latest, incoming, nextIncoming]} />);
+    expect(mockScrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
+    mockScrollToOffset.mockClear();
+    act(() => lastFlatListProps.onContentSizeChange?.(360, 1020));
+    expect(mockScrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
+
+    // Momentum end also clears drag suppression.
+    act(() => lastFlatListProps.onScrollBeginDrag?.());
+    scroll(24);
+    mockScrollToOffset.mockClear();
+    const thirdIncoming = { id: 'incoming-3', text: 'During momentum', timestamp: 5000, isSent: false };
+    rerender(<ChatView {...chatProps} messages={[older, latest, incoming, nextIncoming, thirdIncoming]} />);
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
+
+    act(() => lastFlatListProps.onMomentumScrollEnd?.());
+    const fourthIncoming = { id: 'incoming-4', text: 'After momentum', timestamp: 6000, isSent: false };
+    rerender(<ChatView {...chatProps} messages={[older, latest, incoming, nextIncoming, thirdIncoming, fourthIncoming]} />);
+    expect(mockScrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
+  });
+});
+
+describe('PhotoAction disconnect lifecycle and single-picker lock', () => {
+  beforeEach(() => {
+    jest.mocked(Alert.alert).mockClear();
+  });
+
+  it('disables presses and renders muted opacity when PhotoAction is disabled', async () => {
+    const onPress = jest.fn(async () => {});
+    render(
+      <PhotoAction label="Choose a photo" busyColor="#fff" disabled onPress={onPress} onError={() => 'err'}>
+        <Text>img</Text>
+      </PhotoAction>,
+    );
+
+    const button = screen.getByRole('button', { name: 'Choose a photo' });
+    expect(button.props.disabled).toBe(true);
+    expect(button.props.accessibilityState).toEqual({ busy: false, disabled: true });
+    expect(StyleSheet.flatten(button.props.style).opacity).toBeLessThan(1);
+
+    await act(async () => {
+      fireEvent.press(button);
+    });
+    expect(onPress).not.toHaveBeenCalled();
+  });
+
+  it('keeps PhotoAction mounted when connection drops mid-pick so errors still alert', async () => {
+    let rejectPick!: (err: Error) => void;
+    const onChoosePhoto = jest.fn(() => new Promise<void>((_resolve, reject) => { rejectPick = reject; }));
+    const { rerender } = render(<ChatView {...chatProps} onChoosePhoto={onChoosePhoto} />);
+
+    fireEvent.press(screen.getByRole('button', { name: 'Choose a photo' }));
+    expect(onChoosePhoto).toHaveBeenCalledTimes(1);
+
+    // Chat drops offline while the picker promise is still unresolved.
+    rerender(<ChatView {...chatProps} connectionNotice={<Text>Offline · Retry</Text>} onChoosePhoto={onChoosePhoto} />);
+    const offlineButton = screen.getByRole('button', { name: 'Choose a photo' });
+    expect(offlineButton.props.disabled).toBe(true);
+    expect(offlineButton.props.accessibilityState).toEqual({ busy: true, disabled: true });
+
+    await act(async () => {
+      rejectPick(new Error('relay offline'));
+    });
+
+    expect(Alert.alert).toHaveBeenCalledWith(
+      'Photo',
+      'Could not send this photo. Try again or choose another still image.',
+    );
+  });
+
+  it('preserves the single-picker lock across an offline-then-online transition while the first pick is pending', async () => {
+    let resolvePick!: () => void;
+    const onChoosePhoto = jest.fn(() => new Promise<void>((resolve) => { resolvePick = resolve; }));
+    const { rerender } = render(<ChatView {...chatProps} onChoosePhoto={onChoosePhoto} />);
+
+    fireEvent.press(screen.getByRole('button', { name: 'Choose a photo' }));
+    expect(onChoosePhoto).toHaveBeenCalledTimes(1);
+
+    rerender(<ChatView {...chatProps} connectionNotice={<Text>Offline · Retry</Text>} onChoosePhoto={onChoosePhoto} />);
+    rerender(<ChatView {...chatProps} connectionNotice={undefined} onChoosePhoto={onChoosePhoto} />);
+
+    const button = screen.getByRole('button', { name: 'Choose a photo' });
+    expect(button.props.disabled).toBe(true);
+    expect(button.props.accessibilityState).toEqual({ busy: true, disabled: true });
+
+    await act(async () => {
+      fireEvent.press(button);
+    });
+    expect(onChoosePhoto).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolvePick();
+    });
+    expect(screen.getByRole('button', { name: 'Choose a photo' }).props.disabled).toBe(false);
   });
 });

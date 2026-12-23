@@ -1,9 +1,13 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import { Platform, Share, StyleSheet, ToastAndroid } from 'react-native';
+import { Linking, Platform, Share, StyleSheet, ToastAndroid } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
+import * as ExpoNotifications from 'expo-notifications';
 import InboxProtection from '../src/components/InboxProtection';
 import { ApiError, checkServer, type ServerCheck } from '../src/service/api';
 import { setApiUrl } from '../src/service/config';
+import { clearCrashReport, loadCrashReport } from '../src/service/crashLog';
+import { registerPushToken } from '../src/service/Messenger';
+import { readNotificationPermission, syncPushStatus, syncPushToken } from '../src/service/Notifications';
 import SettingsView from '../src/views/SettingsView';
 import { palettes, type ThemePreference } from '../src/theme/lucidColors';
 import { ThemeContext } from '../src/theme/useTheme';
@@ -21,6 +25,7 @@ jest.mock('react-native', () => ({
   ActivityIndicator: 'ActivityIndicator',
   Animated: { Text: 'Text', Value: jest.fn() },
   Share: { share: jest.fn(async () => ({ action: 'sharedAction' })) },
+  Linking: { openSettings: jest.fn(async () => {}) },
   Alert: { alert: jest.fn() },
   AppState: {
     currentState: 'active',
@@ -44,6 +49,22 @@ jest.mock('react-native-safe-area-context', () => ({
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
 jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
 jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(async () => true) }));
+jest.mock('expo-constants', () => ({
+  __esModule: true,
+  default: { executionEnvironment: 'standalone', expoConfig: { extra: { pushConfigured: true } } },
+  ExecutionEnvironment: { StoreClient: 'storeClient' },
+}));
+jest.mock('expo-notifications', () => ({
+  AndroidImportance: { DEFAULT: 3 },
+  AndroidNotificationVisibility: { PRIVATE: 0 },
+  setNotificationChannelAsync: jest.fn(async () => {}),
+  getPermissionsAsync: jest.fn(async () => ({ granted: false, status: 'undetermined', canAskAgain: true })),
+  requestPermissionsAsync: jest.fn(async () => ({ granted: false, status: 'denied', canAskAgain: true })),
+  getDevicePushTokenAsync: jest.fn(async () => ({ type: 'android', data: 'fcm-token-1' })),
+}));
+jest.mock('../src/service/Messenger', () => ({
+  registerPushToken: jest.fn(async () => {}),
+}));
 jest.mock('../src/service/api', () => ({
   ...jest.requireActual('../src/service/api'),
   checkServer: jest.fn(async () => ({
@@ -184,6 +205,77 @@ describe('SettingsView account access', () => {
       expect(screen.getByText('Enabled on this device')).toBeTruthy();
     } finally {
       platformMock.restore();
+    }
+  });
+
+  it('shows blocked status with Open settings, and Retry registration on token failure while preserving privacy copy', async () => {
+    const { props } = invitationSettings();
+    const onEnable = jest.fn(async () => {});
+    const onOpenSettings = jest.fn();
+
+    const { rerender } = render(
+      <SettingsView
+        {...props}
+        notifications={{ enabled: false, error: '', onEnable, permission: 'blocked', onOpenSettings }}
+      />,
+    );
+    await screen.findByText('Reachable');
+    expect(screen.getByText('Alerts never show the sender or message text.')).toBeTruthy();
+    expect(screen.getByText(/blocked/i)).toBeTruthy();
+    expect(screen.queryByLabelText('Enable notifications')).toBeNull();
+    expect(screen.queryByLabelText('Retry registration')).toBeNull();
+
+    await press('Open settings');
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+    expect(Linking.openSettings).not.toHaveBeenCalled();
+
+    // Without custom onOpenSettings, Open settings falls back to Linking.openSettings().
+    rerender(
+      <SettingsView
+        {...props}
+        notifications={{ enabled: false, error: '', onEnable, permission: 'blocked' }}
+      />,
+    );
+    await press('Open settings');
+    expect(Linking.openSettings).toHaveBeenCalledTimes(1);
+
+    // Permission granted but token registration failed -> Retry registration, not Enable notifications.
+    const tokenError = 'Could not get a Firebase device token.';
+    rerender(
+      <SettingsView
+        {...props}
+        notifications={{ enabled: false, error: tokenError, onEnable, permission: 'enabled' }}
+      />,
+    );
+    expect(screen.getByText('Alerts never show the sender or message text.')).toBeTruthy();
+    expect(screen.getByText('Notifications are allowed, but registration failed.')).toBeTruthy();
+    expect(screen.getByText(tokenError)).toBeTruthy();
+    expect(screen.queryByLabelText('Enable notifications')).toBeNull();
+    expect(screen.queryByLabelText('Open settings')).toBeNull();
+    await press('Retry registration');
+    expect(onEnable).toHaveBeenCalledTimes(1);
+
+    // Permission granted with no error -> Enabled on this device.
+    rerender(
+      <SettingsView
+        {...props}
+        notifications={{ enabled: true, error: '', onEnable, permission: 'enabled' }}
+      />,
+    );
+    expect(screen.getByText('Enabled on this device')).toBeTruthy();
+    expect(screen.queryByLabelText('Retry registration')).toBeNull();
+    expect(screen.queryByLabelText('Enable notifications')).toBeNull();
+
+    // Denied (can ask again) and undetermined -> Enable notifications.
+    for (const permission of ['denied', 'undetermined'] as const) {
+      rerender(
+        <SettingsView
+          {...props}
+          notifications={{ enabled: false, error: '', onEnable, permission }}
+        />,
+      );
+      expect(screen.getByText('Alerts never show the sender or message text.')).toBeTruthy();
+      expect(screen.getByLabelText('Enable notifications')).toBeEnabled();
     }
   });
 
@@ -423,6 +515,41 @@ describe('SettingsView account access', () => {
       expect(onChange).toHaveBeenCalledTimes(2);
       expect(screen.queryByRole('alert')).toBeNull();
     });
+
+    it('mentions app-switcher previews in hint, account settings in explanation, and keeps a polite live status mounted', async () => {
+      const { props } = invitationSettings();
+      let resolveSave!: () => void;
+      let rejectSave!: (err: Error) => void;
+      const onChange = jest.fn<Promise<void>, [boolean]>()
+        .mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectSave = reject; }))
+        .mockImplementationOnce(() => new Promise<void>(resolve => { resolveSave = resolve; }));
+
+      render(<SettingsView {...props} screenSecurity={{ enabled: false, busy: false, onChange }} />);
+      await screen.findByText('Reachable');
+
+      expect(toggle().props.accessibilityHint).toMatch(/app-switcher previews/i);
+      expect(screen.getByText(/account settings/i)).toBeTruthy();
+
+      // Always-mounted polite status region updates in place from idle -> Saving… -> error -> Saving… -> idle.
+      const statusBefore = screen.getByTestId('screen-security-status');
+      expect(statusBefore.props.accessibilityLiveRegion).toBe('polite');
+      expect(statusBefore).toHaveTextContent('');
+
+      act(() => { fireEvent(toggle(), 'valueChange', true); });
+      expect(screen.getByText('Saving…')).toBe(statusBefore);
+
+      await act(async () => { rejectSave(new Error('disk')); });
+      expect(screen.getByText('Could not save screen security. Try again.')).toBe(statusBefore);
+      expect(statusBefore.props.accessibilityRole).toBe('alert');
+
+      act(() => { fireEvent(toggle(), 'valueChange', true); });
+      expect(screen.getByText('Saving…')).toBe(statusBefore);
+      expect(statusBefore.props.accessibilityRole).toBeUndefined();
+
+      await act(async () => { resolveSave(); });
+      expect(screen.getByTestId('screen-security-status')).toBe(statusBefore);
+      expect(statusBefore).toHaveTextContent('');
+    });
   });
 
   describe('Invitations', () => {
@@ -572,11 +699,126 @@ describe('SettingsView account access', () => {
     await pressServer('Reset');
     expect(props.onServerChange).toHaveBeenCalledTimes(2);
   });
+
+  it('renders the Issue #73 verbose delivery labels switch off by default and persists changes via callback', async () => {
+    const { props } = invitationSettings();
+    let finishSave!: () => void;
+    const onChangeVerboseDeliveryLabels = jest.fn<Promise<void>, [boolean]>()
+      .mockImplementationOnce(() => new Promise<void>(resolve => { finishSave = resolve; }))
+      .mockRejectedValueOnce(new Error('Storage full'));
+
+    const { rerender } = render(
+      <SettingsView {...props} onChangeVerboseDeliveryLabels={onChangeVerboseDeliveryLabels} />,
+    );
+    await screen.findByText('Reachable');
+
+    const toggle = () => screen.getByRole('switch', { name: 'Show verbose delivery status labels' });
+    expect(toggle()).not.toBeChecked();
+    expect(toggle()).toBeEnabled();
+    expect(screen.getByText('Show verbose delivery status labels')).toBeTruthy();
+
+    act(() => { fireEvent(toggle(), 'valueChange', true); });
+    expect(onChangeVerboseDeliveryLabels).toHaveBeenCalledWith(true);
+    expect(toggle()).toBeDisabled();
+    expect(toggle().props.accessibilityState).toEqual({ checked: false, disabled: true, busy: true });
+
+    await act(async () => finishSave());
+    rerender(
+      <SettingsView
+        {...props}
+        verboseDeliveryLabels
+        onChangeVerboseDeliveryLabels={onChangeVerboseDeliveryLabels}
+      />,
+    );
+    expect(toggle()).toBeChecked();
+    expect(toggle()).toBeEnabled();
+
+    await act(async () => { fireEvent(toggle(), 'valueChange', false); });
+    expect(onChangeVerboseDeliveryLabels).toHaveBeenLastCalledWith(false);
+    expect(props.onError).toHaveBeenCalledWith('Save diagnostics setting', expect.any(Error));
+    expect(toggle()).toBeEnabled();
+  });
+
+  it('uses distinct Clear labels in diagnostics and shows visible feedback if clearing crash report fails', async () => {
+    const { props } = invitationSettings();
+    jest.mocked(loadCrashReport).mockResolvedValueOnce('Fatal uncaught error: 1');
+    jest.mocked(clearCrashReport)
+      .mockRejectedValueOnce(new Error('Permission denied'))
+      .mockResolvedValueOnce(undefined);
+
+    render(<SettingsView {...props} lastError={'Send message\nError: Offline'} />);
+    await screen.findByText('Clear crash report');
+
+    expect(screen.getByText('Clear error')).toBeTruthy();
+    expect(screen.getByText('Clear crash report')).toBeTruthy();
+    expect(screen.queryByText('Clear')).toBeNull();
+
+    await press('Clear error');
+    expect(props.onClearError).toHaveBeenCalledTimes(1);
+
+    await press('Clear crash report');
+    expect(props.onError).toHaveBeenCalledWith('Clear crash report', expect.any(Error));
+    expect(screen.getByRole('alert')).toHaveTextContent(/Could not clear crash report/i);
+    expect(screen.getByText('Clear crash report')).toBeTruthy();
+
+    await press('Clear crash report');
+    expect(screen.queryByText('Clear crash report')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
 });
 
 describe('SettingsView Appearance Color mode buttons', () => {
   afterEach(() => {
     jest.useRealTimers();
+  });
+
+  it('wraps Color mode radios in a labeled radiogroup and exposes busy state while saving', async () => {
+    let finishTheme!: () => void;
+    const onChangeTheme = jest.fn(() => new Promise<void>(resolve => { finishTheme = resolve; }));
+
+    render(
+      <ThemeContext.Provider value="dark">
+        <SettingsView
+          account={null}
+          inboxActions={{ onReadProtection: jest.fn(), onEnableProtection: jest.fn(), onReadRequests: jest.fn(),
+            onAccept: jest.fn(), onDecline: jest.fn(), onBlock: jest.fn() }}
+          lastError=""
+          onClearError={() => {}}
+          onError={() => {}}
+          themePreference="dark"
+          onChangeTheme={onChangeTheme}
+          onBack={() => {}}
+        />
+      </ThemeContext.Provider>,
+    );
+    await screen.findByText('Reachable');
+
+    const group = screen.getByLabelText('Color mode');
+    expect(group.props.accessibilityRole).toBe('radiogroup');
+
+    const radios = () => screen.UNSAFE_getAllByProps({ accessibilityRole: 'radio' });
+    for (const radio of radios()) {
+      expect(radio.props.accessibilityState.busy).toBe(false);
+    }
+
+    act(() => { fireEvent.press(screen.getByText('Light')); });
+    expect(onChangeTheme).toHaveBeenCalledWith('light');
+    for (const [index, option] of THEME_OPTIONS.entries()) {
+      expect(radios()[index].props.accessibilityState).toEqual({
+        checked: option === 'dark',
+        disabled: true,
+        busy: true,
+      });
+    }
+
+    await act(async () => finishTheme());
+    for (const [index, option] of THEME_OPTIONS.entries()) {
+      expect(radios()[index].props.accessibilityState).toEqual({
+        checked: option === 'dark',
+        disabled: false,
+        busy: false,
+      });
+    }
   });
 
   it('keeps consistent equal-flex centered styling and single-line labels across themePreference switches', async () => {
@@ -635,5 +877,97 @@ describe('SettingsView Appearance Color mode buttons', () => {
     fireEvent.press(screen.getByText('Light'));
     await act(async () => {});
     expect(onChangeTheme).toHaveBeenCalledWith('light');
+  });
+});
+
+describe('Notifications permission lifecycle', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.mocked(ExpoNotifications.getDevicePushTokenAsync).mockResolvedValue({ type: 'android', data: 'fcm-token-1' } as never);
+    jest.mocked(registerPushToken).mockResolvedValue(undefined);
+  });
+
+  it.each([
+    [{ granted: true, status: 'granted', canAskAgain: true }, 'enabled'],
+    [{ granted: false, status: 'denied', canAskAgain: false }, 'blocked'],
+    [{ granted: false, status: 'denied', canAskAgain: true }, 'denied'],
+    [{ granted: false, status: 'undetermined', canAskAgain: true }, 'undetermined'],
+  ] as const)('classifies getPermissionsAsync(%j) as %s', async (response, expected) => {
+    jest.mocked(ExpoNotifications.getPermissionsAsync).mockResolvedValueOnce(response as never);
+    await expect(readNotificationPermission()).resolves.toBe(expected);
+  });
+
+  it('never silently re-prompts when permission is blocked', async () => {
+    jest.mocked(ExpoNotifications.getPermissionsAsync).mockResolvedValueOnce({
+      granted: false, status: 'denied', canAskAgain: false,
+    } as never);
+    const result = await syncPushStatus(true);
+    expect(result).toEqual({ permission: 'blocked', registered: false });
+    expect(ExpoNotifications.requestPermissionsAsync).not.toHaveBeenCalled();
+    expect(ExpoNotifications.getDevicePushTokenAsync).not.toHaveBeenCalled();
+    expect(registerPushToken).not.toHaveBeenCalled();
+  });
+
+  it('prompts when allowed and reports blocked if user permanently denies', async () => {
+    jest.mocked(ExpoNotifications.getPermissionsAsync).mockResolvedValueOnce({
+      granted: false, status: 'undetermined', canAskAgain: true,
+    } as never);
+    jest.mocked(ExpoNotifications.requestPermissionsAsync).mockResolvedValueOnce({
+      granted: false, status: 'denied', canAskAgain: false,
+    } as never);
+
+    const result = await syncPushStatus(true);
+    expect(ExpoNotifications.requestPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({ permission: 'blocked', registered: false });
+    expect(registerPushToken).not.toHaveBeenCalled();
+  });
+
+  it('does not prompt when prompt is false and reports denied state', async () => {
+    jest.mocked(ExpoNotifications.getPermissionsAsync).mockResolvedValueOnce({
+      granted: false, status: 'denied', canAskAgain: true,
+    } as never);
+
+    const result = await syncPushStatus(false);
+    expect(ExpoNotifications.requestPermissionsAsync).not.toHaveBeenCalled();
+    expect(result).toEqual({ permission: 'denied', registered: false });
+  });
+
+  it('separates token registration failure from permission denial', async () => {
+    jest.mocked(ExpoNotifications.getPermissionsAsync).mockResolvedValueOnce({
+      granted: true, status: 'granted', canAskAgain: true,
+    } as never);
+    jest.mocked(registerPushToken).mockRejectedValueOnce(new Error('Relay unreachable'));
+
+    const result = await syncPushStatus(false);
+    expect(result).toEqual({ permission: 'enabled', registered: false, error: 'Relay unreachable' });
+  });
+
+  it('registers token and returns enabled + registered when granted', async () => {
+    jest.mocked(ExpoNotifications.getPermissionsAsync).mockResolvedValueOnce({
+      granted: true, status: 'granted', canAskAgain: true,
+    } as never);
+
+    const result = await syncPushStatus(false);
+    expect(registerPushToken).toHaveBeenCalledWith('fcm-token-1');
+    expect(result).toEqual({ permission: 'enabled', registered: true });
+  });
+
+  it('keeps syncPushToken backward-compatible without re-prompting when blocked', async () => {
+    jest.mocked(ExpoNotifications.getPermissionsAsync).mockResolvedValueOnce({
+      granted: false, status: 'denied', canAskAgain: false,
+    } as never);
+    await expect(syncPushToken(true)).resolves.toBe(false);
+    expect(ExpoNotifications.requestPermissionsAsync).not.toHaveBeenCalled();
+
+    jest.mocked(ExpoNotifications.getPermissionsAsync).mockResolvedValueOnce({
+      granted: true, status: 'granted', canAskAgain: true,
+    } as never);
+    await expect(syncPushToken(false)).resolves.toBe(true);
+
+    jest.mocked(ExpoNotifications.getPermissionsAsync).mockResolvedValueOnce({
+      granted: true, status: 'granted', canAskAgain: true,
+    } as never);
+    jest.mocked(registerPushToken).mockRejectedValueOnce(new Error('Token rejected'));
+    await expect(syncPushToken(false)).rejects.toThrow('Token rejected');
   });
 });

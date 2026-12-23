@@ -5,6 +5,8 @@ import { palettes } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
 
+export type IdentityStatus = 'verified' | 'unverified' | 'required';
+
 type ChatHeaderProps = {
   profilePicture: ImageSourcePropType;
   chatPartnerName: string;
@@ -12,9 +14,31 @@ type ChatHeaderProps = {
   onBack: () => void;
   onOpenProfile: () => void;
   topInset?: number;
+  identityStatus?: IdentityStatus;
+  onPressIdentity?: () => void;
 };
 
 const HEADER_CONTENT_HEIGHT = 60;
+
+type ShieldConfig = {
+  icon: React.ComponentProps<typeof Ionicons>['name'];
+  label: string;
+};
+
+const IDENTITY_SHIELD: Record<IdentityStatus, ShieldConfig> = {
+  verified: {
+    icon: 'shield-checkmark',
+    label: 'Identity verified — compare security codes',
+  },
+  unverified: {
+    icon: 'shield-outline',
+    label: 'Identity unverified — compare security codes',
+  },
+  required: {
+    icon: 'shield',
+    label: 'Security code verification required — compare security codes',
+  },
+};
 
 export default function ChatHeader({
   profilePicture,
@@ -23,10 +47,18 @@ export default function ChatHeader({
   onBack,
   onOpenProfile,
   topInset = 0,
+  identityStatus,
+  onPressIdentity,
 }: ChatHeaderProps) {
   const mode = useTheme();
   const LucidColors = palettes[mode];
   const styles = useStyles();
+  const shield = identityStatus ? IDENTITY_SHIELD[identityStatus] : null;
+  const shieldColor = identityStatus === 'verified'
+    ? LucidColors.tertiaryText
+    : identityStatus === 'required'
+      ? LucidColors.errorText
+      : LucidColors.onSurfaceVariant;
   return (
     <BlurView
       intensity={50}
@@ -59,6 +91,19 @@ export default function ChatHeader({
             {username && username !== chatPartnerName && <Text style={styles.username}>@{username}</Text>}
           </View>
         </TouchableOpacity>
+
+        {shield && onPressIdentity && (
+          <TouchableOpacity
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel={shield.label}
+            onPress={onPressIdentity}
+            style={[styles.identityButton, identityStatus === 'required' && styles.identityButtonRequired]}
+            activeOpacity={0.7}
+          >
+            <Ionicons name={shield.icon} size={22} color={shieldColor} />
+          </TouchableOpacity>
+        )}
       </View>
     </BlurView>
   );
@@ -114,5 +159,18 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     fontSize: 12,
     fontFamily: LucidFonts.interRegular,
     color: LucidColors.onSurfaceVariant,
+  },
+  identityButton: {
+    minWidth: 44,
+    minHeight: 44,
+    borderRadius: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  identityButtonRequired: {
+    backgroundColor: LucidColors.surfaceContainerHigh,
+    borderWidth: 1,
+    borderColor: LucidColors.errorText,
   },
 }));

@@ -21,8 +21,9 @@ type Props = {
 };
 
 type Phase =
-  | { name: 'intro' }
+  | { name: 'intro'; notice?: string }
   | { name: 'scan' }
+  | { name: 'invalidCode' }
   | { name: 'confirm'; identityKey: string; safetyCode: string }
   | { name: 'review'; identityKey: string; review: Messenger.UnreadableEnvelopes }
   | { name: 'working'; step: TransferStep }
@@ -40,13 +41,19 @@ const POLL_MS = 3000;
 
 /** Old phone: approves moving this account to the phone that shows the QR code. */
 export default function TransferSendView({ account, onBack, onMoved }: Props) {
+  const colors = palettes[useTheme()];
   const styles = useStyles();
   const { height } = useWindowDimensions();
   const [phase, setPhase] = useState<Phase>({ name: 'intro' });
   const [permission, requestPermission] = useCameraPermissions();
   const [now, setNow] = useState(Date.now());
+  const [cancelling, setCancelling] = useState(false);
+  const [pollFailed, setPollFailed] = useState(false);
+  const [checkingNow, setCheckingNow] = useState(false);
   const scanned = useRef(false);
   const approving = useRef(false);
+  const cancellingRef = useRef(false);
+  const checkWaitingRef = useRef<((manual?: boolean) => Promise<void>) | null>(null);
 
   const busy = phase.name === 'working' || phase.name === 'waiting' ||
     phase.name === 'cleaning' || phase.name === 'cleanupFailed';
@@ -60,28 +67,46 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
 
   // After approving: wait until the new phone took over, or the approval expired.
   useEffect(() => {
-    if (phase.name !== 'waiting') return;
+    if (phase.name !== 'waiting') {
+      setPollFailed(false);
+      setCheckingNow(false);
+      checkWaitingRef.current = null;
+      return;
+    }
     let active = true;
     let checking = false;
-    const check = async () => {
-      if (checking) return;
+    setPollFailed(false);
+    setCheckingNow(false);
+    const expiresAt = phase.expiresAt;
+    const check = async (manual = false) => {
+      if (!active || checking || cancellingRef.current) return;
       checking = true;
+      if (manual) setCheckingNow(true);
       setNow(Date.now());
       try {
-        const state = await Messenger.transferState(phase.expiresAt);
+        const state = await Messenger.transferState(expiresAt);
         if (!active) return;
+        setNow(Date.now());
+        setPollFailed(false);
         if (state === 'moved') setPhase({ name: 'cleaning' });
         else if (state === 'expired') setPhase({ name: 'expired' });
       } catch {
         // Offline for a moment: keep waiting, the next check decides.
+        if (active) {
+          setNow(Date.now());
+          setPollFailed(true);
+        }
       } finally {
         checking = false;
+        if (active && manual) setCheckingNow(false);
       }
     };
+    checkWaitingRef.current = check;
     const timer = setInterval(() => void check(), POLL_MS);
     void check();
     return () => {
       active = false;
+      checkWaitingRef.current = null;
       clearInterval(timer);
     };
   }, [phase]);
@@ -103,13 +128,14 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
 
   const startScan = async () => {
     scanned.current = false;
+    setPhase(current => current.name === 'intro' && current.notice ? { name: 'intro' } : current);
     if (CameraView.isModernBarcodeScannerAvailable) {
       nativeScan.current?.remove();
       nativeScan.current = CameraView.onModernBarcodeScanned(({ data }) => {
         nativeScan.current?.remove();
         nativeScan.current = null;
         void CameraView.dismissScanner().catch(() => undefined);
-        void onScanned(data, true);
+        void onScanned(data);
       });
       try {
         await CameraView.launchScanner({ barcodeTypes: ['qr'] });
@@ -128,14 +154,12 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
     setPhase({ name: 'scan' });
   };
 
-  const onScanned = async (data: string, final = false) => {
+  const onScanned = async (data: string) => {
     if (scanned.current) return;
     const identityKey = Messenger.parseTransferQr(data);
     if (!identityKey) {
-      // The live camera keeps looking; the native scanner has closed, so say what went wrong.
-      if (final) {
-        setPhase({ name: 'error', message: 'That is not a D5 move code. On the new phone, tap "Move from my old phone" and scan the code it shows.' });
-      }
+      scanned.current = true;
+      setPhase({ name: 'invalidCode' });
       return;
     }
     scanned.current = true;
@@ -154,6 +178,7 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
     try {
       const { expiresAt } = await Messenger.approveTransfer(identityKey, (step) => setPhase({ name: 'working', step }),
         review?.ids, review?.previousPhoneIds);
+      setNow(Date.now());
       setPhase({ name: 'waiting', expiresAt });
     } catch (e) {
       setPhase(e instanceof Messenger.UnreadableEnvelopes
@@ -165,20 +190,37 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
   };
 
   const cancelWaiting = async () => {
+    if (cancellingRef.current) return;
+    cancellingRef.current = true;
+    setCancelling(true);
     try {
       await Messenger.cancelTransfer();
-      setPhase(current => current.name === 'waiting' ? { name: 'intro' } : current);
+      setPhase(current => current.name === 'waiting'
+        ? { name: 'intro', notice: 'Move cancelled. Your account still works on this phone.' }
+        : current);
     } catch (e) {
       setPhase(current => current.name === 'waiting' ? { name: 'error', message: errorText(e) } : current);
+    } finally {
+      cancellingRef.current = false;
+      setCancelling(false);
     }
   };
 
   const secondsLeft = phase.name === 'waiting' ? Math.max(0, Math.round((phase.expiresAt - now) / 1000)) : 0;
+  const expiredUnreachable = phase.name === 'waiting' && secondsLeft === 0 && pollFailed;
 
   return (
     <TransferScreen title="Move to a new phone" onBack={onBack} disabled={busy}>
       {phase.name === 'intro' && (
         <>
+          {phase.notice && (
+            <View style={[styles.card, styles.notice]}>
+              <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+                <Icon name="info" size={20} color={colors.primary} />
+              </View>
+              <Text accessibilityLiveRegion="polite" style={styles.noticeText}>{phase.notice}</Text>
+            </View>
+          )}
           <Hero icon="move-account" title={`Move @${account.username}`}>
             You keep your username. Your new phone gets new keys, so your contacts will see a new safety number.
           </Hero>
@@ -208,6 +250,18 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
             <View pointerEvents="none" style={styles.cameraMarker} />
           </View>
           <ActionButton variant="secondary" label="Cancel" onPress={() => setPhase({ name: 'intro' })} />
+        </>
+      )}
+
+      {phase.name === 'invalidCode' && (
+        <>
+          <Hero icon="warning" title="Not a phone-move code">
+            No move was attempted. On your new phone, tap "Move from my old phone" and scan the code it shows.
+          </Hero>
+          <View style={styles.actions}>
+            <ActionButton icon="scan-code" label="Scan again" onPress={() => void startScan()} />
+            <ActionButton variant="secondary" label="Cancel" onPress={() => setPhase({ name: 'intro' })} />
+          </View>
         </>
       )}
 
@@ -253,14 +307,31 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
 
       {phase.name === 'waiting' && (
         <>
-          <Progress text="Approved. Finishing on your new phone…" />
+          {!expiredUnreachable && <Progress text="Approved. Finishing on your new phone…" />}
           <Text style={styles.body}>
             Keep D5 open on both phones. This phone signs out automatically when the move finishes.
           </Text>
-          <Text style={styles.hint}>
-            Approval expires in {Math.floor(secondsLeft / 60)}:{String(secondsLeft % 60).padStart(2, '0')}.
-          </Text>
-          <ActionButton variant="secondary" label="Cancel move" onPress={() => void cancelWaiting()} />
+          {expiredUnreachable ? (
+            <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.waitingAlert}>
+              Approval time ended. Check your connection to confirm whether your account moved.
+            </Text>
+          ) : (
+            <Text style={styles.hint}>
+              Approval expires in {Math.floor(secondsLeft / 60)}:{String(secondsLeft % 60).padStart(2, '0')}.
+            </Text>
+          )}
+          <View style={styles.actions}>
+            {expiredUnreachable && (
+              <ActionButton
+                icon="refresh"
+                label="Check now"
+                busy={checkingNow}
+                disabled={cancelling}
+                onPress={() => void checkWaitingRef.current?.(true)}
+              />
+            )}
+            <ActionButton variant="secondary" label="Cancel move" busy={cancelling} onPress={() => void cancelWaiting()} />
+          </View>
         </>
       )}
 
@@ -419,6 +490,7 @@ export const useStyles = themedStyles(colors => StyleSheet.create({
   notice: { flexDirection: 'row', gap: 8, alignItems: 'flex-start' },
   noticeText: { flex: 1, ...LucidTypeScale.bodyMd, color: colors.onSurfaceVariant },
   warningText: { ...LucidTypeScale.bodyMd, color: colors.errorText },
+  waitingAlert: { ...LucidTypeScale.bodyMd, color: colors.errorText, textAlign: 'center' },
   cameraFrame: {
     borderRadius: 16, overflow: 'hidden', backgroundColor: colors.surfaceContainerLowest,
     alignItems: 'center', justifyContent: 'center',

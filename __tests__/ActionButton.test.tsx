@@ -150,3 +150,20 @@ it.each(['primary', 'inline'] as const)('keeps a fast %s action visually stable 
   advance(500);
   expect(spinner()).toBeNull();
 });
+
+it.each(['primary', 'secondary', 'inline'] as const)(
+  'passes accessibilityUserInputLabels through on %s buttons',
+  (variant) => {
+    const labels = ['Copy', 'Copy code'];
+    render(
+      <ActionButton
+        label="Copy"
+        accessibilityLabel="Copy code"
+        accessibilityUserInputLabels={labels}
+        variant={variant}
+        onPress={jest.fn()}
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'Copy code' }).props.accessibilityUserInputLabels).toEqual(labels);
+  },
+);

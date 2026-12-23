@@ -36,7 +36,7 @@ import CryptoHost from './src/crypto/CryptoHost';
 SplashScreen.preventAutoHideAsync();
 
 export default function App() {
-  const [fontsLoaded] = useFonts({
+  const [fontsLoaded, fontError] = useFonts({
     Roboto_100Thin,
     Roboto_100Thin_Italic,
     Roboto_300Light,
@@ -57,24 +57,25 @@ export default function App() {
     Inter_600SemiBold,
     Inter_700Bold,
   });
+  const fontsReady = fontsLoaded || Boolean(fontError);
 
   const onLayoutRootView = useCallback(async () => {
-    if (fontsLoaded) {
+    if (fontsReady) {
       await SplashScreen.hideAsync();
     }
-  }, [fontsLoaded]);
+  }, [fontsReady]);
 
   useEffect(() => {
-    if (fontsLoaded) {
+    if (fontsReady) {
       onLayoutRootView();
     }
-  }, [fontsLoaded, onLayoutRootView]);
+  }, [fontsReady, onLayoutRootView]);
 
   // The crypto engine starts immediately so it is warm before the first screen needs it.
   return (
     <>
       {Platform.OS !== 'web' && <CryptoHost />}
-      {fontsLoaded && (
+      {fontsReady && (
         <SafeAreaProvider>
           <AppShell />
         </SafeAreaProvider>

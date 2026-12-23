@@ -56,7 +56,7 @@ jest.mock('react-native', () => {
   };
 });
 
-jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(async () => {}) }));
+jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(async () => true) }));
 jest.mock('../src/service/photoActions', () => ({ savePhotoToLibrary: jest.fn(), sharePhoto: jest.fn() }));
 jest.mock('expo-blur', () => ({ BlurView: 'View' }));
 jest.mock('react-native-svg', () => ({ __esModule: true, default: 'Svg', Path: 'Path' }));
@@ -67,7 +67,13 @@ jest.mock('../src/components', () => ({
   Icon: 'Icon',
   IdentityChangedNotice: () => null,
   SafetyNumber: () => null,
-  ChatHeader: () => null,
+  ChatHeader: ({ onOpenProfile }: any) =>
+    require('react').createElement('TouchableOpacity', {
+      accessible: true,
+      accessibilityRole: 'button',
+      accessibilityLabel: 'Open contact profile',
+      onPress: onOpenProfile,
+    }),
 }));
 jest.mock('../src/components/PhotoAction', () => ({ PhotoAction: () => null }));
 jest.mock('../src/views/AddChatView', () => () => null);
@@ -225,6 +231,234 @@ describe('ChatView message actions', () => {
     await longPress(bubble);
     await tap(screen.getByText('Delete locally'));
     expect(onDeleteMessage).toHaveBeenCalledWith('peer-1', 'p1');
+  });
+
+  it('provides a focusable Message options button on text rows without triggering retry', async () => {
+    const onRetry = jest.fn(async () => {});
+    renderChat([textMsg({ id: 'm-opt', text: 'Failed msg', isSent: true, failed: true })], { onRetry });
+
+    const optionsButton = screen.getByRole('button', { name: 'Message options' });
+    await tap(optionsButton);
+
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(screen.getByText('Copy text')).toBeTruthy();
+    expect(screen.getByText('Reply')).toBeTruthy();
+    expect(screen.getByText('Delete locally')).toBeTruthy();
+  });
+
+  it('provides a focusable Message options button on photo rows without opening the photo viewer', async () => {
+    const onLoadPhoto = jest.fn(async () => '/9j/4AAQ==');
+    renderChat([photoMsg({ id: 'p-opt' })], { onLoadPhoto });
+    await screen.findByLabelText('Sent photo');
+
+    const optionsButton = screen.getByRole('button', { name: 'Message options' });
+    await tap(optionsButton);
+
+    expect(screen.queryByText('Copy text')).toBeNull();
+    expect(screen.getByText('Reply')).toBeTruthy();
+    expect(screen.getByText('Delete locally')).toBeTruthy();
+    expect(screen.queryByLabelText('Close photo')).toBeNull();
+  });
+
+  it('opens message options via accessibilityActions on the text bubble Pressable', async () => {
+    renderChat([textMsg({ id: 'm-a11y', text: 'Accessible text' })]);
+    const bubble = screen.getByTestId('message-row-m-a11y').findByType('Pressable' as any);
+    expect(bubble.props.accessibilityActions).toEqual([{ name: 'options', label: 'Message options' }]);
+
+    await act(async () => {
+      fireEvent(bubble, 'accessibilityAction', { nativeEvent: { actionName: 'options' } });
+    });
+    expect(screen.getByText('Copy text')).toBeTruthy();
+    expect(screen.getByText('Reply')).toBeTruthy();
+    expect(screen.getByText('Delete locally')).toBeTruthy();
+  });
+
+  it('shows pending clock feedback and blocks double-tap while retrying a failed text, then alerts on rejection', async () => {
+    let rejectRetry!: (err: Error) => void;
+    const onRetry = jest.fn(() => new Promise<void>((_resolve, reject) => { rejectRetry = reject; }));
+    renderChat([textMsg({ id: 'm-retry', text: 'Retry me', isSent: true, failed: true })], { onRetry });
+
+    const bubble = () => screen.getByTestId('message-row-m-retry').findByType('Pressable' as any);
+    expect(screen.UNSAFE_queryAllByProps({ name: 'alert-circle' })).toHaveLength(1);
+    expect(screen.UNSAFE_queryAllByProps({ name: 'time-outline' })).toHaveLength(0);
+
+    fireEvent.press(bubble());
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(onRetry).toHaveBeenCalledWith('peer-1', 'm-retry');
+
+    // Immediate pending/sending feedback + disabled double-tap
+    expect(screen.UNSAFE_queryAllByProps({ name: 'time-outline' })).toHaveLength(1);
+    expect(screen.UNSAFE_queryAllByProps({ name: 'alert-circle' })).toHaveLength(0);
+    expect(bubble().props.disabled).toBe(true);
+    expect(bubble().props.accessibilityState).toEqual({ busy: true, disabled: true });
+
+    fireEvent.press(bubble());
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      rejectRetry(new Error('sqlite /private/secret.db locked'));
+    });
+
+    expect(Alert.alert).toHaveBeenCalledWith(
+      'Message',
+      'Could not retry sending this message. Try again later.',
+    );
+    expect(JSON.stringify(jest.mocked(Alert.alert).mock.calls)).not.toContain('secret.db');
+    expect(screen.UNSAFE_queryAllByProps({ name: 'alert-circle' })).toHaveLength(1);
+    expect(screen.UNSAFE_queryAllByProps({ name: 'time-outline' })).toHaveLength(0);
+    expect(bubble().props.disabled).toBe(false);
+  });
+
+  it('renders a distinct alert error state with Retry and disables Send when loadError is set', async () => {
+    const onRetryLoad = jest.fn();
+    const { onSend } = renderChat([], {
+      loadingMessages: false,
+      loadError: 'Could not load chat history.',
+      onRetryLoad,
+    });
+
+    expect(screen.queryByText('No messages yet')).toBeNull();
+    const alertText = screen.getByRole('alert');
+    expect(alertText.props.children).toBe('Could not load chat history.');
+
+    // Overlay must accept pointer events so Retry is tappable on native devices.
+    const retryButton = screen.getByRole('button', { name: 'Retry' });
+    let ancestor = retryButton.parent;
+    while (ancestor) {
+      expect(ancestor.props.pointerEvents).not.toBe('none');
+      ancestor = ancestor.parent;
+    }
+
+    await tap(retryButton);
+    expect(onRetryLoad).toHaveBeenCalledTimes(1);
+
+    fireEvent.changeText(screen.getByPlaceholderText('Type a message...'), 'Draft during error');
+    const sendButton = screen.getByLabelText('Send message');
+    expect(sendButton.props.disabled).toBe(true);
+    await tap(sendButton);
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it('hides the loadError state while loadingMessages is true', () => {
+    renderChat([], {
+      loadingMessages: true,
+      loadError: 'Could not load chat history.',
+      onRetryLoad: jest.fn(),
+    });
+
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(screen.queryByText('No messages yet')).toBeNull();
+  });
+
+  it('dismisses the message action sheet on accessibilityEscape and exposes button role on backdrop', async () => {
+    renderChat([textMsg({ text: 'Dismiss me' })]);
+    await longPress(screen.getByText('Dismiss me'));
+
+    expect(screen.getByRole('button', { name: 'Close actions' })).toBeTruthy();
+
+    fireEvent(screen.getByText('Copy text'), 'accessibilityEscape');
+    expect(screen.queryByText('Copy text')).toBeNull();
+  });
+
+  it('dismisses the contact profile and rename modal on accessibilityEscape', async () => {
+    renderChat([textMsg()], {
+      onReadProtection: async () => false,
+      onReadGrant: async () => false,
+    });
+
+    await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+    expect(screen.getByText('Safety number')).toBeTruthy();
+
+    await tap(screen.getByLabelText('Edit display name'));
+    expect(screen.getByLabelText('Contact name')).toBeTruthy();
+
+    // Escape from rename steps back to profile card.
+    fireEvent(screen.getByLabelText('Contact name'), 'accessibilityEscape');
+    expect(screen.queryByLabelText('Contact name')).toBeNull();
+    expect(screen.getByText('Safety number')).toBeTruthy();
+
+    // Escape from profile closes the modal completely.
+    fireEvent(screen.getByText('Safety number'), 'accessibilityEscape');
+    expect(screen.queryByText('Safety number')).toBeNull();
+  });
+
+  it('exposes button role and disabled state on Send and >=44x44 touch target on replyPreviewClose', async () => {
+    renderChat([textMsg({ id: 'm-hit', text: 'Reply target' })]);
+
+    const sendButton = () => screen.getByRole('button', { name: 'Send message' });
+    expect(sendButton().props.accessibilityState).toEqual({ disabled: true });
+
+    fireEvent.changeText(screen.getByPlaceholderText('Type a message...'), 'Hello');
+    expect(sendButton().props.accessibilityState).toEqual({ disabled: false });
+
+    await longPress(screen.getByText('Reply target'));
+    await tap(screen.getByText('Reply'));
+    const cancelReply = screen.getByRole('button', { name: 'Cancel reply' });
+    const flat = StyleSheet.flatten(cancelReply.props.style);
+    const slop = cancelReply.props.hitSlop;
+    const slopObj = typeof slop === 'number'
+      ? { top: slop, bottom: slop, left: slop, right: slop }
+      : (slop ?? { top: 0, bottom: 0, left: 0, right: 0 });
+    expect((flat.width ?? 0) + (slopObj.left ?? 0) + (slopObj.right ?? 0)).toBeGreaterThanOrEqual(44);
+    expect((flat.height ?? 0) + (slopObj.top ?? 0) + (slopObj.bottom ?? 0)).toBeGreaterThanOrEqual(44);
+  });
+
+  it('alerts when Clipboard.setStringAsync returns false or throws, and shows a polite auto-clearing toast on success', async () => {
+    jest.useFakeTimers();
+    try {
+      jest.mocked(Clipboard.setStringAsync)
+        .mockResolvedValueOnce(false)
+        .mockRejectedValueOnce(new Error('clipboard unavailable'))
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(true);
+
+      const { unmount } = render(
+        <ChatView
+          {...chatProps}
+          chatPartnerName="Alice"
+          messages={[textMsg({ id: 'm-copy', text: 'Copy feedback text' })]}
+          peer="peer-1"
+        />,
+      );
+
+      // Boolean false -> alert, no toast
+      await longPress(screen.getByText('Copy feedback text'));
+      await tap(screen.getByText('Copy text'));
+      expect(Alert.alert).toHaveBeenCalledWith('Message', 'Could not copy this message.');
+      expect(screen.queryByText('Message copied.')).toBeNull();
+
+      jest.mocked(Alert.alert).mockClear();
+
+      // Thrown error -> alert, no toast
+      await longPress(screen.getByText('Copy feedback text'));
+      await tap(screen.getByText('Copy text'));
+      expect(Alert.alert).toHaveBeenCalledWith('Message', 'Could not copy this message.');
+      expect(screen.queryByText('Message copied.')).toBeNull();
+
+      jest.mocked(Alert.alert).mockClear();
+
+      // Success -> polite toast auto-clears after 2.5s
+      await longPress(screen.getByText('Copy feedback text'));
+      await tap(screen.getByText('Copy text'));
+      expect(Alert.alert).not.toHaveBeenCalled();
+      const toast = screen.getByText('Message copied.');
+      expect(toast.props.accessibilityLiveRegion).toBe('polite');
+
+      act(() => { jest.advanceTimersByTime(2499); });
+      expect(screen.getByText('Message copied.')).toBeTruthy();
+      act(() => { jest.advanceTimersByTime(1); });
+      expect(screen.queryByText('Message copied.')).toBeNull();
+
+      // Unmount while toast timer is active cleans up cleanly
+      await longPress(screen.getByText('Copy feedback text'));
+      await tap(screen.getByText('Copy text'));
+      expect(screen.getByText('Message copied.')).toBeTruthy();
+      unmount();
+      act(() => { jest.advanceTimersByTime(3000); });
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
 

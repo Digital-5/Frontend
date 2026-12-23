@@ -8,6 +8,7 @@ type SignupViewProps = {
   onSubmit?: (_credentials: SignupCredentials) => void | Promise<void>;
   error?: string;
   onRequestEdit?: () => void;
+  onUnmount?: () => void;
   onOpenSettings?: () => void;
   onMoveFromOldPhone?: () => void;
   pendingUsername?: string;
@@ -15,7 +16,7 @@ type SignupViewProps = {
 };
 
 export default function SignupView({
-  onSubmit, error, onRequestEdit, onOpenSettings, onMoveFromOldPhone, pendingUsername, onRetry,
+  onSubmit, error, onRequestEdit, onUnmount, onOpenSettings, onMoveFromOldPhone, pendingUsername, onRetry,
 }: SignupViewProps) {
   const styles = useInviteStyles();
   const action = useInviteAction();
@@ -47,7 +48,7 @@ export default function SignupView({
         </>
       ) : (
         <>
-          <InviteForm isSignup action={action} onSubmit={onSubmit} onRequestEdit={onRequestEdit} />
+          <InviteForm isSignup action={action} onSubmit={onSubmit} onRequestEdit={onRequestEdit} onUnmount={onUnmount} />
           {!isWebPreview && onMoveFromOldPhone && (
             <NavigationCard
               label="Move from my old phone"

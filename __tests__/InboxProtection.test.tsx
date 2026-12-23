@@ -2,10 +2,15 @@ import '../test/chatHost';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import { ActivityIndicator } from 'react-native';
 import InboxProtection from '../src/components/InboxProtection';
+import { ApiError } from '../src/service/api';
+import { palettes } from '../src/theme/lucidColors';
 
 jest.mock('../src/service/config', () => ({ getApiUrl: () => 'https://example.test' }));
 
 const request = { senderId: 's1', username: 'reader', requestId: 'request-1' };
+
+const flatStyle = (style: unknown): Record<string, unknown> =>
+  Array.isArray(style) ? Object.assign({}, ...style.flat(Infinity).filter(Boolean)) : ((style as Record<string, unknown>) ?? {});
 
 function deferred<T>() {
   let resolve!: (_value: T) => void;
@@ -65,5 +70,110 @@ test.each([
     expect(screen.getByText('Inbox protection is on')).toBeTruthy();
     expect(onReadRequests).toHaveBeenCalledTimes(1);
     expect(actions.onReadProtection).toHaveBeenCalledTimes(1);
+  }
+});
+
+test('visually dims locked controls and shows delayed progress after 200ms on the active pending button', async () => {
+  jest.useFakeTimers();
+  try {
+    const decision = deferred<void>();
+    const actions = {
+      onReadProtection: jest.fn(async () => false),
+      onReadRequests: jest.fn(async () => [request]),
+      onEnableProtection: jest.fn(),
+      onAccept: jest.fn(() => decision.promise),
+      onDecline: jest.fn(),
+      onBlock: jest.fn(),
+    };
+    render(<InboxProtection actions={actions} />);
+    await act(async () => {});
+    expect(screen.getByText('Inbox protection is off')).toBeTruthy();
+
+    act(() => { fireEvent.press(screen.getByLabelText('Accept request from reader')); });
+
+    // Other locked controls show visible disabled appearance (opacity + muted label).
+    for (const otherName of ['Decline request from reader', 'Block request from reader', 'Refresh requests', 'Enable inbox protection']) {
+      const other = screen.getByLabelText(otherName);
+      expect(other).toBeDisabled();
+      expect(Number(flatStyle(other.props.style).opacity)).toBeLessThan(1);
+    }
+    expect(flatStyle(screen.getByText('Decline').props.style).color).toBe(palettes.dark.onSurfaceVariant);
+
+    // Delayed progress: silent at 199ms, visible at 200ms on the active button.
+    act(() => { jest.advanceTimersByTime(199); });
+    expect(screen.UNSAFE_queryByType(ActivityIndicator)).toBeNull();
+    act(() => { jest.advanceTimersByTime(1); });
+    expect(screen.UNSAFE_queryByType(ActivityIndicator)).not.toBeNull();
+
+    // Clears immediately on completion and restores unlocked appearance.
+    await act(async () => { decision.resolve(undefined); });
+    expect(screen.UNSAFE_queryByType(ActivityIndicator)).toBeNull();
+    expect(flatStyle(screen.getByLabelText('Refresh requests').props.style).opacity).toBeUndefined();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test('visually dims all controls and blocks taps when externally disabled', async () => {
+  const actions = {
+    onReadProtection: jest.fn(async () => false),
+    onReadRequests: jest.fn(async () => [request]),
+    onEnableProtection: jest.fn(),
+    onAccept: jest.fn(),
+    onDecline: jest.fn(),
+    onBlock: jest.fn(),
+  };
+  render(<InboxProtection actions={actions} disabled />);
+  await screen.findByText('Inbox protection is off');
+
+  for (const name of ['Enable inbox protection', 'Accept request from reader', 'Decline request from reader', 'Block request from reader', 'Refresh requests']) {
+    const control = screen.getByLabelText(name);
+    expect(control).toBeDisabled();
+    expect(Number(flatStyle(control.props.style).opacity)).toBeLessThan(1);
+    fireEvent.press(control);
+  }
+  expect(actions.onEnableProtection).not.toHaveBeenCalled();
+  expect(actions.onAccept).not.toHaveBeenCalled();
+  expect(actions.onDecline).not.toHaveBeenCalled();
+  expect(actions.onBlock).not.toHaveBeenCalled();
+  expect(actions.onReadRequests).toHaveBeenCalledTimes(1);
+});
+
+test('recovers cleanly from a stale delivery request via Check inbox again', async () => {
+  jest.useFakeTimers();
+  try {
+    const stale = new ApiError(409, 'Stale', { code: 'STALE_DELIVERY_REQUEST' });
+    const reload = deferred<typeof request[]>();
+    const onReadRequests = jest.fn(async () => [request])
+      .mockResolvedValueOnce([request])
+      .mockImplementationOnce(() => reload.promise);
+    const actions = {
+      onReadProtection: jest.fn(async () => true),
+      onReadRequests,
+      onEnableProtection: jest.fn(),
+      onAccept: jest.fn(async () => { throw stale; }),
+      onDecline: jest.fn(),
+      onBlock: jest.fn(),
+    };
+    render(<InboxProtection actions={actions} />);
+    await act(async () => {});
+
+    await act(async () => { fireEvent.press(screen.getByLabelText('Accept request from reader')); });
+    expect(screen.getByText('This request is no longer current. Check your inbox again before accepting.')).toBeTruthy();
+
+    act(() => {
+      fireEvent.press(screen.getByLabelText('Check inbox again'));
+      fireEvent.press(screen.getByLabelText('Check inbox again'));
+    });
+    expect(onReadRequests).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText('Check inbox again')).toBeBusy();
+    act(() => { jest.advanceTimersByTime(200); });
+    expect(screen.UNSAFE_queryByType(ActivityIndicator)).not.toBeNull();
+
+    await act(async () => { reload.resolve([]); });
+    expect(screen.getByText('No pending requests')).toBeTruthy();
+    expect(screen.UNSAFE_queryByType(ActivityIndicator)).toBeNull();
+  } finally {
+    jest.useRealTimers();
   }
 });

@@ -132,3 +132,45 @@ test('a failed cancellation retries cleanup without offering to move the account
   await tap('Cancel');
   expect(onBack).toHaveBeenCalledTimes(1);
 });
+
+test('shows prolonged wait guidance after 60 seconds without approval while continuing to poll', async () => {
+  await receive();
+  await act(async () => { await jest.advanceTimersByTimeAsync(59_000); });
+  expect(screen.queryByText(/Still waiting/)).toBeNull();
+  expect(screen.getByText(/Waiting for your old phone/)).toBeTruthy();
+
+  await act(async () => { await jest.advanceTimersByTimeAsync(1_000); });
+  const hint = screen.getByText('Still waiting — make sure your old phone scanned this code and approved the move.');
+  expect(hint).toHaveProp('accessibilityLiveRegion', 'polite');
+  expect(screen.getByText(/Waiting for your old phone/)).toBeTruthy();
+
+  jest.mocked(Messenger.completeReceivingTransfer).mockResolvedValueOnce(account);
+  await poll();
+  expect(onDone).toHaveBeenCalledTimes(1);
+  expect(onDone).toHaveBeenCalledWith(account);
+});
+
+test('preserves transient-error recovery after 60 seconds and restores prolonged wait guidance', async () => {
+  await receive();
+  await act(async () => { await jest.advanceTimersByTimeAsync(60_000); });
+  expect(screen.getByText('Still waiting — make sure your old phone scanned this code and approved the move.')).toBeTruthy();
+
+  jest.mocked(Messenger.completeReceivingTransfer)
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce(account);
+
+  await poll();
+  expect(screen.getByText(/will keep trying/)).toHaveProp('accessibilityLiveRegion', 'polite');
+  expect(screen.queryByText(/Waiting for your old phone/)).toBeNull();
+  expect(screen.queryByText(/Still waiting/)).toBeNull();
+
+  await poll();
+  expect(screen.queryByLabelText('Try again')).toBeNull();
+  expect(screen.getByText(/Waiting for your old phone/)).toBeTruthy();
+  expect(screen.getByText('Still waiting — make sure your old phone scanned this code and approved the move.')).toBeTruthy();
+
+  await poll();
+  expect(onDone).toHaveBeenCalledTimes(1);
+  expect(onDone).toHaveBeenCalledWith(account);
+});

@@ -1,61 +1,500 @@
-import { useRef, useState } from 'react';
-import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ActivityIndicator, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Ionicons } from '@expo/vector-icons';
+import ActionButton from './ActionButton';
 import SafetyNumber from './SafetyNumber';
+import { PrivacyModal } from './ScreenPrivacy';
 import type { IdentityComparison } from '../service/Messenger';
-import { themedStyles } from '../theme/useTheme';
+import { palettes } from '../theme/lucidColors';
+import LucidFonts, { LucidTypeScale } from '../theme/lucidFonts';
+import { themedStyles, useTheme } from '../theme/useTheme';
+
+const ERROR_COPY =
+  'Could not complete the check. Review the current code and message status before trying again.';
+
+type ActiveAction = 'compare' | 'match' | 'mismatch' | 'cancelHeld' | null;
+type MismatchNotice = { cancelledCount: number } | null;
 
 export type IdentityReviewProps = {
-  isRequired: boolean; isVerified: boolean; hasHeld: boolean;
+  isRequired: boolean;
+  isVerified: boolean;
+  hasHeld: boolean;
+  contactName?: string;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
   onCancelHeld: () => Promise<void>;
   onCompare: () => Promise<IdentityComparison>;
   onMatch: (comparison: IdentityComparison) => Promise<void>;
   onMismatch: (comparison: IdentityComparison) => Promise<void>;
 };
 
-export function IdentityReview({ isRequired, isVerified, hasHeld, onCancelHeld, onCompare, onMatch, onMismatch }: IdentityReviewProps) {
+function mismatchMessage(cancelledCount: number): string {
+  if (cancelledCount > 0) {
+    const cancelled =
+      cancelledCount === 1
+        ? '1 held message was cancelled.'
+        : `${cancelledCount} held messages were cancelled.`;
+    return `${cancelled} Reach out another way before sending.`;
+  }
+  return 'Contact marked unverified. Reach out another way before sending.';
+}
+
+export function IdentityReview({
+  isRequired,
+  hasHeld,
+  contactName,
+  open,
+  onOpenChange,
+  onCancelHeld,
+  onCompare,
+  onMatch,
+  onMismatch,
+}: IdentityReviewProps) {
+  const colors = palettes[useTheme()];
   const styles = useStyles();
+  const insets = useSafeAreaInsets();
   const [review, setReview] = useState<IdentityComparison>();
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [activeAction, setActiveAction] = useState<ActiveAction>(null);
+  const [internalOpen, setInternalOpen] = useState(false);
+  const [mismatchNotice, setMismatchNotice] = useState<MismatchNotice>(null);
+
   const working = useRef(false);
-  const run = async (action: () => Promise<void>) => {
+  const mountedRef = useRef(true);
+  const sessionRef = useRef(0);
+  const hasFetchedForOpen = useRef(false);
+  const reviewRef = useRef(review);
+  reviewRef.current = review;
+  const onCompareRef = useRef(onCompare);
+  onCompareRef.current = onCompare;
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const isControlled = open !== undefined;
+  const modalVisible = isControlled ? open : internalOpen;
+  const busy = activeAction !== null;
+
+  const run = useCallback(async (actionName: Exclude<ActiveAction, null>, action: () => Promise<void>) => {
     if (working.current) return;
-    working.current = true; setBusy(true); setError('');
-    try { await action(); }
-    catch { setReview(undefined); setError('Could not complete the check. Review the current code and message status before trying again.'); }
-    finally { working.current = false; setBusy(false); }
-  };
-  const button = (label: string, onPress: () => void) => (
-    <TouchableOpacity accessibilityRole="button" disabled={busy} onPress={onPress} style={styles.button}>
-      <Text style={styles.action}>{label}</Text>
-    </TouchableOpacity>
-  );
+    working.current = true;
+    setActiveAction(actionName);
+    setError('');
+    const session = sessionRef.current;
+    try {
+      await action();
+    } catch {
+      if (mountedRef.current && session === sessionRef.current) {
+        setReview(undefined);
+        setError(ERROR_COPY);
+      }
+    } finally {
+      working.current = false;
+      if (mountedRef.current) setActiveAction(null);
+    }
+  }, []);
+
+  const compare = useCallback(async (openAfter: boolean) => {
+    const session = sessionRef.current;
+    setMismatchNotice(null);
+    await run('compare', async () => {
+      const result = await onCompareRef.current();
+      if (!mountedRef.current || session !== sessionRef.current) return;
+      setReview(result);
+      if (openAfter) {
+        setInternalOpen(true);
+        onOpenChangeRef.current?.(true);
+      }
+    });
+  }, [run]);
+
+  useEffect(() => {
+    if (open === true) {
+      if (reviewRef.current) {
+        hasFetchedForOpen.current = true;
+        return;
+      }
+      if (!hasFetchedForOpen.current) {
+        hasFetchedForOpen.current = true;
+        void compare(false);
+      }
+    } else if (open === false) {
+      hasFetchedForOpen.current = false;
+      sessionRef.current += 1;
+      setReview(undefined);
+      setError('');
+      setInternalOpen(false);
+    }
+  }, [open, compare]);
+
+  const closeModal = useCallback(() => {
+    if (working.current) return;
+    sessionRef.current += 1;
+    hasFetchedForOpen.current = false;
+    setReview(undefined);
+    setError('');
+    setInternalOpen(false);
+    onOpenChangeRef.current?.(false);
+  }, []);
+
+  const showBanner = isRequired || hasHeld;
+  const showInlineError = !modalVisible && error !== '';
+  const showInline = showBanner || mismatchNotice !== null || showInlineError;
+
+  if (!showInline && !modalVisible) return null;
+
   const count = review?.heldIds.length ?? 0;
+  const contactSafetyLabel = contactName ? `${contactName}’s safety number` : 'Contact safety number';
+  const matchLabel = count > 0
+    ? `Codes match — send ${count} held message${count === 1 ? '' : 's'}`
+    : 'Codes match — verify';
+  const mismatchLabel = count > 0 ? 'Codes don’t match — cancel' : 'Codes don’t match';
+
   return (
-    <View style={styles.panel}>
-      {isRequired && <Text style={styles.text}>Check this contact’s security code before sending.</Text>}
-      {hasHeld && <Text style={styles.text}>Your held text hasn’t been sent.</Text>}
-      {!isRequired && <Text style={styles.text}>{isVerified ? 'Identity verified' : 'Unverified contact · comparison is optional'}</Text>}
-      {error !== '' && <Text accessibilityRole="alert" style={styles.text}>{error}</Text>}
-      {!review && hasHeld && button('Cancel held messages', () => void run(onCancelHeld))}
-      {!review ? button('Compare security codes', () => void run(async () => setReview(await onCompare()))) : (
-        <ScrollView style={styles.review} keyboardShouldPersistTaps="handled">
-          <Text style={styles.text}>Compare in person or on a trusted call. Your code must match the contact code on their screen, and theirs must match the contact code here.</Text>
-          <Text style={styles.label}>Your code</Text><SafetyNumber value={review.ownFingerprint} />
-          <Text style={styles.label}>Contact code</Text><SafetyNumber value={review.fingerprint} />
-          {button(count ? `Codes match — send ${count} held message${count === 1 ? '' : 's'}` : 'Codes match — verify',
-            () => void run(async () => { await onMatch(review); setReview(undefined); }))}
-          {button('Codes don’t match — cancel', () => void run(async () => { await onMismatch(review); setReview(undefined); }))}
-          {button('Not now', () => setReview(undefined))}
-        </ScrollView>
+    <>
+      {showInline && (
+        <View style={styles.wrapper}>
+          {mismatchNotice !== null && (
+            <View style={styles.mismatchBanner}>
+              <View style={styles.bannerHeader}>
+                <View aria-hidden style={styles.iconBadge}>
+                  <Ionicons name="alert-circle-outline" size={20} color={colors.errorText} />
+                </View>
+                <Text
+                  accessibilityRole="alert"
+                  accessibilityLiveRegion="polite"
+                  style={styles.mismatchText}
+                >
+                  {mismatchMessage(mismatchNotice.cancelledCount)}
+                </Text>
+              </View>
+              <View style={styles.dismissRow}>
+                <ActionButton
+                  label="Dismiss"
+                  variant="inline"
+                  onPress={() => setMismatchNotice(null)}
+                />
+              </View>
+            </View>
+          )}
+
+          {showBanner && (
+            <View style={styles.banner}>
+              <View style={styles.bannerHeader}>
+                <View aria-hidden style={styles.iconBadge}>
+                  <Ionicons name="shield-outline" size={20} color={colors.errorText} />
+                </View>
+                <View style={styles.bannerCopy}>
+                  {isRequired && (
+                    <Text style={styles.bannerTitle}>
+                      Check this contact’s security code before sending.
+                    </Text>
+                  )}
+                  {hasHeld && (
+                    <Text style={styles.bannerSubtitle}>
+                      Your held text hasn’t been sent.
+                    </Text>
+                  )}
+                </View>
+              </View>
+              {showInlineError && (
+                <Text accessibilityRole="alert" style={styles.errorText}>
+                  {error}
+                </Text>
+              )}
+              <View style={styles.bannerActions}>
+                <ActionButton
+                  label="Compare security codes"
+                  icon="verify"
+                  busy={activeAction === 'compare'}
+                  disabled={busy}
+                  deferBusyFeedback
+                  onPress={() => void compare(true)}
+                />
+                {hasHeld && (
+                  <ActionButton
+                    label="Cancel held messages"
+                    variant="secondary"
+                    busy={activeAction === 'cancelHeld'}
+                    disabled={busy}
+                    deferBusyFeedback
+                    onPress={() => void run('cancelHeld', onCancelHeld)}
+                  />
+                )}
+              </View>
+            </View>
+          )}
+
+          {!showBanner && showInlineError && (
+            <View style={styles.banner}>
+              <Text accessibilityRole="alert" style={styles.errorText}>
+                {error}
+              </Text>
+            </View>
+          )}
+        </View>
       )}
-    </View>
+
+      <PrivacyModal
+        visible={modalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={closeModal}
+      >
+        <View
+          style={styles.modalBackdrop}
+          accessibilityViewIsModal
+          onAccessibilityEscape={closeModal}
+        >
+          <ScrollView
+            contentContainerStyle={[
+              styles.modalScrollContent,
+              {
+                paddingTop: Math.max(24, (insets.top ?? 0) + 16),
+                paddingBottom: Math.max(24, (insets.bottom ?? 0) + 16),
+              },
+            ]}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+          >
+            <View style={styles.modalCard}>
+              <View style={styles.modalHeader}>
+                <View aria-hidden style={styles.modalIconBadge}>
+                  <Ionicons name="shield-checkmark-outline" size={26} color={colors.primary} />
+                </View>
+                <Text accessibilityRole="header" style={styles.modalTitle}>
+                  Compare security codes
+                </Text>
+                <Text style={styles.modalExplainer}>
+                  Compare in person or on a trusted call. Your safety number should match what they
+                  see for you, and theirs should match what you see here.
+                </Text>
+              </View>
+
+              {error !== '' && (
+                <Text accessibilityRole="alert" style={styles.errorText}>
+                  {error}
+                </Text>
+              )}
+
+              {review ? (
+                <>
+                  <View style={styles.codeStack}>
+                    <SafetyNumber label="Your safety number" value={review.ownFingerprint} />
+                    <SafetyNumber label={contactSafetyLabel} value={review.fingerprint} />
+                  </View>
+                  <View style={styles.modalActions}>
+                    <ActionButton
+                      label={matchLabel}
+                      icon="verify"
+                      busy={activeAction === 'match'}
+                      disabled={busy}
+                      deferBusyFeedback
+                      onPress={() => void run('match', async () => {
+                        await onMatch(review);
+                        if (!mountedRef.current) return;
+                        hasFetchedForOpen.current = false;
+                        setMismatchNotice(null);
+                        setReview(undefined);
+                        setInternalOpen(false);
+                        onOpenChangeRef.current?.(false);
+                      })}
+                    />
+                    <ActionButton
+                      label={mismatchLabel}
+                      variant="danger"
+                      icon="warning"
+                      busy={activeAction === 'mismatch'}
+                      disabled={busy}
+                      deferBusyFeedback
+                      onPress={() => void run('mismatch', async () => {
+                        const cancelledCount = review.heldIds.length;
+                        await onMismatch(review);
+                        if (!mountedRef.current) return;
+                        hasFetchedForOpen.current = false;
+                        setReview(undefined);
+                        setInternalOpen(false);
+                        setMismatchNotice({ cancelledCount });
+                        onOpenChangeRef.current?.(false);
+                      })}
+                    />
+                    <ActionButton
+                      label="Not now"
+                      variant="link"
+                      disabled={busy}
+                      deferBusyFeedback
+                      onPress={closeModal}
+                    />
+                  </View>
+                </>
+              ) : activeAction === 'compare' ? (
+                <View style={styles.loadingBlock}>
+                  <ActivityIndicator size="small" color={colors.primary} />
+                  <Text style={styles.loadingText}>Loading security codes…</Text>
+                  <ActionButton
+                    label="Not now"
+                    variant="link"
+                    disabled={busy}
+                    deferBusyFeedback
+                    onPress={closeModal}
+                  />
+                </View>
+              ) : (
+                <View style={styles.modalActions}>
+                  <ActionButton
+                    label="Try again"
+                    icon="refresh"
+                    disabled={busy}
+                    deferBusyFeedback
+                    onPress={() => void compare(false)}
+                  />
+                  <ActionButton
+                    label="Not now"
+                    variant="link"
+                    disabled={busy}
+                    deferBusyFeedback
+                    onPress={closeModal}
+                  />
+                </View>
+              )}
+            </View>
+          </ScrollView>
+        </View>
+      </PrivacyModal>
+    </>
   );
 }
 
-const useStyles = themedStyles(colors => StyleSheet.create({
-  panel: { paddingHorizontal: 8, paddingVertical: 4, backgroundColor: colors.surfaceContainerLow },
-  review: { maxHeight: 260 },
-  text: { color: colors.onSurface }, label: { color: colors.onSurfaceVariant, marginTop: 8 },
-  action: { color: colors.primary }, button: { minHeight: 44, justifyContent: 'center' },
+const useStyles = themedStyles((colors) => StyleSheet.create({
+  wrapper: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    gap: 8,
+  },
+  banner: {
+    backgroundColor: colors.surfaceContainerLow,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: colors.outlineVariant,
+    padding: 14,
+    gap: 12,
+  },
+  mismatchBanner: {
+    backgroundColor: colors.surfaceContainerLow,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: colors.errorText,
+    padding: 14,
+    gap: 8,
+  },
+  bannerHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 12,
+  },
+  iconBadge: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: colors.surfaceContainerHigh,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  bannerCopy: {
+    flex: 1,
+    gap: 4,
+  },
+  bannerTitle: {
+    fontSize: 14,
+    lineHeight: 20,
+    fontFamily: LucidFonts.interSemiBold,
+    color: colors.onSurface,
+  },
+  bannerSubtitle: {
+    ...LucidTypeScale.bodyMd,
+    color: colors.onSurfaceVariant,
+  },
+  mismatchText: {
+    ...LucidTypeScale.bodyMdMedium,
+    color: colors.onSurface,
+    flex: 1,
+  },
+  dismissRow: {
+    alignItems: 'flex-end',
+  },
+  bannerActions: {
+    gap: 8,
+  },
+  errorText: {
+    ...LucidTypeScale.bodyMdMedium,
+    color: colors.errorText,
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.6)',
+  },
+  modalScrollContent: {
+    flexGrow: 1,
+    justifyContent: 'center',
+    paddingHorizontal: 16,
+  },
+  modalCard: {
+    width: '100%',
+    maxWidth: 440,
+    alignSelf: 'center',
+    backgroundColor: colors.surfaceContainerLow,
+    borderRadius: 24,
+    borderWidth: 1,
+    borderColor: colors.outlineVariant,
+    padding: 20,
+    gap: 16,
+  },
+  modalHeader: {
+    alignItems: 'center',
+    gap: 8,
+  },
+  modalIconBadge: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: colors.surfaceContainerHigh,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modalTitle: {
+    ...LucidTypeScale.titleMd,
+    fontFamily: LucidFonts.manropeBold,
+    color: colors.onSurface,
+    textAlign: 'center',
+  },
+  modalExplainer: {
+    ...LucidTypeScale.bodyMd,
+    color: colors.onSurfaceVariant,
+    textAlign: 'center',
+  },
+  codeStack: {
+    gap: 12,
+  },
+  modalActions: {
+    gap: 8,
+    marginTop: 4,
+  },
+  loadingBlock: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 20,
+    gap: 10,
+  },
+  loadingText: {
+    ...LucidTypeScale.bodyMd,
+    color: colors.onSurfaceVariant,
+  },
 }));

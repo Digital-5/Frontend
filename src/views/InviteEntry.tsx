@@ -177,7 +177,7 @@ function EntryField({
 
 export type SignupCredentials = { username: string; inviteCode: string };
 
-type InviteFormProps = { action: ReturnType<typeof useInviteAction>; onRequestEdit?: () => void } & (
+type InviteFormProps = { action: ReturnType<typeof useInviteAction>; onRequestEdit?: () => void; onUnmount?: () => void } & (
   | { isSignup: true; onSubmit?: (_credentials: SignupCredentials) => void | Promise<void> }
   | { isSignup: false; onSubmit: (_inviteCode: string) => Promise<void> }
 );
@@ -190,7 +190,10 @@ const codeHints = {
 };
 
 export function InviteForm(props: InviteFormProps) {
-  const { action, isSignup, onRequestEdit } = props;
+  const { action, isSignup, onRequestEdit, onUnmount } = props;
+  const onUnmountRef = useRef(onUnmount);
+  onUnmountRef.current = onUnmount;
+  useEffect(() => () => onUnmountRef.current?.(), []);
   const isWebPreview = Platform.OS === 'web';
   const usernameInput = useRef<TextInput>(null);
   const codeInput = useRef<TextInput>(null);

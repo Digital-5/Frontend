@@ -1,12 +1,16 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
-import { AccessibilityInfo, ActivityIndicator, Animated, AppState } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, Animated, AppState, StyleSheet } from 'react-native';
 import Invitations, { type InvitationActions } from '../src/components/Invitations';
+import { palettes } from '../src/theme/lucidColors';
 import { ThemeContext } from '../src/theme/useTheme';
 
 jest.mock('react-native', () => ({
   View: 'View', Text: 'Text', Pressable: 'Pressable', TouchableOpacity: 'TouchableOpacity', ActivityIndicator: 'ActivityIndicator',
-  StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s },
+  StyleSheet: {
+    create: (s: unknown) => s,
+    flatten: (s: unknown) => Array.isArray(s) ? Object.assign({}, ...s.flat(Infinity).filter(Boolean)) : s,
+  },
   useWindowDimensions: () => ({ width: 320, fontScale: 2 }),
   AccessibilityInfo: {
     isReduceMotionEnabled: jest.fn(async () => false),
@@ -212,4 +216,38 @@ it('locks cancellation immediately but shows progress only if the request is slo
   expect(screen.getByText('Could not cancel the invitation. Try again.')).toBeTruthy();
   expect(screen.getByText(inviteCode)).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Cancel invitation', busy: false })).toBeEnabled();
+});
+
+it('provides voice-control input labels matching visible text and accessible names on Copy and Share', async () => {
+  await showInvitation('dark', 60_000);
+  expect(screen.getByRole('button', { name: 'Copy code' }).props.accessibilityUserInputLabels).toEqual(['Copy', 'Copy code']);
+  expect(screen.getByRole('button', { name: 'Share code' }).props.accessibilityUserInputLabels).toEqual(['Share', 'Share code']);
+});
+
+it('dims Cancel and Create new code on external disabled, while deferring dim during local pending actions', async () => {
+  const { update } = await showInvitation('dark', 60_000);
+  const colors = palettes.dark;
+  const textColor = (text: string) => StyleSheet.flatten(screen.getByText(text).props.style).color;
+
+  // Local pending action (Copy in flight) keeps Cancel visually steady via deferBusyFeedback.
+  let finishCopy!: (ok: boolean) => void;
+  jest.mocked(Clipboard.setStringAsync).mockImplementationOnce(() => new Promise(resolve => { finishCopy = resolve; }));
+  fireEvent.press(screen.getByRole('button', { name: 'Copy code' }));
+  expect(screen.getByRole('button', { name: 'Cancel invitation' })).toBeDisabled();
+  expect(textColor('Cancel invitation')).toBe(colors.errorText);
+  await act(async () => { finishCopy(true); });
+
+  // External disabled (e.g. saving server URL) visually dims Cancel alongside Copy and Share.
+  update(true);
+  expect(textColor('Share')).toBe(colors.onSurfaceVariant);
+  expect(textColor('Copy')).toBe(colors.onSurfaceVariant);
+  expect(textColor('Cancel invitation')).toBe(colors.onSurfaceVariant);
+
+  // External disabled also visually dims Create new code in confirmation mode.
+  update(false);
+  fireEvent.press(screen.getByRole('button', { name: 'Create another' }));
+  expect(textColor('Create new code')).toBe(colors.onAction);
+  update(true);
+  expect(textColor('Keep current code')).toBe(colors.onSurfaceVariant);
+  expect(textColor('Create new code')).toBe(colors.onSurfaceVariant);
 });

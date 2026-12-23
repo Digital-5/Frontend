@@ -603,6 +603,39 @@ describe('ChatView tap quote to jump to original message', () => {
     expect(screen.getByText('Reply')).toBeTruthy();
     expect(screen.getByText('Delete locally')).toBeTruthy();
   });
+
+  it('clears pending auto-follow on jumpToMessage so content resize does not snap back to latest', () => {
+    const original = textMsg({ id: 'm1', text: 'Older original', isSent: false, timestamp: 1000 });
+    const reply = textMsg({
+      id: 'm2',
+      text: 'Reply pointing back',
+      isSent: true,
+      timestamp: 2000,
+      replyTo: { id: 'm1', author: 'Alice', snippet: 'Older original' },
+    });
+    const arrived = textMsg({ id: 'm3', text: 'Just arrived', isSent: false, timestamp: 3000 });
+
+    const { rerender } = renderChat([original, reply]);
+    // Incoming arrival arms followAfterLayout before onContentSizeChange runs.
+    rerender(buildChatElement([original, reply, arrived]).element);
+    mockScrollToOffset.mockClear();
+
+    // User taps the quote to jump to the older original message.
+    act(() => {
+      fireEvent.press(screen.getByLabelText('Jump to original message from Alice'));
+    });
+    expect(mockScrollToIndex).toHaveBeenCalledWith({
+      index: 2,
+      animated: true,
+      viewPosition: 0.5,
+    });
+
+    // Subsequent layout resize must not snap the list back to offset 0.
+    act(() => {
+      lastFlatListProps.onContentSizeChange?.(360, 1200);
+    });
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
+  });
 });
 
 describe('ChatView swipe-to-reply gesture and conflict guards', () => {

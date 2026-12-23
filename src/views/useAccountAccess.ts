@@ -4,7 +4,13 @@ import { ApiError, onAccountInactive, setRelayAccess, type AccountAccess } from 
 import * as Local from '../service/LocalStore';
 import * as Messenger from '../service/Messenger';
 
-type Decision = { userId: string; access: AccountAccess | null; local?: 'connecting' | 'offline' };
+export type AccessFailure = 'denied' | 'unreachable';
+type Decision = {
+  userId: string;
+  access: AccountAccess | null;
+  local?: 'connecting' | 'offline';
+  failure?: AccessFailure;
+};
 const RETRY_MS = 15000;
 const restriction = (userId: string) => `account_restricted.${userId}`;
 const unavailable = (error: unknown) => error instanceof ApiError &&
@@ -34,9 +40,13 @@ function invitationError(error: unknown): InviteResponseError {
 export function useInviteResponseError() {
   const [error, setError] = useState<InviteResponseError>();
   const editRevision = useRef(0);
-  const onEdit = useCallback(() => {
+  const clearValueBound = useCallback(() => {
     ++editRevision.current;
     setError(current => current?.valueBound ? undefined : current);
+  }, []);
+  const clear = useCallback(() => {
+    ++editRevision.current;
+    setError(undefined);
   }, []);
   const begin = useCallback(() => {
     const revision = editRevision.current;
@@ -48,15 +58,27 @@ export function useInviteResponseError() {
       if (!response.valueBound || editRevision.current === revision) setError(response);
     };
   }, []);
-  return { message: error?.message, begin, onEdit };
+  return { message: error?.message, begin, onEdit: clearValueBound, clearValueBound, clear };
 }
 
 export function useAccountAccess(userId: string | undefined, onError: (operation: string, error: unknown) => void) {
   const [decision, setDecision] = useState<Decision>();
-  const { message: claimError, begin: beginClaimFeedback, onEdit: onClaimEdit } = useInviteResponseError();
+  const [isChecking, setIsChecking] = useState(false);
+  const {
+    message: claimError,
+    begin: beginClaimFeedback,
+    onEdit: onClaimEdit,
+    clearValueBound: onClaimFormUnmount,
+    clear: clearClaimFeedback,
+  } = useInviteResponseError();
   const latest = useRef<symbol | null>(null);
   const pollNow = useRef<(() => void) | null>(null);
   const checking = useRef(false);
+
+  const setCheckingState = useCallback((active: boolean) => {
+    checking.current = active;
+    setIsChecking(active);
+  }, []);
 
   // Only a restored account can start locally. Persist denials in the same
   // encrypted vault as chats; never use a cached decision to enable the relay.
@@ -73,15 +95,18 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
     }
   }, [onError]);
 
-  const pause = useCallback((offline: boolean) => {
+  const pause = useCallback((offline: boolean, failure?: AccessFailure) => {
     if (!userId) return;
     setRelayAccess(false);
     setDecision(previous => {
       if (offline && previous?.userId === userId) {
-        if (!previous.local && !previous.access?.canUseApp) return previous;
-        return { userId, access: null, local: 'offline' };
+        if (!previous.local && !previous.access?.canUseApp) {
+          if (previous.access || previous.failure || !failure) return previous;
+          return { userId, access: null, failure };
+        }
+        return { userId, access: null, local: 'offline', failure };
       }
-      return { userId, access: null };
+      return { userId, access: null, failure };
     });
   }, [userId]);
 
@@ -89,16 +114,17 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
     if (!userId) return;
     const request = Symbol();
     latest.current = request;
-    checking.current = true;
+    setCheckingState(true);
     if (reset) {
       setRelayAccess(false);
       setDecision(previous => previous?.userId === userId && (previous.local || previous.access?.canUseApp)
         ? { userId, access: null, local: 'connecting' } : previous);
     }
-    const reportClaimError = beginClaimFeedback();
+    const reportClaimError = code !== undefined ? beginClaimFeedback() : undefined;
     try {
       const access = code === undefined ? await Messenger.refreshAccess() : await Messenger.claimInvite(code);
       if (latest.current !== request) return;
+      if (code === undefined && access.canUseApp) clearClaimFeedback();
       setRelayAccess(access.canUseApp);
       setDecision({ userId, access });
       rememberRestriction(userId, !access.canUseApp);
@@ -107,32 +133,37 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
       if (latest.current !== request) return;
       if (denied(error)) {
         rememberRestriction(userId, true);
-        pause(false);
+        pause(false, 'denied');
       } else if (code !== undefined) {
-        reportClaimError(error);
+        reportClaimError?.(error);
       } else {
-        pause(unavailable(error));
+        pause(unavailable(error), 'unreachable');
       }
     } finally {
-      if (latest.current === request) checking.current = false;
+      if (latest.current === request) setCheckingState(false);
     }
-  }, [beginClaimFeedback, pause, rememberRestriction, userId]);
+  }, [beginClaimFeedback, clearClaimFeedback, pause, rememberRestriction, setCheckingState, userId]);
+
+  useEffect(() => {
+    clearClaimFeedback();
+  }, [clearClaimFeedback, userId]);
 
   const onRelayError = useCallback((error: unknown) => {
     if (!userId) return;
     if (error instanceof ApiError && error.status === 401) {
       latest.current = null;
-      checking.current = false;
+      setCheckingState(false);
       rememberRestriction(userId, true);
-      pause(false);
+      pause(false, 'denied');
     } else if (!checking.current && unavailable(error)) {
-      pause(true);
+      pause(true, 'unreachable');
     }
-  }, [pause, rememberRestriction, userId]);
+  }, [pause, rememberRestriction, setCheckingState, userId]);
 
   useEffect(() => {
     if (!userId) {
       setDecision(undefined);
+      setCheckingState(false);
       return;
     }
     void check(true);
@@ -148,11 +179,12 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
     });
     return () => {
       latest.current = null;
+      checking.current = false;
       setRelayAccess(false);
       stop();
       appState.remove();
     };
-  }, [check, pause, rememberRestriction, userId]);
+  }, [check, pause, rememberRestriction, setCheckingState, userId]);
 
   const current = decision?.userId === userId ? decision : undefined;
   useEffect(() => {
@@ -166,7 +198,9 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
   return {
     access: current?.access,
     local: current?.local,
-    checking, pollNow, claimError, onClaimEdit, restore, onRelayError,
+    accessFailure: current?.failure,
+    isChecking,
+    checking, pollNow, claimError, onClaimEdit, onClaimFormUnmount, restore, onRelayError,
     refresh: async () => { await check(true); },
     claim: async (code: string) => { await check(false, code); },
   };

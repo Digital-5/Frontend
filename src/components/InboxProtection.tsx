@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { type LayoutChangeEvent, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { type DeliveryRequest, hasCode, unsupportedDeliveryControls } from '../service/api';
+import { palettes } from '../theme/lucidColors';
 import LucidFonts from '../theme/lucidFonts';
-import { themedStyles } from '../theme/useTheme';
+import { themedStyles, useTheme } from '../theme/useTheme';
+import { DelayedProgress } from './ActionButton';
 
 export type InboxActions = {
   onReadProtection: () => Promise<boolean>;
@@ -20,6 +22,7 @@ const ACTION_BASIS = 72;
 
 export default function InboxProtection({ actions, disabled = false }: { actions: InboxActions; disabled?: boolean }) {
   const styles = useStyles();
+  const colors = palettes[useTheme()];
   const { fontScale } = useWindowDimensions();
   const [contentWidth, setContentWidth] = useState(0);
   const onLayout = useCallback(({ nativeEvent }: LayoutChangeEvent) => {
@@ -65,6 +68,14 @@ export default function InboxProtection({ actions, disabled = false }: { actions
     accessibilityLabel = label, variant?: 'primary' | 'neutral' | 'danger') => {
     const busy = pending === operation;
     const locked = disabled || !!pending;
+    const showDisabled = locked && !busy;
+    const progressColor = variant === 'primary'
+      ? colors.surface
+      : variant === 'danger'
+        ? colors.errorText
+        : variant === 'neutral'
+          ? colors.onSurface
+          : colors.primary;
     return (
       <TouchableOpacity
         accessible
@@ -73,13 +84,14 @@ export default function InboxProtection({ actions, disabled = false }: { actions
         accessibilityState={{ busy, disabled: locked }}
         aria-busy={busy}
         disabled={locked}
-        onPress={() => void check(operation, decision)}
+        onPress={() => { if (!locked) void check(operation, decision); }}
         activeOpacity={0.85}
         style={[
           styles.button,
           variant && styles.decision,
           variant && stackActions && styles.stackedDecision,
           variant === 'primary' && styles.primary,
+          showDisabled && styles.disabled,
         ]}
       >
         <Text style={[
@@ -87,9 +99,11 @@ export default function InboxProtection({ actions, disabled = false }: { actions
           variant && styles.decisionLabel,
           variant === 'primary' && styles.primaryLabel,
           variant === 'danger' && styles.dangerLabel,
+          showDisabled && styles.disabledLabel,
         ]}>
           {label}
         </Text>
+        {busy && <DelayedProgress busy color={progressColor} />}
       </TouchableOpacity>
     );
   };
@@ -140,4 +154,6 @@ const useStyles = themedStyles(colors => StyleSheet.create({
   primary: { backgroundColor: colors.primary },
   primaryLabel: { color: colors.surface },
   dangerLabel: { color: colors.errorText },
+  disabled: { opacity: 0.5 },
+  disabledLabel: { color: colors.onSurfaceVariant },
 }));

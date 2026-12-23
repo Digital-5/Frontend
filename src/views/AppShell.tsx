@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Alert, AppState, BackHandler, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as SystemUI from 'expo-system-ui';
-import ChatOverview from './ChatOverview';
+import ChatOverview, { formatChatListTime, type Chat } from './ChatOverview';
 import SignupView from './SignupView';
 import ActivationView from './ActivationView';
 import { useAccountAccess, useInviteResponseError } from './useAccountAccess';
@@ -19,13 +19,17 @@ import TransferReceiveView from './TransferReceiveView';
 import { palettes, type ThemePreference } from '../theme/lucidColors';
 import { LucidTypeScale } from '../theme/lucidFonts';
 import { ThemeContext, useTheme, useThemeMode } from '../theme/useTheme';
-import { loadApiUrl, loadThemePreference, POLL_INTERVAL_MS, saveThemePreference } from '../service/config';
+import {
+  loadApiUrl, loadThemePreference, loadVerboseDeliveryLabels, POLL_INTERVAL_MS,
+  saveThemePreference, saveVerboseDeliveryLabels,
+} from '../service/config';
 import { requireRelayAccess } from '../service/api';
 import { errorDetails, errorText } from '../service/errorDetails';
-import { pushAvailable, syncPushToken, watchPush } from '../service/Notifications';
+import {
+  pushAvailable, readNotificationPermission, syncPushStatus, watchPush, type NotificationPermissionState,
+} from '../service/Notifications';
 import * as Messenger from '../service/Messenger';
 import type { Account, ChatMessage, Contact, Profile } from '../service/Messenger';
-import type { Chat } from './ChatOverview';
 
 type ViewName = 'chats' | 'newChat' | 'chat' | 'settings' | 'profile' | 'transfer';
 
@@ -49,14 +53,23 @@ const MOVED_CHIP_MS = 3 * 24 * 60 * 60 * 1000;
 
 export default function AppShell() {
   const [preference, setPreference] = useState<ThemePreference>('system');
+  const [verboseDeliveryLabels, setVerboseDeliveryLabels] = useState(false);
   const mode = useThemeMode(preference);
   const [themeReady, setThemeReady] = useState(false);
   const [themeError, setThemeError] = useState('');
 
   useEffect(() => {
-    void loadThemePreference().then(setPreference)
-      .catch((e: unknown) => setThemeError(`Load appearance\n${errorDetails(e)}`))
-      .finally(() => setThemeReady(true));
+    let active = true;
+    const loadVerbose = typeof loadVerboseDeliveryLabels === 'function'
+      ? loadVerboseDeliveryLabels().then((value) => { if (active) setVerboseDeliveryLabels(value); })
+        .catch(() => undefined)
+      : Promise.resolve();
+    void Promise.all([
+      loadThemePreference().then((value) => { if (active) setPreference(value); })
+        .catch((e: unknown) => { if (active) setThemeError(`Load appearance\n${errorDetails(e)}`); }),
+      loadVerbose,
+    ]).finally(() => { if (active) setThemeReady(true); });
+    return () => { active = false; };
   }, []);
 
   // Keeps the native root view behind the app in the applied palette, e.g. during keyboard transitions.
@@ -75,16 +88,29 @@ export default function AppShell() {
             await saveThemePreference(nextPreference);
             setPreference(nextPreference);
           }}
+          verboseDeliveryLabels={verboseDeliveryLabels}
+          onChangeVerboseDeliveryLabels={async (enabled) => {
+            await saveVerboseDeliveryLabels(enabled);
+            setVerboseDeliveryLabels(enabled);
+          }}
         />
       ) : <LoadingView />}
     </ThemeContext.Provider>
   );
 }
 
-function AppContent({ initialError, themePreference, onChangeTheme }: {
+function AppContent({
+  initialError,
+  themePreference,
+  onChangeTheme,
+  verboseDeliveryLabels,
+  onChangeVerboseDeliveryLabels,
+}: {
   initialError: string;
   themePreference: ThemePreference;
   onChangeTheme: (preference: ThemePreference) => Promise<void>;
+  verboseDeliveryLabels: boolean;
+  onChangeVerboseDeliveryLabels: (enabled: boolean) => Promise<void>;
 }) {
   const LucidColors = palettes[useTheme()];
   // The web preview has neither a native account nor a SecureStore cleanup marker.
@@ -99,17 +125,21 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   const [safetyNumber, setSafetyNumber] = useState<string | undefined>();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
+  const [messagesError, setMessagesError] = useState('');
   const [error, setError] = useState(initialError);
   const signupFeedback = useInviteResponseError();
   const [pendingUsername, setPendingUsername] = useState<string>();
   const [showActivation, setShowActivation] = useState(true);
   const [pushEnabled, setPushEnabled] = useState(false);
+  const [pushPermission, setPushPermission] = useState<NotificationPermissionState>('undetermined');
   const [pushError, setPushError] = useState('');
   const recordError = useCallback((operation: string, e: unknown) => {
     setError(`${operation}\n${errorDetails(e)}`);
   }, []);
-  const { access, local, checking, pollNow, refresh: checkAccess, claim, claimError, onClaimEdit, restore, onRelayError } =
-    useAccountAccess(account?.userId, recordError);
+  const {
+    access, local, accessFailure, isChecking, checking, pollNow, refresh: checkAccess,
+    claim, claimError, onClaimEdit, onClaimFormUnmount, restore, onRelayError,
+  } = useAccountAccess(account?.userId, recordError);
   const accountUserId = access?.canUseApp ? account?.userId : undefined;
   const localUserId = local ? account?.userId : accountUserId;
   const needsActivation = access?.canClaimInvite && (!access.canUseApp || (showActivation && currentView !== 'chat'));
@@ -118,6 +148,9 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
   const isGeneralSettings = currentView === 'settings' && !account;
   const security = useScreenSecurity(!isChatList && !isGeneralSettings);
   const chatSession = useRef(0);
+  const addChatSession = useRef(0);
+  const isAddingChatRef = useRef(false);
+  isAddingChatRef.current = currentView === 'newChat';
   const selectedChatRef = useRef<Contact | null>(null);
   selectedChatRef.current = currentView === 'chat' && localUserId && !needsActivation ? selectedChat : null;
 
@@ -129,7 +162,10 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
     const isCurrent = () => request === messageRead.current && selectedChatRef.current?.userId === peer;
     try {
       const items = await Messenger.getMessages(peer);
-      if (isCurrent()) setMessages(items);
+      if (isCurrent()) {
+        setMessages(items);
+        setMessagesError('');
+      }
     } catch (e) {
       if (isCurrent()) throw e;
     } finally {
@@ -262,20 +298,39 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
       if (AppState.currentState === 'active') void run();
     }, POLL_INTERVAL_MS);
     pollNow.current = () => void run(true);
+    let stopAppState: (() => void) | undefined;
+    const applyPushStatus = (status: { permission: NotificationPermissionState; registered: boolean; error?: string }) => {
+      if (!active) return;
+      setPushPermission(status.permission);
+      setPushEnabled(status.permission === 'enabled' && status.registered);
+      setPushError(status.error ?? '');
+    };
     if (pushAvailable) {
       void watchPush(() => void run(true), showPushError).then((stop) => {
         if (active) stopPush = stop;
         else stop();
       }).catch(showPushError);
-      void syncPushToken().then((enabled) => {
-        if (active) setPushEnabled(enabled);
-      }).catch(showPushError);
+      void syncPushStatus(false).then(applyPushStatus).catch(showPushError);
+      const sub = AppState.addEventListener('change', (state) => {
+        if (!active || state !== 'active') return;
+        void readNotificationPermission().then((permission) => {
+          if (!active) return;
+          if (permission === 'enabled') {
+            void syncPushStatus(false).then(applyPushStatus).catch(showPushError);
+          } else {
+            setPushPermission(permission);
+            setPushEnabled(false);
+          }
+        }).catch(() => undefined);
+      });
+      stopAppState = () => sub.remove();
     }
     return () => {
       active = false;
       clearInterval(timer);
       pollNow.current = null;
       stopPush?.();
+      stopAppState?.();
     };
   }, [accountUserId, checking, onRelayError, pollNow, recordError]);
 
@@ -283,10 +338,18 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
     chatSession.current++;
     selectedChatRef.current = contact;
     setMessages([]);
+    setMessagesError('');
     setLoadingMessages(true);
     setSelectedChat(contact);
     setCurrentView('chat');
-    await loadChatMessages(contact.userId);
+    try {
+      await loadChatMessages(contact.userId);
+    } catch (e) {
+      if (selectedChatRef.current?.userId === contact.userId) {
+        setMessagesError('Could not load chat history.');
+      }
+      throw e;
+    }
     if (selectedChatRef.current?.userId === contact.userId) await Messenger.markRead(contact.userId);
   };
 
@@ -352,16 +415,24 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
         onError={recordError}
         themePreference={themePreference}
         onChangeTheme={onChangeTheme}
+        verboseDeliveryLabels={verboseDeliveryLabels}
+        onChangeVerboseDeliveryLabels={onChangeVerboseDeliveryLabels}
         onBack={() => setCurrentView('chats')}
         notifications={accountUserId && pushAvailable ? {
           enabled: pushEnabled,
+          permission: pushPermission,
           error: pushError,
           onEnable: async () => {
             setPushError('');
             try {
-              const enabled = await syncPushToken(true);
-              setPushEnabled(enabled);
-              if (!enabled) setPushError('Allow notifications for D5 in Android settings and try again.');
+              const status = await syncPushStatus(true);
+              setPushPermission(status.permission);
+              setPushEnabled(status.permission === 'enabled' && status.registered);
+              if (status.error) {
+                setPushError(status.error);
+              } else if (status.permission === 'denied' || status.permission === 'blocked') {
+                setPushError('Allow notifications for D5 in Android settings and try again.');
+              }
             } catch (e) {
               setPushError(errorText(e));
               recordError('Enable notifications', e);
@@ -406,6 +477,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
         onMoveFromOldPhone={pendingUsername ? undefined : () => setCurrentView('transfer')}
         error={signupFeedback.message}
         onRequestEdit={signupFeedback.onEdit}
+        onUnmount={signupFeedback.clearValueBound}
         onOpenSettings={() => setCurrentView('settings')}
         onSubmit={signup}
       />
@@ -420,6 +492,7 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
         onSubmit={claim}
         error={claimError}
         onRequestEdit={onClaimEdit}
+        onUnmount={onClaimFormUnmount}
         onRefresh={checkAccess}
         onContinue={access.canUseApp ? () => setShowActivation(false) : undefined}
         onOpenSettings={() => setCurrentView('settings')}
@@ -429,18 +502,20 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
 
   // A replacement may invalidate this phone while it is waiting to finish cleanup.
   if (!localUserId && !(currentView === 'transfer' && access === null)) {
+    const isDenied = access === null && accessFailure === 'denied';
     return present(
       <ScrollView style={{ backgroundColor: LucidColors.surface }}
         contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', padding: 24, gap: 16 }}>
         <Text accessibilityRole="header" style={[LucidTypeScale.headlineSm, { color: LucidColors.onSurface }]}>
-          {access === null ? 'Could not check access' : access.status === 3 ? 'Account suspended'
+          {isDenied ? 'Access denied' : access === null ? 'Could not check access' : access.status === 3 ? 'Account suspended'
             : access.status === 2 ? 'Account deleted' : 'Account inactive'}
         </Text>
         <Text accessibilityLiveRegion="polite" style={[LucidTypeScale.bodyMd, { color: LucidColors.onSurfaceVariant }]}>
-          {access === null ? 'Check your connection and server settings. Your account is still on this phone.'
+          {isDenied ? 'This phone’s access was rejected or replaced. Check your account or move from your active phone.'
+            : access === null ? 'Check your connection and server settings. Your account is still on this phone.'
             : 'Messaging is unavailable. Your local chats and identity have not been erased.'}
         </Text>
-        <ActionButton icon="refresh" label="Check again" onPress={() => void checkAccess()} />
+        <ActionButton icon="refresh" label="Check again" busy={isChecking} disabled={isChecking} onPress={() => void checkAccess()} />
         <ActionButton variant="secondary" icon="settings" label="Settings" onPress={() => setCurrentView('settings')} />
       </ScrollView>
     );
@@ -511,6 +586,12 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
           }}
           messages={messages}
           loadingMessages={loadingMessages}
+          loadError={messagesError}
+          onRetryLoad={() => {
+            if (!selectedChat) return;
+            void openChat(selectedChat).catch((e: unknown) => recordError('Open chat', e));
+          }}
+          verboseDeliveryLabels={verboseDeliveryLabels}
           onBack={() => setCurrentView('chats')}
           peer={selectedChat.userId}
           onReadProtection={Messenger.getInboxProtection}
@@ -557,15 +638,16 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
         <ChatOverview
           connectionNotice={connectionNotice}
           isAddingChat={currentView === 'newChat'}
-          onAddingChatChange={open => setCurrentView(open ? 'newChat' : 'chats')}
+          onAddingChatChange={open => {
+            addChatSession.current++;
+            setCurrentView(open ? 'newChat' : 'chats');
+          }}
           chats={contacts.map((contact) => ({
             uuid: contact.userId,
             username: contact.username ?? '',
             name: contact.name,
             lastMessage: contact.lastMessage,
-            timestamp: contact.updatedAt
-              ? new Date(contact.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-              : '',
+            timestamp: formatChatListTime(contact.updatedAt),
             avatar: require('../../assets/profile.jpeg'),
             unreadCount: contact.unread,
             movedRecently: contact.identityChangedAt !== undefined
@@ -580,8 +662,12 @@ function AppContent({ initialError, themePreference, onChangeTheme }: {
           }}
           onAddChat={async (username) => {
             if (local) throw new Error('Connect to the server to start a new chat.');
+            const session = addChatSession.current;
             try {
-              await openChat(await Messenger.startChat(username));
+              const created = await Messenger.startChat(username);
+              if (addChatSession.current === session && isAddingChatRef.current) {
+                await openChat(created);
+              }
             } catch (e) {
               recordError('Start chat', e);
               throw e;

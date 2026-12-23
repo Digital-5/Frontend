@@ -388,9 +388,8 @@ async function editContact<T extends StoredContact | undefined>(peer: string, ed
   if (updated) {
     const next = [...contacts];
     next[index < 0 ? next.length : index] = updated;
-    const saved = Local.write(K.contacts, next);
+    await Local.write(K.contacts, next);
     notify();
-    await saved;
   }
   return updated;
 }

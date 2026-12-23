@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
+  Platform,
   StyleSheet,
   TouchableOpacity,
   TextInput,
@@ -18,9 +19,10 @@ type AddChatViewProps = {
   onClose: () => void;
   onAdd: (_username: string) => Promise<void>;
   ownUsername?: string;
+  onBusyChange?: (_busy: boolean) => void;
 };
 
-export default function AddChatView({ onClose, onAdd, ownUsername }: AddChatViewProps) {
+export default function AddChatView({ onClose, onAdd, ownUsername, onBusyChange }: AddChatViewProps) {
   const mode = useTheme();
   const LucidColors = palettes[mode];
   const styles = useStyles();
@@ -32,21 +34,41 @@ export default function AddChatView({ onClose, onAdd, ownUsername }: AddChatView
   const [permission, requestPermission] = useCameraPermissions();
   const scanned = useRef(false);
   const nativeScan = useRef<{ remove: () => void } | null>(null);
+  const mounted = useRef(true);
+  const busyRef = useRef(false);
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
   const normalized = username.trim().toLowerCase();
   const valid = /^[a-z0-9]{4,30}$/.test(normalized);
 
-  useEffect(() => () => nativeScan.current?.remove(), []);
+  const updateBusy = (next: boolean) => {
+    if (mounted.current) setBusy(next);
+    if (busyRef.current !== next) {
+      busyRef.current = next;
+      onBusyChangeRef.current?.(next);
+    }
+  };
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      nativeScan.current?.remove();
+      busyRef.current = false;
+      onBusyChangeRef.current?.(false);
+    };
+  }, []);
 
   const handleCreateNewChat = async () => {
     if (!valid || busy) return;
     setError('');
-    setBusy(true);
+    updateBusy(true);
     try {
       await onAdd(normalized);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      updateBusy(false);
     }
   };
 
@@ -67,13 +89,13 @@ export default function AddChatView({ onClose, onAdd, ownUsername }: AddChatView
     }
 
     setError('');
-    setBusy(true);
+    updateBusy(true);
     try {
       await onAdd(parsed.username);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      updateBusy(false);
     }
   };
 
@@ -106,7 +128,10 @@ export default function AddChatView({ onClose, onAdd, ownUsername }: AddChatView
   };
 
   return (
-    <View style={[styles.container, { paddingTop: insets.top + 16 }]}>
+    <View
+      testID="add-chat-container"
+      style={[styles.container, { paddingTop: Platform.OS === 'ios' ? 16 : insets.top + 8 }]}
+    >
       <View style={styles.header}>
         <Text style={styles.title}>New Chat</Text>
         <TouchableOpacity accessibilityLabel="Close" style={styles.closeButton} onPress={onClose} activeOpacity={0.7} disabled={busy}>

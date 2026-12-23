@@ -10,6 +10,8 @@ import {
   sharePhoto,
 } from '../src/service/photoActions';
 
+let lastModalProps: any = null;
+
 jest.mock('react-native', () => {
   const React = require('react');
   return {
@@ -18,7 +20,10 @@ jest.mock('react-native', () => {
     Image: 'Image',
     Pressable: 'Pressable',
     ScrollView: 'ScrollView',
-    Modal: ({ visible, children }: any) => (visible ? React.createElement(React.Fragment, {}, children) : null),
+    Modal: (props: any) => {
+      lastModalProps = props;
+      return props.visible ? React.createElement(React.Fragment, {}, props.children) : null;
+    },
     StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s },
     Platform: { OS: 'ios' },
     Alert: { alert: jest.fn() },
@@ -68,6 +73,7 @@ const makePhotoMessage = (
 
 beforeEach(() => {
   jest.clearAllMocks();
+  lastModalProps = null;
   Platform.OS = 'ios';
 });
 
@@ -329,5 +335,93 @@ describe('PhotoViewerModal', () => {
     const serialized = JSON.stringify(jest.mocked(Alert.alert).mock.calls);
     expect(serialized).not.toContain('secret.jpg');
     expect(serialized).not.toContain('photo.jpg');
+  });
+
+  test('blocks closing mid-save, exposes busy/disabled states on Save and Share, and updates Save accessibilityLabel to Photo saved', async () => {
+    let finishSave!: () => void;
+    jest.mocked(savePhotoToLibrary).mockReturnValue(new Promise<void>(resolve => { finishSave = resolve; }));
+    const onClose = jest.fn();
+
+    const { rerender } = render(
+      <PhotoViewerModal
+        visible
+        base64={SAMPLE_BASE64}
+        label="Sent photo"
+        timestamp={SAMPLE_TIMESTAMP}
+        onClose={onClose}
+      />,
+    );
+
+    const saveBtn = () => screen.getByLabelText('Save photo');
+    const shareBtn = () => screen.getByLabelText('Share photo');
+    const closeBtn = () => screen.getByLabelText('Close photo');
+
+    expect(saveBtn().props.accessibilityState).toEqual({ busy: false, disabled: false });
+    expect(shareBtn().props.accessibilityState).toEqual({ busy: false, disabled: false });
+    expect(closeBtn().props.disabled).toBe(false);
+
+    fireEvent.press(saveBtn());
+    expect(savePhotoToLibrary).toHaveBeenCalledTimes(1);
+
+    // Mid-save: Close is disabled and escape/requestClose are ignored; Save is busy+disabled; Share is disabled.
+    expect(closeBtn().props.disabled).toBe(true);
+    expect(closeBtn().props.accessibilityState).toEqual({ disabled: true });
+    expect(saveBtn().props.accessibilityState).toEqual({ busy: true, disabled: true });
+    expect(shareBtn().props.accessibilityState).toEqual({ busy: false, disabled: true });
+
+    fireEvent.press(closeBtn());
+    fireEvent(screen.getByLabelText('Sent photo'), 'accessibilityEscape');
+    act(() => { lastModalProps?.onRequestClose?.(); });
+    fireEvent.press(saveBtn());
+    expect(onClose).not.toHaveBeenCalled();
+    expect(savePhotoToLibrary).toHaveBeenCalledTimes(1);
+
+    // Resolve save: Save label becomes 'Photo saved', states reset, Close works again.
+    await act(async () => { finishSave(); });
+
+    const savedBtn = screen.getByLabelText('Photo saved');
+    expect(savedBtn.props.accessibilityState).toEqual({ busy: false, disabled: false });
+    expect(screen.queryByLabelText('Save photo')).toBeNull();
+    expect(shareBtn().props.accessibilityState).toEqual({ busy: false, disabled: false });
+    expect(closeBtn().props.disabled).toBe(false);
+
+    // Switching to another photo resets the label back to 'Save photo'.
+    rerender(
+      <PhotoViewerModal
+        visible
+        base64="/9j/OTHER=="
+        label="Sent photo"
+        timestamp={SAMPLE_TIMESTAMP}
+        onClose={onClose}
+      />,
+    );
+    expect(screen.getByLabelText('Save photo')).toBeTruthy();
+
+    fireEvent.press(closeBtn());
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test('exposes busy state on Share and disabled state on Save while sharing without blocking Close', async () => {
+    let finishShare!: () => void;
+    jest.mocked(sharePhoto).mockReturnValue(new Promise<void>(resolve => { finishShare = resolve; }));
+    const onClose = jest.fn();
+
+    render(
+      <PhotoViewerModal
+        visible
+        base64={SAMPLE_BASE64}
+        label="Sent photo"
+        onClose={onClose}
+      />,
+    );
+
+    fireEvent.press(screen.getByLabelText('Share photo'));
+    expect(screen.getByLabelText('Share photo').props.accessibilityState).toEqual({ busy: true, disabled: true });
+    expect(screen.getByLabelText('Save photo').props.accessibilityState).toEqual({ busy: false, disabled: true });
+    expect(screen.getByLabelText('Close photo').props.disabled).toBe(false);
+
+    await act(async () => { finishShare(); });
+    expect(screen.getByLabelText('Share photo').props.accessibilityState).toEqual({ busy: false, disabled: false });
+    expect(screen.getByLabelText('Save photo').props.accessibilityState).toEqual({ busy: false, disabled: false });
   });
 });

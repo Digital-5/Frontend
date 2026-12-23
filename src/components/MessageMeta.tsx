@@ -13,15 +13,19 @@ type MessageMetaProps = {
 /** Time and send-status icon shown inside text and photo bubbles. */
 export function MessageMeta({ timestamp, status, color, style }: MessageMetaProps) {
   const styles = useStyles();
+  const iconName = status === 'sending' ? 'time-outline'
+    : status === 'delivered' ? 'checkmark-done'
+    : status === 'sent' ? 'checkmark'
+    : undefined;
   return (
     <View style={[styles.meta, style]}>
       <Text style={[styles.time, { color }]}>{formatMessageTime(timestamp)}</Text>
-      {status === 'failed' || status === 'delivery uncertain' || status === 'not sent' ? (
+      {status === 'failed' ? (
         <View style={styles.failedIcon}>
           <Ionicons name="alert-circle" size={14} color={styles.failedGlyph.color} />
         </View>
-      ) : status === 'sending' || status === 'sent' ? (
-        <Ionicons name={status === 'sending' ? 'time-outline' : 'checkmark'} size={14} color={color} style={styles.statusIcon} />
+      ) : iconName ? (
+        <Ionicons name={iconName} size={14} color={color} style={styles.statusIcon} />
       ) : null}
     </View>
   );

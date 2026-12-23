@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Alert, AppState, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, useWindowDimensions, View } from 'react-native';
+import { Alert, AppState, Linking, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { palettes, type ThemePreference } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
@@ -16,6 +16,7 @@ import InboxProtection, { type InboxActions } from '../components/InboxProtectio
 import Invitations, { type InvitationActions } from '../components/Invitations';
 import ScreenHeader from '../components/ScreenHeader';
 import type { Account } from '../service/Messenger';
+import type { NotificationPermissionState } from '../service/Notifications';
 import type { ScreenSecuritySetting } from './useScreenSecurity';
 
 type Props = {
@@ -32,7 +33,15 @@ type Props = {
   onActivateAccount?: () => void;
   isRestricted?: boolean;
   onServerChange?: () => void;
-  notifications?: { enabled: boolean; error: string; onEnable: () => Promise<void> };
+  notifications?: {
+    enabled: boolean;
+    error: string;
+    onEnable: () => Promise<void>;
+    permission?: NotificationPermissionState;
+    onOpenSettings?: () => void;
+  };
+  verboseDeliveryLabels?: boolean;
+  onChangeVerboseDeliveryLabels?: (enabled: boolean) => void | Promise<void>;
 };
 
 const SERVER_CHECK_INTERVAL_MS = 15000;
@@ -76,7 +85,7 @@ function ScreenSecurityCard({ enabled, busy, onChange }: ScreenSecuritySetting) 
               focusable
               accessibilityRole="switch"
               accessibilityLabel="Screen security"
-              accessibilityHint="Controls screen capture for the chat list and signed-out settings. Sensitive screens stay protected."
+              accessibilityHint="Controls screenshots, screen recordings, and app-switcher previews for the chat list and signed-out settings. Sensitive screens stay protected."
               accessibilityState={{ checked: enabled, disabled: isBusy, busy: isBusy }}
               value={enabled}
               disabled={isBusy}
@@ -93,16 +102,19 @@ function ScreenSecurityCard({ enabled, busy, onChange }: ScreenSecuritySetting) 
             </View>
           </View>
         </View>
-        {status === 'failed' && (
-          <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={[styles.privacyText, styles.error]}>
-            Could not save screen security. Try again.
-          </Text>
-        )}
+        <Text
+          testID="screen-security-status"
+          accessibilityRole={status === 'failed' ? 'alert' : undefined}
+          accessibilityLiveRegion="polite"
+          style={[styles.privacyText, status === 'failed' && styles.error]}
+        >
+          {status === 'failed' ? 'Could not save screen security. Try again.' : isBusy ? 'Saving…' : ''}
+        </Text>
         <Text style={styles.privacyText}>
           Block screenshots, screen recordings and app-switcher previews across D5 on this device where supported.
         </Text>
         <Text style={styles.privacyText}>
-          Turning this off allows capture of the chat list and signed-out settings only. Sign-up, invite codes, device transfer, identity verification and chats stay protected.
+          Turning this off allows capture of the chat list and signed-out settings only. Sign-up, account settings, invite codes, device transfer, identity verification and chats stay protected.
         </Text>
       </View>
     </>
@@ -166,7 +178,66 @@ function ServerStatus({ baseUrl }: { baseUrl: string }) {
           {result.durationMs} ms · Checked at {new Date(result.checkedAt).toLocaleTimeString()}
         </Text>
       )}
-      {!!result?.details && <ErrorDetails source="server" details={result.details} />}
+      {!!result?.details && <ErrorDetails source="server" label="server error" details={result.details} />}
+    </View>
+  );
+}
+
+function VerboseDeliveryCard({
+  enabled,
+  onChange,
+  onError,
+}: {
+  enabled: boolean;
+  onChange?: (enabled: boolean) => void | Promise<void>;
+  onError: (operation: string, error: unknown) => void;
+}) {
+  const styles = useStyles();
+  const [isFocused, setFocused] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const inFlight = useRef(false);
+
+  const change = async (next: boolean) => {
+    if (!onChange || inFlight.current || next === enabled) return;
+    inFlight.current = true;
+    setSaving(true);
+    try {
+      await onChange(next);
+    } catch (e) {
+      onError('Save diagnostics setting', e);
+    } finally {
+      inFlight.current = false;
+      setSaving(false);
+    }
+  };
+
+  return (
+    <View style={styles.card}>
+      <View style={styles.switchRow}>
+        <Text accessible={false} style={[styles.rowValueSmall, styles.switchLabel]}>
+          Show verbose delivery status labels
+        </Text>
+        <View style={[styles.switchFrame, isFocused && styles.switchFocused]}>
+          <Switch
+            accessible
+            focusable
+            accessibilityRole="switch"
+            accessibilityLabel="Show verbose delivery status labels"
+            accessibilityState={{ checked: enabled, disabled: saving, busy: saving }}
+            value={enabled}
+            disabled={saving}
+            onValueChange={(next) => void change(next)}
+            onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
+            style={styles.securitySwitch}
+          />
+          <View pointerEvents="none" aria-hidden style={styles.switchFace}>
+            <View style={[styles.switchTrack, enabled && styles.switchTrackOn]}>
+              <View style={[styles.switchThumb, enabled && styles.switchThumbOn]} />
+            </View>
+          </View>
+        </View>
+      </View>
     </View>
   );
 }
@@ -174,6 +245,7 @@ function ServerStatus({ baseUrl }: { baseUrl: string }) {
 export default function SettingsView({
   account, inboxActions, lastError, onClearError, onError, themePreference, onChangeTheme, onBack,
   screenSecurity, notifications, invitationActions, onActivateAccount, isRestricted, onServerChange,
+  verboseDeliveryLabels = false, onChangeVerboseDeliveryLabels,
 }: Props) {
   const mode = useTheme();
   const colors = palettes[mode];
@@ -192,6 +264,8 @@ export default function SettingsView({
   const [savingTheme, setSavingTheme] = useState(false);
   const [enabling, setEnabling] = useState(false);
   const [crashReport, setCrashReport] = useState('');
+  const [clearingCrash, setClearingCrash] = useState(false);
+  const [crashClearError, setCrashClearError] = useState('');
   const { appVersion, appBuildNumber, appId } = getAppStats();
   const hasServerAccess = !!account && !isRestricted;
   const invitations = hasServerAccess && !onActivateAccount ? invitationActions : undefined;
@@ -235,6 +309,31 @@ export default function SettingsView({
     }
   };
 
+  const enableNotifications = async () => {
+    if (!notifications || enabling) return;
+    setEnabling(true);
+    try {
+      await notifications.onEnable();
+    } finally {
+      setEnabling(false);
+    }
+  };
+
+  const clearCrash = async () => {
+    if (clearingCrash) return;
+    setClearingCrash(true);
+    setCrashClearError('');
+    try {
+      await clearCrashReport();
+      setCrashReport('');
+    } catch (e) {
+      onError('Clear crash report', e);
+      setCrashClearError(`Could not clear crash report. ${errorText(e)}`);
+    } finally {
+      setClearingCrash(false);
+    }
+  };
+
   return (
     <View style={styles.container} onTouchEnd={event => {
       // Android Back can hide the keyboard without blurring the field.
@@ -250,13 +349,18 @@ export default function SettingsView({
         <SectionHeading>Appearance</SectionHeading>
         <View style={styles.card}>
           <Text style={styles.rowLabel}>Color mode</Text>
-          <View style={[styles.options, stackOptions && styles.stackedOptions]}>
+          <View
+            accessibilityRole="radiogroup"
+            accessibilityLabel="Color mode"
+            style={[styles.options, stackOptions && styles.stackedOptions]}
+          >
             {(['system', 'light', 'dark'] as const).map((option) => (
               <TouchableOpacity
                 key={option}
                 accessibilityRole="radio"
                 aria-checked={themePreference === option}
-                accessibilityState={{ checked: themePreference === option, disabled: savingTheme }}
+                aria-busy={savingTheme}
+                accessibilityState={{ checked: themePreference === option, disabled: savingTheme, busy: savingTheme }}
                 disabled={savingTheme}
                 style={[styles.themeOption, themePreference === option ? styles.themeOptionActive : styles.themeOptionInactive]}
                 onPress={() => void changeTheme(option)}
@@ -357,42 +461,71 @@ export default function SettingsView({
           </>
         )}
 
-        {notifications && hasServerAccess && (
-          <>
-            <SectionHeading>Notifications</SectionHeading>
-            <View style={styles.card}>
-              <Text style={styles.rowValueSmall}>Alerts never show the sender or message text.</Text>
-              {notifications.enabled && !notifications.error ? (
-                <Text style={[styles.rowLabel, styles.rowGap]}>Enabled on this device</Text>
-              ) : (
-                <View style={styles.rowGap}>
-                  <ActionButton
-                    label={enabling ? 'Enabling…' : 'Enable notifications'}
-                    variant="secondary"
-                    busy={enabling}
-                    disabled={savingUrl}
-                    onPress={async () => {
-                      setEnabling(true);
-                      try {
-                        await notifications.onEnable();
-                      } finally {
-                        setEnabling(false);
-                      }
-                    }}
-                  />
-                </View>
-              )}
-              {/* Keep the live region mounted so failures update its contents in place. */}
-              <Text
-                accessibilityLiveRegion={Platform.OS === 'android' ? 'polite' : undefined}
-                aria-live={Platform.OS === 'web' ? 'polite' : undefined}
-                style={[styles.rowValueSmall, styles.error]}
-              >
-                {notifications.error}
-              </Text>
-            </View>
-          </>
-        )}
+        {notifications && hasServerAccess && (() => {
+          const permission = notifications.permission;
+          const isBlocked = permission === 'blocked';
+          const isRegistrationFailed = permission === 'enabled' && !!notifications.error;
+          const isReady = (permission === 'enabled' || (!permission && notifications.enabled)) && !notifications.error;
+          const openNotificationSettings = notifications.onOpenSettings
+            ?? (() => { void Linking?.openSettings?.()?.catch((e: unknown) => onError('Open notification settings', e)); });
+          return (
+            <>
+              <SectionHeading>Notifications</SectionHeading>
+              <View style={styles.card}>
+                <Text style={styles.rowValueSmall}>Alerts never show the sender or message text.</Text>
+                {isBlocked ? (
+                  <>
+                    <Text style={[styles.rowLabel, styles.rowGap]}>
+                      Notifications are blocked in device settings.
+                    </Text>
+                    <View style={styles.rowGap}>
+                      <ActionButton
+                        label="Open settings"
+                        variant="secondary"
+                        onPress={openNotificationSettings}
+                      />
+                    </View>
+                  </>
+                ) : isRegistrationFailed ? (
+                  <>
+                    <Text style={[styles.rowLabel, styles.rowGap]}>
+                      Notifications are allowed, but registration failed.
+                    </Text>
+                    <View style={styles.rowGap}>
+                      <ActionButton
+                        label="Retry registration"
+                        variant="secondary"
+                        busy={enabling}
+                        disabled={savingUrl}
+                        onPress={() => void enableNotifications()}
+                      />
+                    </View>
+                  </>
+                ) : isReady ? (
+                  <Text style={[styles.rowLabel, styles.rowGap]}>Enabled on this device</Text>
+                ) : (
+                  <View style={styles.rowGap}>
+                    <ActionButton
+                      label={enabling ? 'Enabling…' : 'Enable notifications'}
+                      variant="secondary"
+                      busy={enabling}
+                      disabled={savingUrl}
+                      onPress={() => void enableNotifications()}
+                    />
+                  </View>
+                )}
+                {/* Keep the live region mounted so failures update its contents in place. */}
+                <Text
+                  accessibilityLiveRegion={Platform.OS === 'android' ? 'polite' : undefined}
+                  aria-live={Platform.OS === 'web' ? 'polite' : undefined}
+                  style={[styles.rowValueSmall, styles.error]}
+                >
+                  {notifications.error}
+                </Text>
+              </View>
+            </>
+          );
+        })()}
 
         <SectionHeading>Developer diagnostics</SectionHeading>
         <ServerStatus baseUrl={baseUrl} />
@@ -403,24 +536,36 @@ export default function SettingsView({
           </Text>
           {!!appId && <Text selectable style={styles.rowValueSmall}>{appId}</Text>}
         </View>
+        <VerboseDeliveryCard
+          enabled={verboseDeliveryLabels}
+          onChange={onChangeVerboseDeliveryLabels}
+          onError={onError}
+        />
         <View style={styles.card}>
           <Text style={styles.rowLabel}>Last app error (this session)</Text>
-          {lastError ? <ErrorDetails details={lastError} onError={onError} /> : <Text style={styles.rowValueSmall}>None</Text>}
+          {lastError ? <ErrorDetails label="app error" details={lastError} onError={onError} /> : <Text style={styles.rowValueSmall}>None</Text>}
           {!!lastError && (
-            <ActionButton label="Clear" accessibilityLabel="Clear app error" variant="link" onPress={onClearError} />
+            <ActionButton label="Clear error" variant="link" onPress={onClearError} />
           )}
         </View>
         <View style={styles.card}>
           <Text style={styles.rowLabel}>Last crash (previous runs)</Text>
-          {crashReport ? <ErrorDetails source="crash" details={crashReport} onError={onError} /> : <Text style={styles.rowValueSmall}>None</Text>}
+          {crashReport ? <ErrorDetails source="crash" label="crash report" details={crashReport} onError={onError} /> : <Text style={styles.rowValueSmall}>None</Text>}
           {!!crashReport && (
             <ActionButton
-              label="Clear"
-              accessibilityLabel="Clear crash report"
+              label="Clear crash report"
               variant="link"
-              onPress={() => clearCrashReport().then(() => setCrashReport('')).catch((e: unknown) => onError('Clear crash report', e))}
+              busy={clearingCrash}
+              onPress={() => void clearCrash()}
             />
           )}
+          <Text
+            accessibilityRole={crashClearError ? 'alert' : undefined}
+            accessibilityLiveRegion="polite"
+            style={[styles.rowValueSmall, styles.error]}
+          >
+            {crashClearError}
+          </Text>
         </View>
       </ScrollView>
     </View>
@@ -446,6 +591,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   privacyCard: { gap: 8 },
   privacyText: { ...LucidTypeScale.bodyMd, color: LucidColors.onSurfaceVariant },
   switchRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  switchLabel: { flexShrink: 1 },
   switchFrame: { borderRadius: 14, borderWidth: 2, borderColor: LucidColors.surfaceContainerLow, paddingHorizontal: 4 },
   switchFocused: { borderColor: LucidColors.primary },
   securitySwitch: { minWidth: 52, minHeight: 48 },

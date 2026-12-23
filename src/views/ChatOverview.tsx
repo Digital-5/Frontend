@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   View,
   Text,
@@ -10,7 +10,7 @@ import {
   TextInput,
   StyleSheet,
   useWindowDimensions,
-  // ScrollView,  // TODO: Wird wieder benötigt wenn Status-Funktion aktiviert wird
+  ScrollView,
   ImageSourcePropType,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -53,6 +53,28 @@ export interface Chat {
 
 const HEADER_CONTENT_HEIGHT = 64;
 const MIN_SEARCH_TARGET = 48;
+const DAY_MS = 86_400_000;
+
+export function formatChatListTime(timestamp: number, now: number = Date.now()): string {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return '';
+  const date = new Date(timestamp);
+  const ref = new Date(now);
+  const dayDiff = Math.round(
+    (Date.UTC(ref.getFullYear(), ref.getMonth(), ref.getDate()) -
+      Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())) /
+      DAY_MS,
+  );
+  if (dayDiff === 0) {
+    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  if (dayDiff === 1) {
+    return 'Yesterday';
+  }
+  if (dayDiff > 1 && dayDiff < 7) {
+    return date.toLocaleDateString([], { weekday: 'short' });
+  }
+  return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
 
 type ChatOverviewProps = {
   chats: Chat[];
@@ -93,8 +115,30 @@ export default function ChatOverview({
   const searchInputRef = useRef<TextInput>(null);
   const [searchText, setSearchText] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
+  const [addingBusy, setAddingBusy] = useState(false);
+  const addingBusyRef = useRef(false);
+  const setAddBusy = (busy: boolean) => {
+    addingBusyRef.current = busy;
+    setAddingBusy(busy);
+  };
+  const [noticeHeight, setNoticeHeight] = useState(0);
   const [action, setAction] = useState<{ chat: Chat; confirm?: 'clear' | 'delete' } | null>(null);
   const closeActions = () => setAction(null);
+  const closeAddChat = () => {
+    if (!addingBusyRef.current && !addingBusy) onAddingChatChange(false);
+  };
+
+  useEffect(() => {
+    if (!isAddingChat) setAddBusy(false);
+  }, [isAddingChat]);
+
+  useEffect(() => {
+    if (!connectionNotice) setNoticeHeight(0);
+  }, [connectionNotice]);
+
+  const topClearance = HEADER_HEIGHT + (connectionNotice ? noticeHeight : 0) + 12;
+
+  const totalUnread = chats.filter((chat) => chat.unreadCount > 0).length;
 
   const query = searchText.trim().toLowerCase();
   const filteredChats = chats.filter((chat) =>
@@ -116,7 +160,13 @@ export default function ChatOverview({
     const clear = choice === 'clear';
     const onConfirm = clear ? onClearChat : onDeleteChat;
     return (
-      <View style={[styles.actionSheet, styles.confirmation]} accessibilityViewIsModal onAccessibilityEscape={closeActions}>
+      <ScrollView
+        style={styles.actionSheet}
+        contentContainerStyle={styles.confirmation}
+        bounces={false}
+        accessibilityViewIsModal
+        onAccessibilityEscape={closeActions}
+      >
         <Text accessibilityRole="alert" style={styles.actionText}>
           {clear ? `Remove all messages in your chat with ${chat.name} on this device?`
             : `Delete your chat with ${chat.name} and its local history from this device?`}
@@ -128,7 +178,7 @@ export default function ChatOverview({
             void onConfirm?.(chat);
           }} />
         </ActionRow>
-      </View>
+      </ScrollView>
     );
   };
 
@@ -204,15 +254,27 @@ export default function ChatOverview({
     </View>
   );
 
+  const chatRowAccessibilityLabel = (item: Chat): string =>
+    [
+      item.name,
+      item.unreadCount > 0 ? `${item.unreadCount} unread` : '',
+      item.timestamp,
+      item.lastMessage,
+      item.movedRecently ? 'Security code changed' : '',
+    ]
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .join(', ');
+
   const renderChatItem = ({ item }: { item: Chat }) => (
     <View style={[styles.chatItem, item.unreadCount > 0 && styles.chatItemUnread]}>
-      <TouchableOpacity
-        style={styles.chatOpen}
+      <Pressable
+        style={({ pressed }) => [styles.chatOpen, pressed && styles.chatOpenPressed]}
         accessible
         accessibilityRole="button"
+        accessibilityLabel={chatRowAccessibilityLabel(item)}
         onPress={() => handleChatPress(item)}
         onLongPress={() => setAction({ chat: item })}
-        activeOpacity={0.7}
       >
         <View style={styles.avatarContainer}>
           <Image source={item.avatar} style={styles.avatarNoHalo} />
@@ -253,13 +315,17 @@ export default function ChatOverview({
                 start={{ x: 0, y: 0 }}
                 end={{ x: 1, y: 1 }}
                 style={styles.unreadBadge}
+                aria-hidden
+                importantForAccessibility="no-hide-descendants"
               >
-                <Text style={styles.unreadText}>{item.unreadCount}</Text>
+                <Text style={styles.unreadText}>
+                  {item.unreadCount > 99 ? '99+' : item.unreadCount}
+                </Text>
               </LinearGradient>
             )}
           </View>
         </View>
-      </TouchableOpacity>
+      </Pressable>
       <TouchableOpacity
         accessible
         accessibilityRole="button"
@@ -274,9 +340,11 @@ export default function ChatOverview({
 
   const renderEmptyList = () => (
     <View style={styles.emptyContainer}>
-      <Text style={styles.emptyText}>{query ? 'No matching chats' : 'No chats yet'}</Text>
+      <Text accessibilityLiveRegion="polite" style={styles.emptyText}>
+        {query ? 'No matching chats' : 'No chats yet'}
+      </Text>
       <Text style={styles.emptySubtext}>
-        {searchText ? 'Try a different search term' : 'Start a new conversation'}
+        {query ? 'Try a different search term' : 'Start a new conversation'}
       </Text>
     </View>
   );
@@ -299,12 +367,23 @@ export default function ChatOverview({
         scrollEventThrottle={16}
         ListEmptyComponent={renderEmptyList}
         contentContainerStyle={{
-          paddingTop: HEADER_HEIGHT + 12,
+          paddingTop: topClearance,
           paddingBottom: insets.bottom + 92,
           flexGrow: 1,
         }}
         showsVerticalScrollIndicator={false}
       />
+
+      {/* ── Connection Notice Strip ──────────────────────────────────────── */}
+      {connectionNotice && (
+        <View
+          testID="chat-overview-connection-notice"
+          style={[styles.noticeStrip, { top: HEADER_HEIGHT, backgroundColor: LucidColors.surfaceContainerLow }]}
+          onLayout={(e) => setNoticeHeight(Math.ceil(e.nativeEvent.layout.height))}
+        >
+          {connectionNotice}
+        </View>
+      )}
 
       {/* ── Glassmorphism Header ──────────────────────────────────────────── */}
       <BlurView
@@ -333,9 +412,14 @@ export default function ChatOverview({
                 style={styles.headerAvatar}
               />
             </TouchableOpacity>
-            <Text style={styles.headerTitle}>Chats</Text>
+            <Text
+              style={styles.headerTitle}
+              accessibilityRole="header"
+              accessibilityLabel={totalUnread > 0 ? `Chats, ${totalUnread} unread` : undefined}
+            >
+              Chats
+            </Text>
           </View>
-          {connectionNotice}
           <View style={styles.headerRight}>
             <TouchableOpacity accessibilityLabel="Settings" style={styles.headerIconBtn} activeOpacity={0.7} onPress={onOpenSettings}>
               <Ionicons name="settings-outline" size={22} color={LucidColors.onSurfaceVariant} />
@@ -366,9 +450,14 @@ export default function ChatOverview({
         visible={isAddingChat}
         animationType="slide"
         presentationStyle="pageSheet"
-        onRequestClose={() => onAddingChatChange(false)}
+        onRequestClose={closeAddChat}
       >
-        <AddChatView onClose={() => onAddingChatChange(false)} onAdd={onAddChat} ownUsername={ownUsername} />
+        <AddChatView
+          onClose={closeAddChat}
+          onAdd={onAddChat}
+          ownUsername={ownUsername}
+          onBusyChange={setAddBusy}
+        />
       </PrivacyModal>
 
       {/* ── Chat Management Modal ─────────────────────────────────────────── */}
@@ -385,8 +474,13 @@ export default function ChatOverview({
             onPress={closeActions}
           />
           {action?.confirm ? renderConfirmation(action.chat, action.confirm) : action && (
-            <View style={styles.actionSheet} accessibilityViewIsModal onAccessibilityEscape={closeActions}>
-              <Text style={styles.actionTitle} numberOfLines={1}>{action.chat.name}</Text>
+            <ScrollView
+              style={styles.actionSheet}
+              bounces={false}
+              accessibilityViewIsModal
+              onAccessibilityEscape={closeActions}
+            >
+              <Text style={styles.actionTitle}>{action.chat.name}</Text>
               <View style={styles.actionDivider} />
               <TouchableOpacity
                 accessibilityRole="button"
@@ -413,7 +507,7 @@ export default function ChatOverview({
               >
                 <Text style={styles.actionCancelText}>Cancel</Text>
               </TouchableOpacity>
-            </View>
+            </ScrollView>
           )}
         </View>
       </PrivacyModal>
@@ -526,6 +620,9 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     paddingVertical: 14,
     gap: 14,
   },
+  chatOpenPressed: {
+    opacity: 0.7,
+  },
   chatOptions: {
     width: 48,
     minHeight: 48,
@@ -596,11 +693,12 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   },
   unreadBadge: {
     minWidth: 22,
-    height: 22,
-    borderRadius: 11,
+    minHeight: 22,
+    borderRadius: 9999,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 6,
+    paddingVertical: 2,
     flexShrink: 0,
   },
   unreadText: {
@@ -637,6 +735,13 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     right: 0,
     zIndex: 10,
   },
+  noticeStrip: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    zIndex: 9,
+    paddingHorizontal: 12,
+  },
   headerInner: {
     flex: 1,
     flexDirection: 'row',
@@ -648,6 +753,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
+    flexShrink: 1,
   },
   headerAvatarWrapper: {
     position: 'relative',
@@ -710,6 +816,8 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   actionSheet: {
     width: '100%',
     maxWidth: 440,
+    maxHeight: '85%',
+    flexGrow: 0,
     alignSelf: 'center',
     borderRadius: 20,
     backgroundColor: LucidColors.surfaceContainerLow,
@@ -733,8 +841,10 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     gap: 12,
     minHeight: 52,
     paddingHorizontal: 20,
+    paddingVertical: 12,
   },
   actionText: {
+    flexShrink: 1,
     fontSize: 16,
     fontFamily: LucidFonts.interMedium,
     color: LucidColors.onSurface,
@@ -751,6 +861,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 20,
+    paddingVertical: 12,
   },
   actionCancelText: {
     fontSize: 16,

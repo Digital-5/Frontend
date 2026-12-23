@@ -1,5 +1,11 @@
+import { Platform } from 'react-native';
 import * as FS from 'expo-file-system/legacy';
-import { loadThemePreference, saveThemePreference } from '../src/service/config';
+import {
+  loadThemePreference,
+  loadVerboseDeliveryLabels,
+  saveThemePreference,
+  saveVerboseDeliveryLabels,
+} from '../src/service/config';
 
 jest.mock('react-native', () => ({ Platform: { OS: 'android' } }));
 jest.mock('expo/virtual/env', () => ({ env: {} }));
@@ -36,4 +42,40 @@ test('keeps a choice saved before system mode existed', async () => {
 test('reports an invalid stored mode', async () => {
   await FS.writeAsStringAsync('/mock/settings.theme', 'invalid');
   await expect(loadThemePreference()).rejects.toThrow('Invalid saved appearance setting.');
+});
+
+test('defaults verbose delivery labels to false and reloads saved native values', async () => {
+  await expect(loadVerboseDeliveryLabels()).resolves.toBe(false);
+  await saveVerboseDeliveryLabels(true);
+  await expect(loadVerboseDeliveryLabels()).resolves.toBe(true);
+  await saveVerboseDeliveryLabels(false);
+  await expect(loadVerboseDeliveryLabels()).resolves.toBe(false);
+});
+
+test('reports an invalid stored verbose delivery labels value', async () => {
+  await FS.writeAsStringAsync('/mock/settings.verboseDeliveryLabels', 'maybe');
+  await expect(loadVerboseDeliveryLabels()).rejects.toThrow('Invalid saved delivery labels setting.');
+});
+
+test('persists verbose delivery labels in localStorage on web', async () => {
+  const originalOs = Platform.OS;
+  const store = new Map<string, string>();
+  const mockStorage = {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => { store.set(key, value); },
+  };
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: mockStorage });
+  (Platform as { OS: string }).OS = 'web';
+  try {
+    await expect(loadVerboseDeliveryLabels()).resolves.toBe(false);
+    await saveVerboseDeliveryLabels(true);
+    await expect(loadVerboseDeliveryLabels()).resolves.toBe(true);
+    await saveVerboseDeliveryLabels(false);
+    await expect(loadVerboseDeliveryLabels()).resolves.toBe(false);
+    store.set('settings.verboseDeliveryLabels', 'invalid');
+    await expect(loadVerboseDeliveryLabels()).rejects.toThrow('Invalid saved delivery labels setting.');
+  } finally {
+    (Platform as { OS: string }).OS = originalOs;
+    Reflect.deleteProperty(globalThis, 'localStorage');
+  }
 });

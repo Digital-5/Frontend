@@ -1,9 +1,30 @@
 import '../test/chatHost';
-import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import { Platform } from 'react-native';
+import { act, fireEvent, render, renderHook, screen } from '@testing-library/react-native';
+import { AppState, Platform, type AppStateStatus } from 'react-native';
+import { accountInactive, ApiError, requireRelayAccess, setRelayAccess, type AccountAccess } from '../src/service/api';
+import * as Messenger from '../src/service/Messenger';
 import { ThemeContext } from '../src/theme/useTheme';
 import ActivationView from '../src/views/ActivationView';
 import SignupView from '../src/views/SignupView';
+import { useAccountAccess, useInviteResponseError } from '../src/views/useAccountAccess';
+
+let mockRestricted = false;
+jest.mock('../src/service/config', () => ({
+  getApiUrl: () => 'http://test.invalid',
+  loadApiUrl: async () => {},
+  loadThemePreference: jest.fn(),
+  POLL_INTERVAL_MS: 60000,
+}));
+jest.mock('../src/service/LocalStore', () => ({
+  read: async () => mockRestricted,
+  peek: () => mockRestricted,
+  write: async (_key: string, value: boolean) => { mockRestricted = value; },
+}));
+jest.mock('../src/service/Messenger', () => ({
+  refreshAccess: jest.fn(),
+  claimInvite: jest.fn(),
+  SignupServerChanged: class extends Error {},
+}));
 
 const getStringAsync = jest.fn<Promise<string>, []>();
 Object.assign(jest.requireMock('expo-clipboard'), { getStringAsync });
@@ -13,9 +34,28 @@ const usernameNotice = 'You can’t change your username after signup.';
 const platform = Platform.OS;
 const control = (label: string) => screen.getByLabelText(label);
 const tap = (label: string) => act(async () => { await fireEvent.press(control(label)); });
+const restricted: AccountAccess = { status: 0, mode: 'ENFORCED', canUseApp: false, canInvite: false, canClaimInvite: true };
+const verified: AccountAccess = { status: 1, mode: 'ENFORCED', canUseApp: true, canInvite: true, canClaimInvite: false };
+const stableOnError = jest.fn();
 
-beforeEach(() => { jest.resetAllMocks(); });
-afterEach(() => { jest.restoreAllMocks(); Platform.OS = platform; });
+function foregroundEvent() {
+  let change!: (status: AppStateStatus) => void;
+  jest.spyOn(AppState, 'addEventListener').mockImplementation((event, listener) => {
+    if (event === 'change') change = listener;
+    return { remove: jest.fn() };
+  });
+  return () => act(async () => change('active'));
+}
+
+beforeEach(() => {
+  jest.resetAllMocks();
+  mockRestricted = false;
+});
+afterEach(() => {
+  setRelayAccess(true);
+  jest.restoreAllMocks();
+  Platform.OS = platform;
+});
 
 describe('Invite entry', () => {
   test('signup reads only on Paste and submits the exact trimmed code only on Create account', async () => {
@@ -184,5 +224,484 @@ describe('Invite entry', () => {
     expect(onContinue).not.toHaveBeenCalled();
     await act(async () => finish());
     expect(control('Continue')).toBeEnabled();
+  });
+});
+
+describe('Account access claim feedback', () => {
+  test.each([
+    ['invalid code', new ApiError(400, 'invalid', { code: 'INVITE_INVALID' }), 'This code is invalid or has expired. Ask for a new one.'],
+    ['rate limit', new ApiError(429, 'too many'), 'Too many attempts. Wait a moment and try again.'],
+  ] as const)('preserves %s claimError across foreground resume and Check again while restricted', async (_, failure, expectedMessage) => {
+    const foreground = foregroundEvent();
+    jest.mocked(Messenger.refreshAccess)
+      .mockResolvedValueOnce(restricted)
+      .mockResolvedValueOnce(restricted)
+      .mockRejectedValueOnce(new ApiError(0, 'offline'))
+      .mockResolvedValueOnce(restricted);
+    jest.mocked(Messenger.claimInvite).mockRejectedValueOnce(failure);
+
+    const { result } = renderHook(() => useAccountAccess('user-1', stableOnError));
+    await act(async () => {});
+    expect(result.current.access).toEqual(restricted);
+
+    await act(async () => { await result.current.claim(inviteCode); });
+    expect(result.current.claimError).toBe(expectedMessage);
+
+    // Background resume returning still-restricted must preserve feedback.
+    await foreground();
+    expect(result.current.claimError).toBe(expectedMessage);
+
+    // Background resume hitting offline must preserve feedback and stay on restricted access.
+    await foreground();
+    expect(result.current.claimError).toBe(expectedMessage);
+    expect(result.current.access).toEqual(restricted);
+
+    // Explicit Check again (refresh) returning still-restricted must preserve feedback.
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.claimError).toBe(expectedMessage);
+  });
+
+  test.each([
+    ['invalid code', new ApiError(400, 'invalid', { code: 'INVITE_INVALID' }), 'This code is invalid or has expired. Ask for a new one.'],
+    ['rate limit', new ApiError(429, 'too many'), 'Too many attempts. Wait a moment and try again.'],
+  ] as const)('clears %s claimError only after a plain access check unlocks the account', async (_, failure, expectedMessage) => {
+    const foreground = foregroundEvent();
+    let resolveUnlock!: (access: AccountAccess) => void;
+    jest.mocked(Messenger.refreshAccess)
+      .mockResolvedValueOnce(restricted)
+      .mockReturnValueOnce(new Promise(resolve => { resolveUnlock = resolve; }));
+    jest.mocked(Messenger.claimInvite).mockRejectedValueOnce(failure);
+
+    const { result } = renderHook(() => useAccountAccess('user-1', stableOnError));
+    await act(async () => {});
+
+    await act(async () => { await result.current.claim(inviteCode); });
+    expect(result.current.claimError).toBe(expectedMessage);
+
+    await foreground();
+    expect(result.current.claimError).toBe(expectedMessage);
+
+    await act(async () => { resolveUnlock(verified); });
+    expect(result.current.access).toEqual(verified);
+    expect(result.current.claimError).toBeUndefined();
+  });
+
+  test('clears previous claimError when submitting a new invite code', async () => {
+    let resolveClaim!: (access: AccountAccess) => void;
+    jest.mocked(Messenger.refreshAccess).mockResolvedValueOnce(restricted);
+    jest.mocked(Messenger.claimInvite)
+      .mockRejectedValueOnce(new ApiError(429, 'too many'))
+      .mockReturnValueOnce(new Promise(resolve => { resolveClaim = resolve; }));
+
+    const { result } = renderHook(() => useAccountAccess('user-1', stableOnError));
+    await act(async () => {});
+
+    await act(async () => { await result.current.claim(inviteCode); });
+    expect(result.current.claimError).toBe('Too many attempts. Wait a moment and try again.');
+
+    let pending!: Promise<void>;
+    act(() => { pending = result.current.claim(inviteCode); });
+    expect(result.current.claimError).toBeUndefined();
+
+    await act(async () => {
+      resolveClaim(verified);
+      await pending;
+    });
+    expect(result.current.access).toEqual(verified);
+    expect(result.current.claimError).toBeUndefined();
+  });
+});
+
+describe('Clearing value-bound rejections on form unmount', () => {
+  test.each([
+    ['INVITE_INVALID', new ApiError(400, 'invalid', { code: 'INVITE_INVALID' }), 'This code is invalid or has expired. Ask for a new one.'],
+    ['username taken (409)', new ApiError(409, 'conflict'), 'That username is taken. Choose another one.'],
+    ['bad request (400)', new ApiError(400, 'bad'), 'Check your username and invite code and try again.'],
+  ] as const)('useInviteResponseError.clearValueBound clears %s', (_, error, expectedMessage) => {
+    const { result } = renderHook(() => useInviteResponseError());
+    act(() => {
+      const report = result.current.begin();
+      report(error);
+    });
+    expect(result.current.message).toBe(expectedMessage);
+
+    act(() => { result.current.clearValueBound(); });
+    expect(result.current.message).toBeUndefined();
+  });
+
+  test.each([
+    ['rate limit (429)', new ApiError(429, 'too many'), 'Too many attempts. Wait a moment and try again.'],
+    ['offline error', new ApiError(0, 'offline'), 'Could not confirm account access. Check your connection and try again.'],
+    ['server changed', new Messenger.SignupServerChanged(), 'Restore the original server in Settings to finish signup.'],
+    ['registration conflict', new ApiError(409, 'conflict', { code: 'REGISTRATION_CONFLICT' }), 'This signup could not be confirmed. Start a new attempt.'],
+  ] as const)('useInviteResponseError.clearValueBound keeps global %s', (_, error, expectedMessage) => {
+    const { result } = renderHook(() => useInviteResponseError());
+    act(() => {
+      const report = result.current.begin();
+      report(error);
+    });
+    expect(result.current.message).toBe(expectedMessage);
+
+    act(() => { result.current.clearValueBound(); });
+    expect(result.current.message).toBe(expectedMessage);
+  });
+
+  test('clearValueBound ignores a late value-bound rejection but still surfaces a late rate-limit error', () => {
+    const { result } = renderHook(() => useInviteResponseError());
+    let reportValueBound!: (error: unknown) => void;
+    act(() => { reportValueBound = result.current.begin(); });
+    act(() => { result.current.clearValueBound(); });
+    act(() => { reportValueBound(new ApiError(409, 'taken')); });
+    expect(result.current.message).toBeUndefined();
+
+    let reportRateLimit!: (error: unknown) => void;
+    act(() => { reportRateLimit = result.current.begin(); });
+    act(() => { result.current.clearValueBound(); });
+    act(() => { reportRateLimit(new ApiError(429, 'too many')); });
+    expect(result.current.message).toBe('Too many attempts. Wait a moment and try again.');
+  });
+
+  test('useAccountAccess.onClaimFormUnmount clears invalid-code error but preserves rate-limit warning', async () => {
+    jest.mocked(Messenger.refreshAccess).mockResolvedValueOnce(restricted);
+    jest.mocked(Messenger.claimInvite)
+      .mockRejectedValueOnce(new ApiError(400, 'invalid', { code: 'INVITE_INVALID' }))
+      .mockRejectedValueOnce(new ApiError(429, 'too many'));
+
+    const { result } = renderHook(() => useAccountAccess('user-1', stableOnError));
+    await act(async () => {});
+
+    await act(async () => { await result.current.claim(inviteCode); });
+    expect(result.current.claimError).toBe('This code is invalid or has expired. Ask for a new one.');
+
+    act(() => { result.current.onClaimFormUnmount(); });
+    expect(result.current.claimError).toBeUndefined();
+
+    await act(async () => { await result.current.claim(inviteCode); });
+    expect(result.current.claimError).toBe('Too many attempts. Wait a moment and try again.');
+
+    act(() => { result.current.onClaimFormUnmount(); });
+    expect(result.current.claimError).toBe('Too many attempts. Wait a moment and try again.');
+  });
+
+  test('SignupView and ActivationView invoke onUnmount only when InviteForm unmounts, not on rerenders', () => {
+    const signupUnmount = jest.fn();
+    const signup = render(<SignupView onSubmit={jest.fn()} onUnmount={() => signupUnmount()} />);
+    signup.rerender(<SignupView onSubmit={jest.fn()} error="Server error" onUnmount={() => signupUnmount()} />);
+    expect(signupUnmount).not.toHaveBeenCalled();
+
+    // Switching SignupView to pendingUsername unmounts InviteForm.
+    signup.rerender(<SignupView onSubmit={jest.fn()} pendingUsername="saved123" onUnmount={() => signupUnmount()} />);
+    expect(signupUnmount).toHaveBeenCalledTimes(1);
+    signup.unmount();
+    expect(signupUnmount).toHaveBeenCalledTimes(1);
+
+    const activationUnmount = jest.fn();
+    const activation = render(
+      <ActivationView username="user123" onSubmit={jest.fn()} onRefresh={jest.fn()}
+        onOpenSettings={jest.fn()} onUnmount={() => activationUnmount()} />,
+    );
+    activation.rerender(
+      <ActivationView username="user123" error="Invalid" onSubmit={jest.fn()} onRefresh={jest.fn()}
+        onOpenSettings={jest.fn()} onUnmount={() => activationUnmount()} />,
+    );
+    expect(activationUnmount).not.toHaveBeenCalled();
+    activation.unmount();
+    expect(activationUnmount).toHaveBeenCalledTimes(1);
+  });
+
+  test('returning to SignupView after Settings clears username-taken error over blank inputs but keeps rate limit', async () => {
+    const taken = 'That username is taken. Choose another one.';
+    const rateLimit = 'Too many attempts. Wait a moment and try again.';
+    const submitError = jest.fn<void, []>()
+      .mockImplementationOnce(() => { throw new ApiError(409, 'taken'); })
+      .mockImplementationOnce(() => { throw new ApiError(429, 'too many'); });
+
+    function Harness({ showSettings }: { showSettings: boolean }) {
+      const feedback = useInviteResponseError();
+      if (showSettings) return null;
+      return (
+        <SignupView
+          error={feedback.message}
+          onRequestEdit={feedback.onEdit}
+          onUnmount={feedback.clearValueBound}
+          onSubmit={async () => {
+            const report = feedback.begin();
+            try {
+              submitError();
+            } catch (e) {
+              report(e);
+            }
+          }}
+        />
+      );
+    }
+
+    const view = render(<Harness showSettings={false} />);
+    fireEvent.changeText(control('Username'), 'reader');
+    fireEvent.changeText(control('Invite code'), inviteCode);
+    await tap('Create account');
+    expect(screen.getByText(taken)).toBeVisible();
+
+    // Navigate away to Settings and come back to an empty form.
+    view.rerender(<Harness showSettings />);
+    view.rerender(<Harness showSettings={false} />);
+    expect(control('Username')).toHaveDisplayValue('');
+    expect(screen.queryByText(taken)).toBeNull();
+
+    // Rate-limit warning survives Settings round-trip.
+    fireEvent.changeText(control('Username'), 'writer');
+    fireEvent.changeText(control('Invite code'), inviteCode);
+    await tap('Create account');
+    expect(screen.getByText(rateLimit)).toBeVisible();
+
+    view.rerender(<Harness showSettings />);
+    view.rerender(<Harness showSettings={false} />);
+    expect(screen.getByText(rateLimit)).toBeVisible();
+  });
+
+  test('ActivationView with useAccountAccess preserves errors on resume/refresh, clears invalid code on Settings return, and clears rate limit on unlock', async () => {
+    const foreground = foregroundEvent();
+    const invalid = 'This code is invalid or has expired. Ask for a new one.';
+    const rateLimit = 'Too many attempts. Wait a moment and try again.';
+    jest.mocked(Messenger.refreshAccess)
+      .mockResolvedValueOnce(restricted)
+      .mockResolvedValueOnce(restricted)
+      .mockResolvedValueOnce(restricted)
+      .mockResolvedValueOnce(verified);
+    jest.mocked(Messenger.claimInvite)
+      .mockRejectedValueOnce(new ApiError(400, 'invalid', { code: 'INVITE_INVALID' }))
+      .mockRejectedValueOnce(new ApiError(429, 'too many'));
+
+    function Harness({ showSettings }: { showSettings: boolean }) {
+      const access = useAccountAccess('user-1', stableOnError);
+      if (showSettings || !access.access || access.access.canUseApp) return null;
+      return (
+        <ActivationView
+          username="user123"
+          error={access.claimError}
+          onRequestEdit={access.onClaimEdit}
+          onUnmount={access.onClaimFormUnmount}
+          onSubmit={access.claim}
+          onRefresh={access.refresh}
+          onOpenSettings={jest.fn()}
+        />
+      );
+    }
+
+    const view = render(<Harness showSettings={false} />);
+    fireEvent.changeText(await screen.findByLabelText('Invite code'), inviteCode);
+    await tap('Activate account');
+    expect(screen.getByText(invalid)).toBeVisible();
+
+    // Switching apps to copy another code or tapping Check again preserves the invalid-code error.
+    await foreground();
+    expect(screen.getByText(invalid)).toBeVisible();
+    await tap('Check again');
+    expect(screen.getByText(invalid)).toBeVisible();
+
+    // Navigating to Settings and returning to an empty form clears value-bound invalid-code feedback.
+    view.rerender(<Harness showSettings />);
+    view.rerender(<Harness showSettings={false} />);
+    expect(control('Invite code')).toHaveDisplayValue('');
+    expect(screen.queryByText(invalid)).toBeNull();
+
+    // Global rate-limit warning survives Settings round-trip until a plain check unlocks the account.
+    fireEvent.changeText(control('Invite code'), inviteCode);
+    await tap('Activate account');
+    expect(screen.getByText(rateLimit)).toBeVisible();
+    view.rerender(<Harness showSettings />);
+    view.rerender(<Harness showSettings={false} />);
+    expect(screen.getByText(rateLimit)).toBeVisible();
+
+    await tap('Check again');
+    expect(screen.queryByText(rateLimit)).toBeNull();
+  });
+});
+
+describe('Account access failure distinction and isChecking state', () => {
+  test.each([
+    ['401 unauthorized', new ApiError(401, 'unauthorized')],
+    ['403 forbidden', new ApiError(403, 'forbidden')],
+  ] as const)('marks accessFailure as denied on %s, preserves denial while offline, and clears on recovery', async (_, error) => {
+    const foreground = foregroundEvent();
+    jest.mocked(Messenger.refreshAccess)
+      .mockRejectedValueOnce(error)
+      .mockRejectedValueOnce(new ApiError(0, 'offline'))
+      .mockResolvedValueOnce(verified);
+
+    const { result } = renderHook(() => useAccountAccess('user-1', stableOnError));
+    await act(async () => {});
+
+    expect(result.current.access).toBeNull();
+    expect(result.current.local).toBeUndefined();
+    expect(result.current.accessFailure).toBe('denied');
+    expect(requireRelayAccess).toThrow();
+
+    // Losing connection must not downgrade or bypass a known denial.
+    await foreground();
+    expect(result.current.access).toBeNull();
+    expect(result.current.local).toBeUndefined();
+    expect(result.current.accessFailure).toBe('denied');
+    expect(requireRelayAccess).toThrow();
+
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.access).toEqual(verified);
+    expect(result.current.accessFailure).toBeUndefined();
+    expect(requireRelayAccess).not.toThrow();
+  });
+
+  test('marks accessFailure as denied when claimInvite returns 401 or 403', async () => {
+    jest.mocked(Messenger.refreshAccess).mockResolvedValueOnce(restricted);
+    jest.mocked(Messenger.claimInvite).mockRejectedValueOnce(new ApiError(401, 'replaced'));
+
+    const { result } = renderHook(() => useAccountAccess('user-1', stableOnError));
+    await act(async () => {});
+
+    await act(async () => { await result.current.claim(inviteCode); });
+    expect(result.current.access).toBeNull();
+    expect(result.current.local).toBeUndefined();
+    expect(result.current.accessFailure).toBe('denied');
+    expect(requireRelayAccess).toThrow();
+  });
+
+  test.each([
+    ['network offline (0)', new ApiError(0, 'offline')],
+    ['request timeout (408)', new ApiError(408, 'timeout')],
+    ['server unavailable (503)', new ApiError(503, 'unavailable')],
+  ] as const)('marks accessFailure as unreachable on %s and clears it on recovery', async (_, error) => {
+    jest.mocked(Messenger.refreshAccess)
+      .mockRejectedValueOnce(error)
+      .mockResolvedValueOnce(verified);
+
+    const { result } = renderHook(() => useAccountAccess('user-1', stableOnError));
+    await act(async () => {});
+
+    expect(result.current.access).toBeNull();
+    expect(result.current.local).toBeUndefined();
+    expect(result.current.accessFailure).toBe('unreachable');
+    expect(requireRelayAccess).toThrow();
+
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.access).toEqual(verified);
+    expect(result.current.accessFailure).toBeUndefined();
+  });
+
+  test('marks accessFailure as unreachable when an accountInactive follow-up check times out', async () => {
+    jest.mocked(Messenger.refreshAccess)
+      .mockResolvedValueOnce(verified)
+      .mockRejectedValueOnce(new ApiError(0, 'timeout'));
+
+    const { result } = renderHook(() => useAccountAccess('user-1', stableOnError));
+    await act(async () => {});
+    expect(result.current.access).toEqual(verified);
+
+    await act(async () => { accountInactive(); });
+    expect(result.current.access).toBeNull();
+    expect(result.current.local).toBeUndefined();
+    expect(result.current.accessFailure).toBe('unreachable');
+    expect(requireRelayAccess).toThrow();
+  });
+
+  test('marks accessFailure as denied and clears isChecking on a 401 relay error during an in-flight check', async () => {
+    let resolveInFlight!: (access: AccountAccess) => void;
+    jest.mocked(Messenger.refreshAccess)
+      .mockResolvedValueOnce(verified)
+      .mockReturnValueOnce(new Promise(resolve => { resolveInFlight = resolve; }));
+
+    const { result } = renderHook(() => useAccountAccess('user-1', stableOnError));
+    await act(async () => {});
+    expect(result.current.isChecking).toBe(false);
+
+    let pending!: Promise<void>;
+    act(() => { pending = result.current.refresh(); });
+    expect(result.current.isChecking).toBe(true);
+
+    act(() => { result.current.onRelayError(new ApiError(401, 'unauthorized')); });
+    expect(result.current.access).toBeNull();
+    expect(result.current.local).toBeUndefined();
+    expect(result.current.accessFailure).toBe('denied');
+    expect(result.current.isChecking).toBe(false);
+    expect(requireRelayAccess).toThrow();
+
+    // The superseded check settling later must not overwrite the denial or toggle isChecking.
+    await act(async () => {
+      resolveInFlight(verified);
+      await pending;
+    });
+    expect(result.current.access).toBeNull();
+    expect(result.current.accessFailure).toBe('denied');
+    expect(result.current.isChecking).toBe(false);
+  });
+
+  test('tracks isChecking across initial check, refresh, claim, superseded requests, and sign-out', async () => {
+    let resolveInitial!: (access: AccountAccess) => void;
+    let resolveFirstRefresh!: (access: AccountAccess) => void;
+    let resolveSecondRefresh!: (access: AccountAccess) => void;
+    let resolveClaim!: (access: AccountAccess) => void;
+    let resolveSignOutCheck!: (access: AccountAccess) => void;
+
+    jest.mocked(Messenger.refreshAccess)
+      .mockReturnValueOnce(new Promise(resolve => { resolveInitial = resolve; }))
+      .mockReturnValueOnce(new Promise(resolve => { resolveFirstRefresh = resolve; }))
+      .mockReturnValueOnce(new Promise(resolve => { resolveSecondRefresh = resolve; }))
+      .mockReturnValueOnce(new Promise(resolve => { resolveSignOutCheck = resolve; }));
+    jest.mocked(Messenger.claimInvite)
+      .mockReturnValueOnce(new Promise(resolve => { resolveClaim = resolve; }));
+
+    const { result, rerender } = renderHook(
+      ({ userId }: { userId: string | undefined }) => useAccountAccess(userId, stableOnError),
+      { initialProps: { userId: 'user-1' as string | undefined } },
+    );
+
+    // Initial check in flight.
+    expect(result.current.isChecking).toBe(true);
+    await act(async () => { resolveInitial(restricted); });
+    expect(result.current.isChecking).toBe(false);
+
+    // Superseded refresh: first settling must keep isChecking true until second finishes.
+    let first!: Promise<void>;
+    let second!: Promise<void>;
+    act(() => { first = result.current.refresh(); });
+    expect(result.current.isChecking).toBe(true);
+    act(() => { second = result.current.refresh(); });
+    expect(result.current.isChecking).toBe(true);
+
+    await act(async () => {
+      resolveFirstRefresh(verified);
+      await first;
+    });
+    expect(result.current.isChecking).toBe(true);
+    expect(result.current.access).toEqual(restricted);
+
+    await act(async () => {
+      resolveSecondRefresh(restricted);
+      await second;
+    });
+    expect(result.current.isChecking).toBe(false);
+
+    // Claim in flight.
+    let pendingClaim!: Promise<void>;
+    act(() => { pendingClaim = result.current.claim(inviteCode); });
+    expect(result.current.isChecking).toBe(true);
+    await act(async () => {
+      resolveClaim(verified);
+      await pendingClaim;
+    });
+    expect(result.current.isChecking).toBe(false);
+
+    // Sign-out while check is in flight resets isChecking and clears decision.
+    let signOutRefresh!: Promise<void>;
+    act(() => { signOutRefresh = result.current.refresh(); });
+    expect(result.current.isChecking).toBe(true);
+    rerender({ userId: undefined });
+    expect(result.current.isChecking).toBe(false);
+    expect(result.current.access).toBeUndefined();
+    expect(result.current.accessFailure).toBeUndefined();
+
+    await act(async () => {
+      resolveSignOutCheck(verified);
+      await signOutRefresh;
+    });
+    expect(result.current.isChecking).toBe(false);
   });
 });

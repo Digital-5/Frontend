@@ -1,4 +1,6 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { Platform, StyleSheet } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import AddChatView from '../src/views/AddChatView';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 
@@ -7,13 +9,19 @@ jest.mock('react-native', () => ({
   Text: 'Text',
   TextInput: 'TextInput',
   TouchableOpacity: 'TouchableOpacity',
-  StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s, absoluteFill: {} },
+  Platform: { OS: 'android' },
+  StyleSheet: {
+    create: (s: unknown) => s,
+    flatten: (s: unknown) =>
+      Array.isArray(s) ? Object.assign({}, ...s.flat(Infinity).filter(Boolean)) : s,
+    absoluteFill: {},
+  },
   useColorScheme: () => 'dark',
 }));
 
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
 jest.mock('react-native-safe-area-context', () => ({
-  useSafeAreaInsets: () => ({ top: 0, bottom: 0 }),
+  useSafeAreaInsets: jest.fn(() => ({ top: 0, bottom: 0, left: 0, right: 0 })),
 }));
 
 let latestOnBarcodeScanned: ((_event: { data: string }) => void) | undefined;
@@ -52,6 +60,8 @@ describe('AddChatView QR scanning', () => {
     latestOnBarcodeScanned = undefined;
     modernScanListener = undefined;
     (CameraView as any).isModernBarcodeScannerAvailable = false;
+    (Platform as { OS: string }).OS = 'android';
+    jest.mocked(useSafeAreaInsets).mockReturnValue({ top: 0, bottom: 0, left: 0, right: 0 });
     requestPermission.mockResolvedValue({ granted: true });
     jest.mocked(useCameraPermissions).mockReturnValue([
       { granted: true, canAskAgain: true, expires: 'never', status: 'granted' as any },
@@ -158,5 +168,104 @@ describe('AddChatView QR scanning', () => {
 
     expect(onAdd).toHaveBeenCalledTimes(1);
     expect(onAdd).toHaveBeenCalledWith('charlie42');
+  });
+
+  test('reports lookup busy state via onBusyChange for manual submit (resolve and reject)', async () => {
+    let resolveFirst!: () => void;
+    let rejectSecond!: (_err: Error) => void;
+    const onAdd = jest.fn()
+      .mockImplementationOnce(() => new Promise<void>((r) => { resolveFirst = r; }))
+      .mockImplementationOnce(() => new Promise<void>((_r, rej) => { rejectSecond = rej; }));
+    const onBusyChange = jest.fn();
+
+    render(<AddChatView onClose={jest.fn()} onAdd={onAdd} onBusyChange={onBusyChange} />);
+    fireEvent.changeText(screen.getByTestId('add-chat-username'), 'alice99');
+
+    act(() => {
+      fireEvent.press(screen.getByTestId('add-chat-submit'));
+    });
+    expect(onBusyChange).toHaveBeenCalledWith(true);
+    expect(screen.getByLabelText('Close')).toHaveProp('disabled', true);
+
+    await act(async () => {
+      resolveFirst();
+    });
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    expect(screen.getByLabelText('Close')).toHaveProp('disabled', false);
+
+    act(() => {
+      fireEvent.press(screen.getByTestId('add-chat-submit'));
+    });
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+
+    await act(async () => {
+      rejectSecond(new Error('User not found'));
+    });
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    expect(screen.getByText('User not found')).toBeTruthy();
+    expect(onBusyChange.mock.calls).toEqual([[true], [false], [true], [false]]);
+  });
+
+  test('reports lookup busy state via onBusyChange for QR scan', async () => {
+    let resolveAdd!: () => void;
+    const onAdd = jest.fn(() => new Promise<void>((r) => { resolveAdd = r; }));
+    const onBusyChange = jest.fn();
+
+    render(<AddChatView onClose={jest.fn()} onAdd={onAdd} ownUsername="myname" onBusyChange={onBusyChange} />);
+
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-scan-qr'));
+    });
+    act(() => {
+      latestOnBarcodeScanned?.({ data: 'd5:contact:v1?u=alice99' });
+    });
+    expect(onBusyChange).toHaveBeenCalledWith(true);
+
+    await act(async () => {
+      resolveAdd();
+    });
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    expect(onBusyChange.mock.calls).toEqual([[true], [false]]);
+  });
+
+  test('resets onBusyChange to false on unmount while lookup is pending', async () => {
+    let resolveAdd!: () => void;
+    const onAdd = jest.fn(() => new Promise<void>((r) => { resolveAdd = r; }));
+    const onBusyChange = jest.fn();
+
+    const { unmount } = render(
+      <AddChatView onClose={jest.fn()} onAdd={onAdd} onBusyChange={onBusyChange} />,
+    );
+    fireEvent.changeText(screen.getByTestId('add-chat-username'), 'alice99');
+    act(() => {
+      fireEvent.press(screen.getByTestId('add-chat-submit'));
+    });
+    expect(onBusyChange).toHaveBeenCalledWith(true);
+
+    unmount();
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+
+    // Late resolution after unmount must not duplicate busy=false calls or crash.
+    await act(async () => {
+      resolveAdd();
+    });
+    expect(onBusyChange.mock.calls).toEqual([[true], [false]]);
+  });
+
+  test('avoids double top safe-area inset on iOS pageSheet and applies insets.top + 8 on Android', () => {
+    jest.mocked(useSafeAreaInsets).mockReturnValue({ top: 59, bottom: 34, left: 0, right: 0 });
+
+    (Platform as { OS: string }).OS = 'ios';
+    const { rerender } = render(<AddChatView onClose={jest.fn()} onAdd={jest.fn()} />);
+    expect(StyleSheet.flatten(screen.getByTestId('add-chat-container').props.style)).toMatchObject({
+      paddingTop: 16,
+    });
+
+    (Platform as { OS: string }).OS = 'android';
+    jest.mocked(useSafeAreaInsets).mockReturnValue({ top: 32, bottom: 16, left: 0, right: 0 });
+    rerender(<AddChatView onClose={jest.fn()} onAdd={jest.fn()} />);
+    expect(StyleSheet.flatten(screen.getByTestId('add-chat-container').props.style)).toMatchObject({
+      paddingTop: 40,
+    });
   });
 });

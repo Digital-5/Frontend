@@ -166,6 +166,51 @@ test('a rejected contact write cannot report a successful rename', async () => {
   expect(await Messenger.getContacts()).toContainEqual(original);
 });
 
+test('a rejected contact rename does not notify subscribers with the uncommitted alias', async () => {
+  await resetChatsAndJobs('peer');
+  const original = await Messenger.startChat('bob123');
+  await flush();
+
+  let rejectWrite!: (error: Error) => void;
+  const previousContacts = localValues.get('contacts');
+  jest.mocked(Local.write).mockImplementationOnce((name, value) => {
+    // Match LocalStore.write: optimistic cache publish followed by async persistence and rollback on failure.
+    localValues.set(name, value);
+    return new Promise<void>((_, reject) => {
+      rejectWrite = (error) => {
+        if (previousContacts === undefined) localValues.delete(name);
+        else localValues.set(name, previousContacts);
+        reject(error);
+      };
+    });
+  });
+
+  const observedNames: string[] = [];
+  const subscriber = jest.fn(() => {
+    void Messenger.getContacts().then((contacts) => {
+      const peer = contacts.find((c) => c.userId === 'peer');
+      if (peer) observedNames.push(peer.name);
+    });
+  });
+  const unsubscribe = Messenger.subscribe(subscriber);
+  try {
+    const rename = Messenger.renameContact('peer', 'Uncommitted alias');
+    // Drain loadContacts() and let any premature notify() timer and subscriber refresh run while persistence is pending.
+    await flush();
+    await flush();
+
+    rejectWrite(new Error('disk full'));
+    await expect(rename).rejects.toThrow('disk full');
+    await flush();
+
+    expect(observedNames).toEqual([]);
+    expect(subscriber).not.toHaveBeenCalled();
+    expect((await Messenger.getContacts()).find((c) => c.userId === 'peer')?.name).toBe(original.name);
+  } finally {
+    unsubscribe();
+  }
+});
+
 test('deleteMessage removes a text message and recomputes contact lastMessage', async () => {
   await resetChatsAndJobs('peer');
   await Messenger.startChat('bob123');

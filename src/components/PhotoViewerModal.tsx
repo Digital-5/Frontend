@@ -51,11 +51,7 @@ export function PhotoViewerModal({
   onClose,
 }: PhotoViewerModalProps) {
   if (!visible || !base64) return null;
-  return (
-    <PrivacyModal visible transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
-      <ViewerContent base64={base64} label={label} timestamp={timestamp} onClose={onClose} />
-    </PrivacyModal>
-  );
+  return <ViewerContent base64={base64} label={label} timestamp={timestamp} onClose={onClose} />;
 }
 
 function ViewerContent({ base64, label, timestamp, onClose }: ViewerContentProps) {
@@ -64,6 +60,7 @@ function ViewerContent({ base64, label, timestamp, onClose }: ViewerContentProps
   const styles = useStyles();
   const [busy, setBusy] = useState<'share' | 'save' | null>(null);
   const [saved, setSaved] = useState(false);
+  const busyRef = useRef<'share' | 'save' | null>(null);
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -75,8 +72,14 @@ function ViewerContent({ base64, label, timestamp, onClose }: ViewerContentProps
     setSaved(false);
   }, [base64]);
 
+  const requestClose = () => {
+    if (busy === 'save' || busyRef.current === 'save') return;
+    onClose();
+  };
+
   const handleShare = async () => {
-    if (busy !== null) return;
+    if (busyRef.current !== null) return;
+    busyRef.current = 'share';
     setBusy('share');
     try {
       await sharePhoto(base64);
@@ -88,12 +91,14 @@ function ViewerContent({ base64, label, timestamp, onClose }: ViewerContentProps
         showAlert(message);
       }
     } finally {
+      busyRef.current = null;
       if (mounted.current) setBusy(null);
     }
   };
 
   const handleSave = async () => {
-    if (busy !== null) return;
+    if (busyRef.current !== null) return;
+    busyRef.current = 'save';
     setBusy('save');
     try {
       await savePhotoToLibrary(base64);
@@ -106,73 +111,81 @@ function ViewerContent({ base64, label, timestamp, onClose }: ViewerContentProps
         showAlert(message);
       }
     } finally {
+      busyRef.current = null;
       if (mounted.current) setBusy(null);
     }
   };
 
+  const closingDisabled = busy === 'save';
   const imageHeight = Math.max(height - insets.top - insets.bottom - 140, 200);
 
   return (
-    <View style={styles.backdrop} accessibilityViewIsModal onAccessibilityEscape={onClose}>
-      <View style={[styles.header, { paddingTop: insets.top + 12 }]}>
-        <View style={styles.titleBlock}>
-          <Text style={styles.title} numberOfLines={1}>{label}</Text>
-          {timestamp !== undefined ? (
-            <Text style={styles.subtitle}>{formatMessageTime(timestamp)}</Text>
-          ) : null}
+    <PrivacyModal visible transparent animationType="fade" statusBarTranslucent onRequestClose={requestClose}>
+      <View style={styles.backdrop} accessibilityViewIsModal onAccessibilityEscape={requestClose}>
+        <View style={[styles.header, { paddingTop: insets.top + 12 }]}>
+          <View style={styles.titleBlock}>
+            <Text style={styles.title} numberOfLines={1}>{label}</Text>
+            {timestamp !== undefined ? (
+              <Text style={styles.subtitle}>{formatMessageTime(timestamp)}</Text>
+            ) : null}
+          </View>
+          <Pressable
+            accessibilityLabel="Close photo"
+            accessibilityRole="button"
+            accessibilityState={{ disabled: closingDisabled }}
+            disabled={closingDisabled}
+            onPress={requestClose}
+            style={[styles.closeButton, closingDisabled && styles.actionDisabled]}
+          >
+            <Ionicons name="close" size={24} color="#FFFFFF" />
+          </Pressable>
         </View>
-        <Pressable
-          accessibilityLabel="Close photo"
-          accessibilityRole="button"
-          onPress={onClose}
-          style={styles.closeButton}
-        >
-          <Ionicons name="close" size={24} color="#FFFFFF" />
-        </Pressable>
-      </View>
 
-      <ScrollView
-        style={styles.viewport}
-        contentContainerStyle={styles.viewportContent}
-        maximumZoomScale={4}
-        minimumZoomScale={1}
-        centerContent
-        bouncesZoom
-        showsHorizontalScrollIndicator={false}
-        showsVerticalScrollIndicator={false}
-      >
-        <Image
-          source={{ uri: `data:image/jpeg;base64,${base64}` }}
-          resizeMode="contain"
-          style={{ width, height: imageHeight }}
-          accessible
-          accessibilityLabel={label}
-        />
-      </ScrollView>
+        <ScrollView
+          style={styles.viewport}
+          contentContainerStyle={styles.viewportContent}
+          maximumZoomScale={4}
+          minimumZoomScale={1}
+          centerContent
+          bouncesZoom
+          showsHorizontalScrollIndicator={false}
+          showsVerticalScrollIndicator={false}
+        >
+          <Image
+            source={{ uri: `data:image/jpeg;base64,${base64}` }}
+            resizeMode="contain"
+            style={{ width, height: imageHeight }}
+            accessible
+            accessibilityLabel={label}
+          />
+        </ScrollView>
 
-      <View style={[styles.actions, { paddingBottom: insets.bottom + 16 }]}>
-        <Pressable
-          accessibilityLabel="Share photo"
-          accessibilityRole="button"
-          disabled={busy !== null}
-          onPress={() => void handleShare()}
-          style={[styles.actionButton, busy !== null && styles.actionDisabled]}
-        >
-          <Ionicons name="share-outline" size={20} color="#FFFFFF" />
-          <Text style={styles.actionLabel}>Share</Text>
-        </Pressable>
-        <Pressable
-          accessibilityLabel="Save photo"
-          accessibilityRole="button"
-          disabled={busy !== null}
-          onPress={() => void handleSave()}
-          style={[styles.actionButton, busy !== null && styles.actionDisabled]}
-        >
-          <Ionicons name={saved ? 'checkmark-outline' : 'download-outline'} size={20} color="#FFFFFF" />
-          <Text style={styles.actionLabel}>{saved ? 'Saved' : 'Save'}</Text>
-        </Pressable>
+        <View style={[styles.actions, { paddingBottom: insets.bottom + 16 }]}>
+          <Pressable
+            accessibilityLabel="Share photo"
+            accessibilityRole="button"
+            accessibilityState={{ busy: busy === 'share', disabled: !!busy }}
+            disabled={busy !== null}
+            onPress={() => void handleShare()}
+            style={[styles.actionButton, busy !== null && styles.actionDisabled]}
+          >
+            <Ionicons name="share-outline" size={20} color="#FFFFFF" />
+            <Text style={styles.actionLabel}>Share</Text>
+          </Pressable>
+          <Pressable
+            accessibilityLabel={saved ? 'Photo saved' : 'Save photo'}
+            accessibilityRole="button"
+            accessibilityState={{ busy: busy === 'save', disabled: !!busy }}
+            disabled={busy !== null}
+            onPress={() => void handleSave()}
+            style={[styles.actionButton, busy !== null && styles.actionDisabled]}
+          >
+            <Ionicons name={saved ? 'checkmark-outline' : 'download-outline'} size={20} color="#FFFFFF" />
+            <Text style={styles.actionLabel}>{saved ? 'Saved' : 'Save'}</Text>
+          </Pressable>
+        </View>
       </View>
-    </View>
+    </PrivacyModal>
   );
 }
 

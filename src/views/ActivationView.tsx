@@ -6,6 +6,7 @@ type ActivationViewProps = {
   username: string;
   error?: string;
   onRequestEdit?: () => void;
+  onUnmount?: () => void;
   onSubmit: (_inviteCode: string) => Promise<void>;
   onContinue?: () => void;
   onRefresh: () => Promise<void>;
@@ -13,7 +14,7 @@ type ActivationViewProps = {
 };
 
 export default function ActivationView({
-  username, error, onRequestEdit, onSubmit, onContinue, onRefresh, onOpenSettings,
+  username, error, onRequestEdit, onUnmount, onSubmit, onContinue, onRefresh, onOpenSettings,
 }: ActivationViewProps) {
   const styles = useInviteStyles();
   const action = useInviteAction();
@@ -29,7 +30,7 @@ export default function ActivationView({
         <Text style={styles.label}>Signed in as @{username}</Text>
         <Text style={styles.body}>Your existing chats and identity stay intact.</Text>
       </View>
-      <InviteForm isSignup={false} action={action} onSubmit={onSubmit} onRequestEdit={onRequestEdit} />
+      <InviteForm isSignup={false} action={action} onSubmit={onSubmit} onRequestEdit={onRequestEdit} onUnmount={onUnmount} />
       <ActionButton
         variant="secondary"
         label="Check again"

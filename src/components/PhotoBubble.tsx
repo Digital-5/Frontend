@@ -13,9 +13,10 @@ type PhotoBubbleProps = {
   onRetry: (_peer: string, _id: string) => Promise<unknown>;
   onOpen?: (_photo: { base64: string; label: string; timestamp: number }) => void;
   onLongPress?: () => void;
+  verboseStatus?: boolean;
 };
 
-export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPress }: PhotoBubbleProps) {
+export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPress, verboseStatus = false }: PhotoBubbleProps) {
   const { id, isSent } = message;
   const state = message.photo?.state;
   const styles = useStyles();
@@ -68,6 +69,12 @@ export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPres
   const placeholder = isSent
     ? (state === 'delivered' ? 'Photo unavailable' : 'Photo')
     : (state === 'waiting' ? 'Waiting for photo' : 'Photo unavailable');
+  const verboseCaption = verboseStatus && isSent
+    ? state === 'uploading' ? 'Uploading'
+      : state === 'queued' || state === 'waiting' ? 'Queued'
+      : state === 'delivered' ? 'Saved on recipient’s device'
+      : undefined
+    : undefined;
   return (
     <Pressable disabled={!retryable && !canOpen && !onLongPress} onPress={retryable || canOpen ? handlePress : undefined} onLongPress={onLongPress} accessible
       accessibilityRole={retryable || canOpen ? 'button' : undefined}
@@ -81,6 +88,7 @@ export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPres
         : <Text style={textStyle} accessibilityLiveRegion="polite">{placeholder}</Text>}
       {state === 'permissionRequired' && <Text style={textStyle}>{DELIVERY_DENIED_HINT}</Text>}
       {hint ? <Text style={textStyle} accessibilityLiveRegion="polite">{hint}</Text> : null}
+      {verboseCaption ? <Text style={[styles.statusCaption, textStyle]}>{verboseCaption}</Text> : null}
       <MessageMeta timestamp={message.timestamp} status={status} color={textStyle.color}
         style={isSent ? styles.sentMeta : styles.receivedMeta} />
     </Pressable>
@@ -96,6 +104,7 @@ const useStyles = themedStyles(colors => StyleSheet.create({
   image: { width: 196, height: 148, maxWidth: '100%', borderRadius: 8 },
   sentText: { color: colors.onAction },
   receivedText: { color: colors.onReceivedBubble },
+  statusCaption: { fontSize: 11 },
   sentMeta: { alignSelf: 'flex-end' },
   receivedMeta: { alignSelf: 'flex-start' },
 }));

@@ -1,0 +1,492 @@
+import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { FlatList, Modal, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions } from 'react-native';
+import { BlurView } from 'expo-blur';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { CameraView, useCameraPermissions } from 'expo-camera';
+import ChatOverview, { formatChatListTime, type Chat } from '../src/views/ChatOverview';
+
+jest.mock('react-native', () => {
+  const React = require('react');
+  return {
+    View: 'View',
+    Text: 'Text',
+    Image: 'Image',
+    TextInput: 'TextInput',
+    ActivityIndicator: 'ActivityIndicator',
+    ScrollView: 'ScrollView',
+    Modal: ({ visible, children, ...props }: any) =>
+      React.createElement('Modal', { visible, ...props }, visible ? children : null),
+    TouchableOpacity: 'TouchableOpacity',
+    Pressable: 'Pressable',
+    FlatList: ({ data, renderItem, ListHeaderComponent, ListEmptyComponent, ...props }: any) =>
+      React.createElement(
+        'FlatList',
+        props,
+        ListHeaderComponent ?? null,
+        data.length === 0
+          ? (typeof ListEmptyComponent === 'function' ? ListEmptyComponent() : ListEmptyComponent ?? null)
+          : data.map((item: any) =>
+            React.createElement(React.Fragment, { key: item.id ?? item.uuid }, renderItem({ item }))),
+      ),
+    StyleSheet: {
+      create: (s: unknown) => s,
+      flatten: (s: unknown) =>
+        Array.isArray(s) ? Object.assign({}, ...s.flat(Infinity).filter(Boolean)) : s,
+      absoluteFill: {},
+      absoluteFillObject: {},
+      hairlineWidth: 1,
+    },
+    Platform: { OS: 'android', select: (options: Record<string, unknown>) => options.android },
+    AccessibilityInfo: {
+      isReduceMotionEnabled: jest.fn(async () => true),
+      addEventListener: jest.fn(() => ({ remove: jest.fn() })),
+    },
+    useColorScheme: () => 'dark',
+    useWindowDimensions: jest.fn(() => ({ width: 384, height: 832, scale: 2, fontScale: 1 })),
+  };
+});
+
+jest.mock('expo-blur', () => ({ BlurView: 'BlurView' }));
+jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'LinearGradient' }));
+jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
+jest.mock('react-native-safe-area-context', () => ({
+  useSafeAreaInsets: jest.fn(() => ({ top: 0, bottom: 0, left: 0, right: 0 })),
+}));
+jest.mock('../src/components', () => ({ Icon: 'Icon' }));
+jest.mock('../assets/profile.jpeg', () => 1);
+
+let latestOnBarcodeScanned: ((_event: { data: string }) => void) | undefined;
+
+jest.mock('expo-camera', () => {
+  const React = require('react');
+  const MockCameraView = Object.assign(
+    (props: any) => {
+      latestOnBarcodeScanned = props.onBarcodeScanned;
+      return React.createElement('CameraView', props);
+    },
+    {
+      isModernBarcodeScannerAvailable: false,
+      onModernBarcodeScanned: jest.fn(() => ({ remove: jest.fn() })),
+      launchScanner: jest.fn(async () => {}),
+      dismissScanner: jest.fn(async () => {}),
+    },
+  );
+  return {
+    CameraView: MockCameraView,
+    useCameraPermissions: jest.fn(),
+  };
+});
+
+Object.assign(globalThis, { IS_REACT_NATIVE_TEST_ENVIRONMENT: true });
+
+const makeChat = (overrides: Partial<Chat> = {}): Chat => ({
+  uuid: 'peer-1',
+  username: 'alice',
+  name: 'Alice',
+  lastMessage: 'Hey!',
+  timestamp: '12:00',
+  avatar: 1,
+  unreadCount: 0,
+  ...overrides,
+});
+
+function renderOverview(overrides: Partial<Parameters<typeof ChatOverview>[0]> = {}) {
+  const onAddingChatChange = jest.fn();
+  const onAddChat = jest.fn(async () => {});
+  const onChatPress = jest.fn();
+  const onClearChat = jest.fn(async () => {});
+  const onDeleteChat = jest.fn(async () => {});
+  const utils = render(
+    <ChatOverview
+      chats={[makeChat()]}
+      isAddingChat={false}
+      onAddingChatChange={onAddingChatChange}
+      onAddChat={onAddChat}
+      onOpenSettings={jest.fn()}
+      onOpenProfile={jest.fn()}
+      onChatPress={onChatPress}
+      onClearChat={onClearChat}
+      onDeleteChat={onDeleteChat}
+      {...overrides}
+    />,
+  );
+  return { ...utils, onAddingChatChange, onAddChat, onChatPress, onClearChat, onDeleteChat };
+}
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  latestOnBarcodeScanned = undefined;
+  (CameraView as any).isModernBarcodeScannerAvailable = false;
+  jest.mocked(useSafeAreaInsets).mockReturnValue({ top: 0, bottom: 0, left: 0, right: 0 });
+  jest.mocked(useWindowDimensions).mockReturnValue({ width: 384, height: 832, scale: 2, fontScale: 1 });
+  jest.mocked(useCameraPermissions).mockReturnValue([
+    { granted: true, canAskAgain: true, expires: 'never' as const, status: 'granted' as any },
+    jest.fn(async () => ({ granted: true, canAskAgain: true, expires: 'never' as const, status: 'granted' as any })),
+    jest.fn(),
+  ]);
+});
+
+describe('ChatOverview Add Chat Android Back mid-lookup', () => {
+  it('ignores modal onRequestClose while manual username lookup is busy and allows it once settled', async () => {
+    let rejectLookup!: (_err: Error) => void;
+    const onAddChat = jest.fn(() => new Promise<void>((_res, rej) => { rejectLookup = rej; }));
+    const { onAddingChatChange } = renderOverview({ isAddingChat: true, onAddChat });
+
+    const addChatModal = screen.UNSAFE_getAllByType(Modal).find((m) => m.props.presentationStyle === 'pageSheet');
+    expect(addChatModal).toBeDefined();
+
+    fireEvent.changeText(screen.getByTestId('add-chat-username'), 'alice99');
+    act(() => {
+      fireEvent.press(screen.getByTestId('add-chat-submit'));
+    });
+
+    // Android hardware Back while lookup is still in flight must be ignored.
+    act(() => {
+      addChatModal!.props.onRequestClose();
+    });
+    expect(onAddingChatChange).not.toHaveBeenCalled();
+
+    // Once the lookup settles, Back dismisses the modal again.
+    await act(async () => {
+      rejectLookup(new Error('Lookup failed'));
+    });
+    act(() => {
+      addChatModal!.props.onRequestClose();
+    });
+    expect(onAddingChatChange).toHaveBeenCalledTimes(1);
+    expect(onAddingChatChange).toHaveBeenCalledWith(false);
+  });
+
+  it('ignores modal onRequestClose while QR scan lookup is busy and unblocks after completion', async () => {
+    let resolveLookup!: () => void;
+    const onAddChat = jest.fn(() => new Promise<void>((res) => { resolveLookup = res; }));
+    const { onAddingChatChange } = renderOverview({ isAddingChat: true, onAddChat, ownUsername: 'myname' });
+
+    const addChatModal = screen.UNSAFE_getAllByType(Modal).find((m) => m.props.presentationStyle === 'pageSheet');
+    expect(addChatModal).toBeDefined();
+
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-scan-qr'));
+    });
+    act(() => {
+      latestOnBarcodeScanned?.({ data: 'd5:contact:v1?u=bob123' });
+    });
+
+    act(() => {
+      addChatModal!.props.onRequestClose();
+    });
+    expect(onAddingChatChange).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveLookup();
+    });
+    act(() => {
+      addChatModal!.props.onRequestClose();
+    });
+    expect(onAddingChatChange).toHaveBeenCalledWith(false);
+  });
+
+  it('resets busy guard when Add Chat modal closes externally mid-lookup and reopens', () => {
+    const onAddChat = jest.fn(() => new Promise<void>(() => {}));
+    const { rerender, onAddingChatChange } = renderOverview({ isAddingChat: true, onAddChat });
+
+    fireEvent.changeText(screen.getByTestId('add-chat-username'), 'alice99');
+    act(() => {
+      fireEvent.press(screen.getByTestId('add-chat-submit'));
+    });
+
+    // External close (unmounts AddChatView) and reopen.
+    rerender(
+      <ChatOverview
+        chats={[makeChat()]}
+        isAddingChat={false}
+        onAddingChatChange={onAddingChatChange}
+        onAddChat={onAddChat}
+        onOpenSettings={jest.fn()}
+        onOpenProfile={jest.fn()}
+      />,
+    );
+    rerender(
+      <ChatOverview
+        chats={[makeChat()]}
+        isAddingChat
+        onAddingChatChange={onAddingChatChange}
+        onAddChat={onAddChat}
+        onOpenSettings={jest.fn()}
+        onOpenProfile={jest.fn()}
+      />,
+    );
+
+    const addChatModal = screen.UNSAFE_getAllByType(Modal).find((m) => m.props.presentationStyle === 'pageSheet');
+    act(() => {
+      addChatModal!.props.onRequestClose();
+    });
+    expect(onAddingChatChange).toHaveBeenCalledWith(false);
+  });
+});
+
+describe('ChatOverview whitespace search empty state & live region', () => {
+  it('renders "No chats yet" and "Start a new conversation" for whitespace-only input on an empty list', () => {
+    renderOverview({ chats: [] });
+
+    fireEvent.changeText(screen.getByLabelText('Search chats'), '   ');
+    expect(screen.getByText('No chats yet')).toBeTruthy();
+    expect(screen.getByText('Start a new conversation')).toBeTruthy();
+    expect(screen.queryByText('No matching chats')).toBeNull();
+    expect(screen.queryByText('Try a different search term')).toBeNull();
+  });
+
+  it('keeps showing all chats when search input contains only whitespace', () => {
+    renderOverview({
+      chats: [
+        makeChat({ uuid: 'p1', name: 'Alice' }),
+        makeChat({ uuid: 'p2', name: 'Bob', username: 'bob' }),
+      ],
+    });
+
+    fireEvent.changeText(screen.getByLabelText('Search chats'), '   \t  ');
+    expect(screen.getByText('Alice')).toBeTruthy();
+    expect(screen.getByText('Bob')).toBeTruthy();
+    expect(screen.queryByText('No matching chats')).toBeNull();
+  });
+
+  it('announces no-results status with accessibilityLiveRegion="polite" when a trimmed query matches no chats', () => {
+    renderOverview({ chats: [makeChat({ name: 'Alice', username: 'alice' })] });
+
+    fireEvent.changeText(screen.getByLabelText('Search chats'), '   zzz   ');
+    const status = screen.getByText('No matching chats');
+    expect(status).toHaveProp('accessibilityLiveRegion', 'polite');
+    expect(screen.getByText('Try a different search term')).toBeTruthy();
+  });
+});
+
+describe('formatChatListTime', () => {
+  const now = new Date(2026, 11, 23, 15, 30).getTime(); // Wed Dec 23 2026 15:30 local
+
+  it('returns empty string for non-positive or non-finite timestamps', () => {
+    expect(formatChatListTime(0, now)).toBe('');
+    expect(formatChatListTime(-1, now)).toBe('');
+    expect(formatChatListTime(-86_400_000, now)).toBe('');
+    expect(formatChatListTime(Number.NaN, now)).toBe('');
+  });
+
+  it('formats same-day timestamps as localized HH:MM', () => {
+    const earlierToday = new Date(2026, 11, 23, 9, 5);
+    expect(formatChatListTime(earlierToday.getTime(), now)).toBe(
+      earlierToday.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    );
+
+    const midnightToday = new Date(2026, 11, 23, 0, 0);
+    expect(formatChatListTime(midnightToday.getTime(), now)).toBe(
+      midnightToday.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    );
+  });
+
+  it('formats yesterday as "Yesterday", including across midnight and year boundaries', () => {
+    const yesterday = new Date(2026, 11, 22, 23, 55).getTime();
+    expect(formatChatListTime(yesterday, new Date(2026, 11, 23, 0, 5).getTime())).toBe('Yesterday');
+
+    const newYearsEve = new Date(2026, 11, 31, 23, 50).getTime();
+    const newYearsDay = new Date(2027, 0, 1, 0, 10).getTime();
+    expect(formatChatListTime(newYearsEve, newYearsDay)).toBe('Yesterday');
+  });
+
+  it('formats timestamps 2 to 6 days ago as short weekday', () => {
+    const twoDaysAgo = new Date(2026, 11, 21, 18, 0);
+    expect(formatChatListTime(twoDaysAgo.getTime(), now)).toBe(
+      twoDaysAgo.toLocaleDateString([], { weekday: 'short' }),
+    );
+
+    const sixDaysAgo = new Date(2026, 11, 17, 10, 0);
+    expect(formatChatListTime(sixDaysAgo.getTime(), now)).toBe(
+      sixDaysAgo.toLocaleDateString([], { weekday: 'short' }),
+    );
+  });
+
+  it('formats timestamps 7 or more days ago as short month + day', () => {
+    const sevenDaysAgo = new Date(2026, 11, 16, 15, 30);
+    expect(formatChatListTime(sevenDaysAgo.getTime(), now)).toBe(
+      sevenDaysAgo.toLocaleDateString([], { month: 'short', day: 'numeric' }),
+    );
+
+    const lastMonth = new Date(2026, 10, 3, 8, 15);
+    expect(formatChatListTime(lastMonth.getTime(), now)).toBe(
+      lastMonth.toLocaleDateString([], { month: 'short', day: 'numeric' }),
+    );
+  });
+
+  it('defaults now to current time when omitted', () => {
+    const current = new Date();
+    expect(formatChatListTime(current.getTime())).toBe(
+      current.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    );
+  });
+});
+
+describe('ChatOverview unread discoverability & accessibility labels', () => {
+  it('sets explicit accessibilityLabel on each chat row Pressable and omits empty segments', () => {
+    const alice = makeChat({ uuid: 'p1', name: 'Alice', unreadCount: 3, timestamp: '12:00', lastMessage: 'Hey!' });
+    const bob = makeChat({ uuid: 'p2', name: 'Bob', username: 'bob', unreadCount: 0, timestamp: 'Yesterday', lastMessage: 'See you soon' });
+    const carol = makeChat({ uuid: 'p3', name: 'Carol', username: 'carol', unreadCount: 2, timestamp: '', lastMessage: '' });
+    const dave = makeChat({ uuid: 'p4', name: 'Dave', username: 'dave', unreadCount: 0, timestamp: '', lastMessage: 'Hello' });
+
+    const { onChatPress } = renderOverview({ chats: [alice, bob, carol, dave] });
+
+    const aliceRow = screen.getByRole('button', { name: 'Alice, 3 unread, 12:00, Hey!' });
+    expect(aliceRow.type).toBe(Pressable);
+    expect(screen.getByRole('button', { name: 'Bob, Yesterday, See you soon' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Carol, 2 unread' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Dave, Hello' })).toBeTruthy();
+
+    fireEvent.press(aliceRow);
+    expect(onChatPress).toHaveBeenCalledWith(alice);
+  });
+
+  it('marks the unread badge decorative and caps displayed count at 99+', () => {
+    renderOverview({
+      chats: [
+        makeChat({ uuid: 'p1', name: 'Alice', unreadCount: 99, timestamp: '12:00', lastMessage: 'Almost' }),
+        makeChat({ uuid: 'p2', name: 'Bob', username: 'bob', unreadCount: 100, timestamp: '12:05', lastMessage: 'Exact cap' }),
+        makeChat({ uuid: 'p3', name: 'Carol', username: 'carol', unreadCount: 150, timestamp: '12:10', lastMessage: 'Busy' }),
+      ],
+    });
+
+    const badge99 = screen.getByText('99', { includeHiddenElements: true }).parent;
+    expect(badge99).toHaveProp('aria-hidden', true);
+    expect(badge99).toHaveProp('importantForAccessibility', 'no-hide-descendants');
+
+    const cappedBadges = screen.getAllByText('99+', { includeHiddenElements: true });
+    expect(cappedBadges).toHaveLength(2);
+    for (const textNode of cappedBadges) {
+      expect(textNode.parent).toHaveProp('aria-hidden', true);
+      expect(textNode.parent).toHaveProp('importantForAccessibility', 'no-hide-descendants');
+    }
+
+    // Screen reader labels still announce exact unread counts.
+    expect(screen.getByRole('button', { name: 'Bob, 100 unread, 12:05, Exact cap' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Carol, 150 unread, 12:10, Busy' })).toBeTruthy();
+  });
+
+  it('sets Chats header accessible label to reflect total unread conversations when > 0', () => {
+    const { rerender } = renderOverview({
+      chats: [
+        makeChat({ uuid: 'p1', name: 'Alice', unreadCount: 3 }),
+        makeChat({ uuid: 'p2', name: 'Bob', username: 'bob', unreadCount: 5 }),
+        makeChat({ uuid: 'p3', name: 'Carol', username: 'carol', unreadCount: 0 }),
+      ],
+    });
+
+    const headerWithUnread = screen.getByRole('header', { name: 'Chats, 2 unread' });
+    expect(headerWithUnread).toBeTruthy();
+
+    rerender(
+      <ChatOverview
+        chats={[makeChat({ uuid: 'p1', name: 'Alice', unreadCount: 0 })]}
+        isAddingChat={false}
+        onAddingChatChange={jest.fn()}
+        onAddChat={jest.fn(async () => {})}
+        onOpenSettings={jest.fn()}
+        onOpenProfile={jest.fn()}
+      />,
+    );
+
+    const headerNoUnread = screen.getByRole('header', { name: 'Chats' });
+    expect(headerNoUnread).toBeTruthy();
+    expect(screen.queryByLabelText(/unread/i)).toBeNull();
+  });
+});
+
+describe('ChatOverview large-text safety', () => {
+  it('wraps options and confirmation actionSheet content in a ScrollView with maxHeight 85%', async () => {
+    const longName = 'A'.repeat(60);
+    const longChat = makeChat({ uuid: 'p-long', name: longName, username: 'longuser' });
+    jest.mocked(useWindowDimensions).mockReturnValue({ width: 320, height: 640, scale: 2, fontScale: 2 });
+
+    renderOverview({ chats: [longChat] });
+
+    // Options sheet
+    await act(async () => {
+      fireEvent.press(screen.getByRole('button', { name: `Chat options for ${longName}` }));
+    });
+    const optionsScroll = screen.UNSAFE_getByType(ScrollView);
+    expect(StyleSheet.flatten(optionsScroll.props.style)).toMatchObject({ maxHeight: '85%' });
+    expect(screen.getByText('Clear chat history')).toBeTruthy();
+
+    // Clear confirmation sheet
+    await act(async () => {
+      fireEvent.press(screen.getByText('Clear chat history'));
+    });
+    const clearConfirmScroll = screen.UNSAFE_getByType(ScrollView);
+    expect(StyleSheet.flatten(clearConfirmScroll.props.style)).toMatchObject({ maxHeight: '85%' });
+    expect(screen.getByText(new RegExp(`Remove all messages in your chat with ${longName}`))).toBeTruthy();
+
+    // Dismiss and verify Delete confirmation sheet too
+    await act(async () => {
+      fireEvent.press(screen.getByText('Cancel'));
+    });
+    await act(async () => {
+      fireEvent.press(screen.getByRole('button', { name: `Chat options for ${longName}` }));
+    });
+    await act(async () => {
+      fireEvent.press(screen.getByText('Delete chat'));
+    });
+    const deleteConfirmScroll = screen.UNSAFE_getByType(ScrollView);
+    expect(StyleSheet.flatten(deleteConfirmScroll.props.style)).toMatchObject({ maxHeight: '85%' });
+    expect(screen.getByText(new RegExp(`Delete your chat with ${longName}`))).toBeTruthy();
+  });
+
+  it('renders connectionNotice in a full-width strip below the header and updates list top padding via onLayout', () => {
+    jest.mocked(useSafeAreaInsets).mockReturnValue({ top: 24, bottom: 16, left: 0, right: 0 });
+    const notice = (
+      <Pressable testID="offline-notice" accessibilityRole="button">
+        <Text>Offline · Retry</Text>
+      </Pressable>
+    );
+
+    const { rerender } = renderOverview({ connectionNotice: notice });
+
+    // Must not be squeezed inside the fixed-height BlurView header.
+    const header = screen.UNSAFE_getByType(BlurView);
+    expect(() => header.findByProps({ testID: 'offline-notice' })).toThrow();
+
+    // Rendered in dedicated full-width strip immediately below header (HEADER_HEIGHT = 24 + 64 = 88).
+    const strip = screen.getByTestId('chat-overview-connection-notice');
+    expect(strip.findByProps({ testID: 'offline-notice' })).toBeTruthy();
+    expect(StyleSheet.flatten(strip.props.style)).toMatchObject({
+      position: 'absolute',
+      left: 0,
+      right: 0,
+      top: 88,
+    });
+
+    const list = screen.UNSAFE_getByType(FlatList);
+    expect(StyleSheet.flatten(list.props.contentContainerStyle)).toMatchObject({
+      paddingTop: 100, // 88 + 12
+    });
+
+    // Firing onLayout updates FlatList top padding by Math.ceil(height).
+    act(() => {
+      fireEvent(strip, 'layout', { nativeEvent: { layout: { height: 52.3 } } });
+    });
+    expect(StyleSheet.flatten(screen.UNSAFE_getByType(FlatList).props.contentContainerStyle)).toMatchObject({
+      paddingTop: 153, // 88 + 53 + 12
+    });
+
+    // Clearing connectionNotice removes the strip and restores default top padding.
+    rerender(
+      <ChatOverview
+        chats={[makeChat()]}
+        connectionNotice={undefined}
+        isAddingChat={false}
+        onAddingChatChange={jest.fn()}
+        onAddChat={jest.fn(async () => {})}
+        onOpenSettings={jest.fn()}
+        onOpenProfile={jest.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('chat-overview-connection-notice')).toBeNull();
+    expect(StyleSheet.flatten(screen.UNSAFE_getByType(FlatList).props.contentContainerStyle)).toMatchObject({
+      paddingTop: 100,
+    });
+  });
+});

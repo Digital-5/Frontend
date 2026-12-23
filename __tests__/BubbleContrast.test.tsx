@@ -1,8 +1,11 @@
 import '../test/chatHost';
+import { View } from 'react-native';
 import { renderAsync, screen } from '@testing-library/react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { PhotoBubble } from '../src/components/PhotoBubble';
+import { DELIVERY_DENIED_HINT } from '../src/service/DeliveryDenied';
 import type { ChatMessage } from '../src/service/Messenger';
-import type { ThemeMode } from '../src/theme/lucidColors';
+import { palettes, type ThemeMode } from '../src/theme/lucidColors';
 import { ThemeContext } from '../src/theme/useTheme';
 import ChatView from '../src/views/ChatView';
 import { chatProps } from '../test/chatProps';
@@ -66,6 +69,27 @@ function quoteOn(quote: RenderedNode, bubbleBackground: number[]) {
   return blend([red, green, blue], bubbleBackground, alpha);
 }
 
+async function renderPhotoBubble(mode: ThemeMode, overrides: Partial<ChatMessage>, verboseStatus?: boolean) {
+  const message: ChatMessage = { id: 'photo', text: '', timestamp, isSent: true, ...overrides };
+  await renderAsync(
+    <ThemeContext.Provider value={mode}>
+      <View style={{ backgroundColor: palettes[mode].surface }}>
+        <PhotoBubble
+          message={message}
+          peer="peer"
+          onLoad={async () => null}
+          onRetry={async () => undefined}
+          verboseStatus={verboseStatus}
+        />
+      </View>
+    </ThemeContext.Provider>,
+  );
+  let bubble = time().parent;
+  while (bubble && !style(bubble).backgroundColor) bubble = bubble.parent;
+  if (!bubble) throw new Error('Timestamp is not inside a bubble with a background');
+  return { bubble, surface: rgb(palettes[mode].surface) };
+}
+
 const reply = { author: 'Ada', snippet: 'Original message' };
 
 describe.each(['dark', 'light'] as const)('%s chat bubble contrast', mode => {
@@ -81,8 +105,19 @@ describe.each(['dark', 'light'] as const)('%s chat bubble contrast', mode => {
   it.each([
     ['pending text body', { pending: true }, body],
     ['pending text timestamp', { pending: true }, '12:00'],
+    ['uploading photo placeholder', { photo: { state: 'uploading', transfer: 'p' } }, 'Photo'],
+    ['uploading photo timestamp', { photo: { state: 'uploading', transfer: 'p' } }, '12:00'],
     ['queued photo placeholder', { photo: { state: 'queued', transfer: 'p' } }, 'Photo'],
     ['queued photo timestamp', { photo: { state: 'queued', transfer: 'p' } }, '12:00'],
+    ['waiting sent photo placeholder', { photo: { state: 'waiting', transfer: 'p' } }, 'Photo'],
+    ['waiting sent photo timestamp', { photo: { state: 'waiting', transfer: 'p' } }, '12:00'],
+    ['waiting received photo placeholder', { isSent: false, photo: { state: 'waiting', transfer: 'p' } }, 'Waiting for photo'],
+    ['waiting received photo timestamp', { isSent: false, photo: { state: 'waiting', transfer: 'p' } }, '12:00'],
+    ['delivered photo placeholder', { photo: { state: 'delivered', transfer: 'p' } }, 'Photo unavailable'],
+    ['delivered photo timestamp', { photo: { state: 'delivered', transfer: 'p' } }, '12:00'],
+    ['failed photo placeholder', { photo: { state: 'failed', transfer: 'p' } }, 'Photo'],
+    ['failed photo retry hint', { photo: { state: 'failed', transfer: 'p' } }, '(not sent – tap to retry)'],
+    ['failed photo timestamp', { photo: { state: 'failed', transfer: 'p' } }, '12:00'],
   ] satisfies [string, Partial<ChatMessage>, string][])('keeps the %s readable', async (_label, message, label) => {
     const rendered = await renderBubble(mode, message);
     expectBubbleTextContrast(screen.getByText(label, { exact: label !== body }), rendered);
@@ -115,28 +150,71 @@ describe.each(['dark', 'light'] as const)('%s chat bubble contrast', mode => {
   it.each([
     ['checkmark', {}],
     ['time-outline', { pending: true }],
-    ['time-outline', { photo: { state: 'queued', transfer: 'p' } }],
+    ['time-outline', { photo: { state: 'uploading', transfer: 'p' } }],
+    ['checkmark', { photo: { state: 'queued', transfer: 'p' } }],
+    ['checkmark', { photo: { state: 'waiting', transfer: 'p' } }],
+    ['checkmark-done', { photo: { state: 'delivered', transfer: 'p' } }],
   ] satisfies [string, Partial<ChatMessage>][])('keeps the %s visible at the rendered bubble opacity (%j)', async (name, message) => {
     const { bubble, surface } = await renderBubble(mode, message);
     const { backgroundColor, opacity = 1 } = style(bubble);
     const background = rgb(backgroundColor);
     const icon = screen.UNSAFE_getAllByType(Ionicons).find(node => node.props.name === name)!;
+    expect(icon).toBeDefined();
     const glyph = blend(rgb(icon.props.color), background, style(icon).opacity ?? 1);
     expectContrast(blend(glyph, surface, opacity), blend(background, surface, opacity), 3);
   });
 
   it.each([
     ['failure', { failed: true }],
-    ['failed photo', { photo: { state: 'permissionRequired', transfer: 'p' } }],
+    ['failed photo', { photo: { state: 'failed', transfer: 'p' } }],
+    ['denied photo', { photo: { state: 'permissionRequired', transfer: 'p' } }],
     ['uncertain delivery', { textOutcome: 'delivery uncertain' }],
     ['not sent', { textOutcome: 'not sent' }],
+    ['held text', { held: true }],
+    ['cancelled text', { cancelled: true }],
   ] satisfies [string, Partial<ChatMessage>][])('keeps the %s icon visible against its chip', async (_label, message) => {
     const { bubble } = await renderBubble(mode, message);
     const icon = screen.UNSAFE_getAllByType(Ionicons).find(node => node.props.name === 'alert-circle')!;
+    expect(icon).toBeDefined();
     const bubbleBackground = rgb(style(bubble).backgroundColor);
     const chipStyle = style(icon.parent!);
     const chip = blend(rgb(chipStyle.backgroundColor), bubbleBackground, chipStyle.opacity ?? 1);
     expectContrast(blend(rgb(icon.props.color), chip, style(icon).opacity ?? 1), chip, 3);
     expectContrast(chip, bubbleBackground, 3);
+  });
+
+  it.each([
+    ['uploading', 'Uploading', 'Sent photo, 12:00, sending'],
+    ['queued', 'Queued', 'Sent photo, 12:00, Sent to server'],
+    ['waiting', 'Queued', 'Sent photo, 12:00, Sent to server'],
+    ['delivered', 'Saved on recipient’s device', 'Sent photo, 12:00, Saved on recipient’s device'],
+  ] as const)('hides %s photo happy-path caption by default and shows it readably when verboseStatus is true', async (state, caption, a11yLabel) => {
+    await renderPhotoBubble(mode, { photo: { state, transfer: 'p' } });
+    expect(screen.queryByText(caption)).toBeNull();
+    expect(screen.getByLabelText(a11yLabel)).toBeTruthy();
+
+    const verbose = await renderPhotoBubble(mode, { photo: { state, transfer: 'p' } }, true);
+    expectBubbleTextContrast(screen.getByText(caption), verbose);
+    expect(screen.getByLabelText(a11yLabel)).toBeTruthy();
+  });
+
+  it.each([
+    ['failed', '(not sent – tap to retry)', 'Sent photo, 12:00, failed'],
+    ['expired', '(delivery unconfirmed – tap to retry)', 'Sent photo, 12:00, Delivery unconfirmed'],
+    ['cancelled', '(not sent)', 'Sent photo, 12:00, Transfer stopped'],
+    ['permissionRequired', DELIVERY_DENIED_HINT, 'Sent photo, 12:00, Delivery not allowed'],
+  ] as const)('keeps %s photo failure caption visible and readable by default', async (state, caption, a11yLabel) => {
+    const rendered = await renderPhotoBubble(mode, { photo: { state, transfer: 'p' } });
+    expectBubbleTextContrast(screen.getByText(caption), rendered);
+    expect(screen.getByLabelText(a11yLabel)).toBeTruthy();
+    for (const happy of ['Uploading', 'Queued', 'Saved on recipient’s device']) {
+      expect(screen.queryByText(happy)).toBeNull();
+    }
+  });
+
+  it('does not show outgoing verbose captions on received photos', async () => {
+    await renderPhotoBubble(mode, { isSent: false, photo: { state: 'delivered', transfer: 'p' } }, true);
+    expect(screen.queryByText('Saved on recipient’s device')).toBeNull();
+    expect(screen.getByLabelText('Received photo, 12:00, Saved on this device')).toBeTruthy();
   });
 });

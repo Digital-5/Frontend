@@ -16,7 +16,7 @@ jest.mock('../src/components', () => ({ Icon: 'Icon',
   SafetyNumber: () => null,
   ChatHeader: ({ onBack }: any) =>
   require('react').createElement('Text', { onPress: onBack }, 'Back') }));
-jest.mock('../src/views/ChatOverview', () => ({ __esModule: true, default: ({ chats, onChatPress }: any) =>
+jest.mock('../src/views/ChatOverview', () => ({ __esModule: true, formatChatListTime: () => '', default: ({ chats, onChatPress }: any) =>
   require('react').createElement('Text', { onPress: () => onChatPress(chats[0]) }, 'Open chat') }));
 jest.mock('../src/views/SettingsView', () => () => null);
 jest.mock('../src/service/config', () => ({ loadApiUrl: async () => {}, loadThemePreference: jest.fn(), POLL_INTERVAL_MS: 60000 }));
@@ -414,9 +414,9 @@ test.each(['light', 'dark'] as const)('photo bubbles use the chat bubble colors 
 });
 
 test.each([
-  ['uploading', 'sending', 'time-outline', ''], ['queued', 'Sent to server', 'time-outline', ''],
-  ['waiting', 'sending', 'time-outline', ''],
-  ['delivered', 'Saved on recipient’s device', 'checkmark', ''],
+  ['uploading', 'sending', 'time-outline', ''], ['queued', 'Sent to server', 'checkmark', ''],
+  ['waiting', 'Sent to server', 'checkmark', ''],
+  ['delivered', 'Saved on recipient’s device', 'checkmark-done', ''],
   ['failed', 'failed', 'alert-circle', '(not sent – tap to retry)'],
   ['expired', 'Delivery unconfirmed', 'alert-circle', '(delivery unconfirmed – tap to retry)'],
   ['cancelled', 'Transfer stopped', 'alert-circle', '(not sent)'],
@@ -461,7 +461,7 @@ test('stale subscription snapshots cannot roll a delivered message back to queue
   await openChat();
   await act(async () => { notify(); notify(); });
   await act(async () => finish([message('queued')]));
-  expect(icon('checkmark')).toBe(true);
+  expect(icon('checkmark-done')).toBe(true);
   expect(icon('time-outline')).toBe(false);
   expect(screen.getByLabelText(`Sent photo, ${time}, Saved on recipient’s device`)).toBeTruthy();
   expect(screen.queryByLabelText(`Sent photo, ${time}, Sent to server`)).toBeNull();

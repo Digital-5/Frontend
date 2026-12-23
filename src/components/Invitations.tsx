@@ -39,6 +39,7 @@ export default function Invitations({ actions: { onLoad, onCreate, onCancel }, d
   const [notice, setNotice] = useState<Notice | null>(null);
   const active = useRef<symbol | null>(null);
   const locked = disabled || !!pending;
+  const deferBusy = !disabled && !!pending;
   const [codeOpacity] = useState(() => new Animated.Value(1));
   const [reduceMotion, setReduceMotion] = useState(true);
   const shownInvite = useRef<DisplayedInvitation | null | undefined>(undefined);
@@ -197,16 +198,18 @@ export default function Invitations({ actions: { onLoad, onCreate, onCancel }, d
           </Text>
           <ActionRow minActionWidth={184}>
             <ActionButton label="Keep current code" variant="secondary" disabled={locked} onPress={() => setIsConfirming(false)} />
-            <ActionButton label="Create new code" disabled={locked} busy={pending === 'create'} deferBusyFeedback
+            <ActionButton label="Create new code" disabled={locked} busy={pending === 'create'} deferBusyFeedback={deferBusy}
               onPress={() => void run('create', invite)} />
           </ActionRow>
         </>
       ) : (
         <View style={styles.actions}>
           <ActionRow minActionWidth={112}>
-            <ActionButton label="Share" accessibilityLabel="Share code" icon="share" disabled={locked} busy={pending === 'share'}
+            <ActionButton label="Share" accessibilityLabel="Share code" accessibilityUserInputLabels={['Share', 'Share code']}
+              icon="share" disabled={locked} busy={pending === 'share'}
               onPress={() => void run('share', invite)} />
-            <ActionButton label="Copy" accessibilityLabel="Copy code" icon={notice?.isCopied ? 'checkmark-single' : 'copy'}
+            <ActionButton label="Copy" accessibilityLabel="Copy code" accessibilityUserInputLabels={['Copy', 'Copy code']}
+              icon={notice?.isCopied ? 'checkmark-single' : 'copy'}
               variant="secondary" disabled={locked} busy={pending === 'copy'} onPress={() => void run('copy', invite)} />
           </ActionRow>
           <View style={styles.managementActions}>
@@ -218,7 +221,7 @@ export default function Invitations({ actions: { onLoad, onCreate, onCancel }, d
                   setNotice(null);
                   setIsConfirming(true);
                 }} />
-              <ActionButton label="Cancel invitation" variant="danger" disabled={locked} busy={pending === 'cancel'} deferBusyFeedback
+              <ActionButton label="Cancel invitation" variant="danger" disabled={locked} busy={pending === 'cancel'} deferBusyFeedback={deferBusy}
                 accessibilityHint="Makes this code unusable."
                 onPress={() => void run('cancel', invite)} />
             </ActionRow>
