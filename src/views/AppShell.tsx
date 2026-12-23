@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Alert, AppState, BackHandler, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
-import * as SystemUI from 'expo-system-ui';
+import { setBackgroundColorAsync } from 'expo-system-ui';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import ChatOverview, { formatChatListTime, type Chat } from './ChatOverview';
 import SignupView from './SignupView';
 import ActivationView from './ActivationView';
@@ -31,7 +32,7 @@ import {
 import * as Messenger from '../service/Messenger';
 import type { Account, ChatMessage, Contact, Profile } from '../service/Messenger';
 
-type ViewName = 'chats' | 'newChat' | 'chat' | 'settings' | 'profile' | 'transfer';
+type ViewName = 'chats' | 'newChat' | 'chat' | 'settings' | 'profile' | 'transferSend' | 'transferReceive';
 
 const invitationActions = {
   onLoad: Messenger.loadInvitation,
@@ -79,7 +80,7 @@ export default function AppShell() {
 
   // Keeps the native root view behind the app in the applied palette, e.g. during keyboard transitions.
   useEffect(() => {
-    void SystemUI.setBackgroundColorAsync(palettes[mode].surface);
+    void setBackgroundColorAsync(palettes[mode].surface)?.catch?.(() => undefined);
   }, [mode]);
 
   return (
@@ -118,6 +119,15 @@ function AppContent({
   onChangeVerboseDeliveryLabels: (enabled: boolean) => Promise<void>;
 }) {
   const LucidColors = palettes[useTheme()];
+  const insets = useSafeAreaInsets();
+  const fallbackContainerStyle = {
+    flexGrow: 1,
+    justifyContent: 'center' as const,
+    paddingHorizontal: 24,
+    paddingTop: insets.top + 24,
+    paddingBottom: insets.bottom + 24,
+    gap: 16,
+  };
   // The web preview has neither a native account nor a SecureStore cleanup marker.
   const [startup, setStartup] = useState<'loading' | 'ready' | 'cleanupFailed' | 'loadFailed'>(
     Platform.OS === 'web' ? 'ready' : 'loading',
@@ -151,7 +161,7 @@ function AppContent({
   } = useAccountAccess(account?.userId, recordError);
   const accountUserId = access?.canUseApp ? account?.userId : undefined;
   const localUserId = local ? account?.userId : accountUserId;
-  const needsActivation = access?.canClaimInvite && (!access.canUseApp || (showActivation && currentView !== 'chat'));
+  const needsActivation = access?.canClaimInvite && (!access.canUseApp || (showActivation && currentView === 'chats'));
   // 'chats' also hosts signup and activation. Only known non-sensitive destinations may opt out.
   const isChatList = currentView === 'chats' && !!localUserId && !needsActivation;
   const isGeneralSettings = currentView === 'settings' && !account;
@@ -267,7 +277,7 @@ function AppContent({
   useEffect(() => {
     if (currentView === 'chats') return;
     const back = BackHandler.addEventListener('hardwareBackPress', () => {
-      setCurrentView('chats');
+      setCurrentView(currentView === 'transferSend' ? 'profile' : 'chats');
       return true;
     });
     return () => back.remove();
@@ -411,12 +421,15 @@ function AppContent({
 
   if (security.error) {
     return (
-      <View style={{ flex: 1, backgroundColor: LucidColors.surface, justifyContent: 'center', padding: 24, gap: 16 }}>
+      <ScrollView
+        style={{ flex: 1, backgroundColor: LucidColors.surface }}
+        contentContainerStyle={fallbackContainerStyle}
+      >
         <Text accessibilityRole="alert" style={[LucidTypeScale.bodyMd, { color: LucidColors.errorText }]}>
           {security.error}
         </Text>
         <ActionButton icon="refresh" label="Retry screen security" onPress={security.retry} />
-      </View>
+      </ScrollView>
     );
   }
   if (!security.ready) return <PrivacyCover />;
@@ -425,13 +438,16 @@ function AppContent({
   if (startup !== 'ready') {
     const cleanup = startup === 'cleanupFailed';
     return present(
-      <View style={{ flex: 1, backgroundColor: LucidColors.surface, justifyContent: 'center', padding: 24, gap: 16 }}>
-        <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={{ color: LucidColors.errorText }}>
+      <ScrollView
+        style={{ flex: 1, backgroundColor: LucidColors.surface }}
+        contentContainerStyle={fallbackContainerStyle}
+      >
+        <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={[LucidTypeScale.bodyMd, { color: LucidColors.errorText }]}>
           {cleanup ? 'Could not check or finish account cleanup. Local data stays locked until this succeeds.'
             : 'Could not load local account data. Try opening it again.'}
         </Text>
         <ActionButton icon="refresh" label={cleanup ? 'Retry cleanup' : 'Retry loading'} onPress={() => setStartup('loading')} />
-      </View>
+      </ScrollView>
     );
   }
 
@@ -475,7 +491,7 @@ function AppContent({
                 onRelayError(failure);
                 setPushError(status.error);
                 recordError('Register notifications', failure);
-              } else if (status.permission === 'denied' || status.permission === 'blocked') {
+              } else if (status.permission === 'denied') {
                 setPushError('Allow notifications for D5 in Android settings and try again.');
               }
             } catch (e) {
@@ -493,7 +509,7 @@ function AppContent({
     );
   }
 
-  if (!account && currentView === 'transfer') {
+  if (!account && currentView === 'transferReceive') {
     return present(
       <TransferReceiveView onBack={() => setCurrentView('chats')} onDone={onReceived} />
     );
@@ -524,7 +540,7 @@ function AppContent({
       <SignupView
         pendingUsername={pendingUsername}
         onRetry={() => signup()}
-        onMoveFromOldPhone={pendingUsername ? undefined : () => setCurrentView('transfer')}
+        onMoveFromOldPhone={pendingUsername ? undefined : () => setCurrentView('transferReceive')}
         error={signupFeedback.message}
         onRequestEdit={signupFeedback.onEdit}
         onUnmount={signupFeedback.clearValueBound}
@@ -551,11 +567,13 @@ function AppContent({
   }
 
   // A replacement may invalidate this phone while it is waiting to finish cleanup.
-  if (!localUserId && !(currentView === 'transfer' && access === null)) {
+  if (!localUserId && !(currentView === 'transferSend' && access === null)) {
     const isDenied = access === null && accessFailure === 'denied';
     return present(
-      <ScrollView style={{ backgroundColor: LucidColors.surface }}
-        contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', padding: 24, gap: 16 }}>
+      <ScrollView
+        style={{ flex: 1, backgroundColor: LucidColors.surface }}
+        contentContainerStyle={fallbackContainerStyle}
+      >
         <Text accessibilityRole="header" style={[LucidTypeScale.headlineSm, { color: LucidColors.onSurface }]}>
           {isDenied ? 'Access denied' : access === null ? 'Could not check access' : access.status === 3 ? 'Account suspended'
             : access.status === 2 ? 'Account deleted' : 'Account inactive'}
@@ -571,7 +589,7 @@ function AppContent({
     );
   }
 
-  if (currentView === 'transfer') {
+  if (currentView === 'transferSend') {
     return present(
       <TransferSendView
         account={account}
@@ -588,7 +606,7 @@ function AppContent({
         profile={profile}
         avatar={require('../../assets/profile.jpeg')}
         onBack={() => setCurrentView('chats')}
-        onMoveToNewPhone={() => setCurrentView('transfer')}
+        onMoveToNewPhone={() => setCurrentView('transferSend')}
         safetyNumber={safetyNumber}
         onSave={async (changes) => {
           try {
@@ -692,23 +710,27 @@ function AppContent({
             addChatSession.current++;
             setCurrentView(open ? 'newChat' : 'chats');
           }}
-          chats={contacts.map((contact) => ({
-            uuid: contact.userId,
-            username: contact.username ?? '',
-            name: contact.name,
-            lastMessage: contact.lastMessage,
-            timestamp: formatChatListTime(contact.updatedAt),
-            avatar: require('../../assets/profile.jpeg'),
-            unreadCount: contact.unread,
-            movedRecently: contact.identityChangedAt !== undefined
-              && Date.now() - contact.identityChangedAt < MOVED_CHIP_MS,
-          }))}
+          chats={contacts.map((contact) => {
+            const isVerified = !contact.trustRequired
+              && !!contact.verifiedFingerprint
+              && contact.verifiedFingerprint === contact.fingerprint;
+            const identityRecentlyChanged = !isVerified
+              && contact.identityChangedAt !== undefined
+              && Date.now() - contact.identityChangedAt < MOVED_CHIP_MS;
+            return {
+              uuid: contact.userId,
+              username: contact.username ?? '',
+              name: contact.name,
+              lastMessage: contact.lastMessage,
+              timestamp: formatChatListTime(contact.updatedAt),
+              avatar: require('../../assets/profile.jpeg'),
+              unreadCount: contact.unread,
+              movedRecently: !!contact.trustRequired || identityRecentlyChanged,
+            };
+          })}
           onChatPress={(chat: Chat) => {
             const contact = contacts.find((item) => item.userId === chat.uuid);
-            if (contact) void openChat(contact).catch((e: unknown) => {
-              recordError('Open chat', e);
-              Alert.alert('Could not open chat', 'Try again. Details are available in Settings.');
-            });
+            if (contact) void openChat(contact).catch((e: unknown) => recordError('Open chat', e));
           }}
           onAddChat={async (username) => {
             if (local) throw new Error('Connect to the server to start a new chat.');
@@ -719,6 +741,7 @@ function AppContent({
                 await openChat(created);
               }
             } catch (e) {
+              onRelayError(e);
               recordError('Start chat', e);
               throw e;
             }

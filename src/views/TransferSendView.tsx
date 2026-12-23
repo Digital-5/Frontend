@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { ActivityIndicator, BackHandler, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, BackHandler, Linking, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import ActionButton from '../components/ActionButton';
@@ -7,6 +7,7 @@ import Icon from '../components/Icon';
 import ScreenHeader from '../components/ScreenHeader';
 import type { IconName } from '../theme/icons';
 import { palettes } from '../theme/lucidColors';
+import { useReducedMotion } from '../theme/reducedMotion';
 import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts, { LucidTypeScale } from '../theme/lucidFonts';
 import { errorText } from '../service/errorDetails';
@@ -24,6 +25,7 @@ type Phase =
   | { name: 'intro'; notice?: string }
   | { name: 'scan' }
   | { name: 'invalidCode' }
+  | { name: 'cameraDenied'; canAskAgain: boolean }
   | { name: 'confirm'; identityKey: string; safetyCode: string }
   | { name: 'review'; identityKey: string; review: Messenger.UnreadableEnvelopes }
   | { name: 'working'; step: TransferStep }
@@ -52,10 +54,27 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
   const [pollFailed, setPollFailed] = useState(false);
   const [checkingNow, setCheckingNow] = useState(false);
   const scanned = useRef(false);
+  const scanningRef = useRef(false);
+  const scanSeq = useRef(0);
+  const mounted = useRef(true);
   const approving = useRef(false);
   const cancellingRef = useRef(false);
   const inFlightPollRef = useRef<Promise<void> | null>(null);
-  const checkWaitingRef = useRef<((manual?: boolean) => Promise<void>) | null>(null);
+  const checkWaitingRef = useRef<((manual?: boolean, fresh?: boolean) => Promise<void>) | null>(null);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      scanSeq.current += 1;
+    };
+  }, []);
+
+  const returnToIntro = () => {
+    scanSeq.current += 1;
+    scanned.current = false;
+    setPhase({ name: 'intro' });
+  };
 
   const busy = phase.name === 'working' || phase.name === 'waiting' ||
     phase.name === 'cleaning' || phase.name === 'cleanupFailed';
@@ -79,14 +98,15 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
     }
     let active = true;
     let manualWaiters = 0;
+    let latestPollSeq = 0;
     inFlightPollRef.current = null;
     setPollFailed(false);
     setCheckingNow(false);
     setCancelNotice('');
     const expiresAt = phase.expiresAt;
-    const check = async (manual = false) => {
+    const check = async (manual = false, fresh = false) => {
       if (!active || cancellingRef.current) return;
-      if (inFlightPollRef.current) {
+      if (!fresh && inFlightPollRef.current) {
         if (!manual) return inFlightPollRef.current;
         manualWaiters++;
         setCheckingNow(true);
@@ -102,18 +122,20 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
         manualWaiters++;
         setCheckingNow(true);
       }
+      const seq = ++latestPollSeq;
       const execute = async () => {
         setNow(Date.now());
         try {
           const state = await Messenger.transferState(expiresAt);
-          if (!active) return;
+          if (!active || seq !== latestPollSeq) return;
           setNow(Date.now());
           setPollFailed(false);
           if (state === 'moved') setPhase({ name: 'cleaning' });
           else if (state === 'expired') setPhase({ name: 'expired' });
+          else setCancelNotice(current => (current ? 'Could not cancel. Try again.' : current));
         } catch {
           // Offline for a moment: keep waiting, the next check decides.
-          if (active) {
+          if (active && seq === latestPollSeq) {
             setNow(Date.now());
             setPollFailed(true);
           }
@@ -132,12 +154,16 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
       }
     };
     checkWaitingRef.current = check;
+    const tickTimer = setInterval(() => {
+      if (active) setNow(Date.now());
+    }, 1000);
     const timer = setInterval(() => void check(), POLL_MS);
     void check();
     return () => {
       active = false;
       inFlightPollRef.current = null;
       checkWaitingRef.current = null;
+      clearInterval(tickTimer);
       clearInterval(timer);
     };
   }, [phase]);
@@ -158,35 +184,56 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
   useEffect(() => () => nativeScan.current?.remove(), []);
 
   const startScan = async () => {
+    if (scanningRef.current) return;
+    scanningRef.current = true;
+    const seq = ++scanSeq.current;
     scanned.current = false;
     setPhase(current => current.name === 'intro' && current.notice ? { name: 'intro' } : current);
-    if (CameraView.isModernBarcodeScannerAvailable) {
-      nativeScan.current?.remove();
-      nativeScan.current = CameraView.onModernBarcodeScanned(({ data }) => {
+    try {
+      if (CameraView.isModernBarcodeScannerAvailable) {
         nativeScan.current?.remove();
-        nativeScan.current = null;
-        void CameraView.dismissScanner().catch(() => undefined);
-        void onScanned(data);
-      });
-      try {
-        await CameraView.launchScanner({ barcodeTypes: ['qr'] });
-        return;
-      } catch {
-        // Scanner module unavailable after all: fall back to the in-app camera.
-        nativeScan.current?.remove();
-        nativeScan.current = null;
+        nativeScan.current = CameraView.onModernBarcodeScanned(({ data }) => {
+          nativeScan.current?.remove();
+          nativeScan.current = null;
+          void CameraView.dismissScanner().catch(() => undefined);
+          if (scanSeq.current !== seq) return;
+          void onScanned(data);
+        });
+        try {
+          await CameraView.launchScanner({ barcodeTypes: ['qr'] });
+          return;
+        } catch {
+          // Scanner module unavailable after all: fall back to the in-app camera.
+          nativeScan.current?.remove();
+          nativeScan.current = null;
+        }
       }
+      if (!permission?.granted) {
+        let result: { granted?: boolean; canAskAgain?: boolean } | undefined;
+        try {
+          result = await requestPermission();
+        } catch {
+          if (mounted.current && scanSeq.current === seq) {
+            setPhase({ name: 'cameraDenied', canAskAgain: permission?.canAskAgain !== false });
+          }
+          return;
+        }
+        if (!mounted.current || scanSeq.current !== seq) return;
+        if (!result?.granted) {
+          const canAskAgain = result?.canAskAgain ?? permission?.canAskAgain ?? true;
+          setPhase({ name: 'cameraDenied', canAskAgain });
+          return;
+        }
+      }
+      if (mounted.current && scanSeq.current === seq) setPhase({ name: 'scan' });
+    } finally {
+      scanningRef.current = false;
     }
-    const granted = permission?.granted || (await requestPermission()).granted;
-    if (!granted) {
-      setPhase({ name: 'error', message: 'D5 needs the camera to scan the code on your new phone. Allow it in Android settings.' });
-      return;
-    }
-    setPhase({ name: 'scan' });
   };
 
   const onScanned = async (data: string) => {
     if (scanned.current) return;
+    const seq = scanSeq.current;
     const identityKey = Messenger.parseTransferQr(data);
     if (!identityKey) {
       scanned.current = true;
@@ -196,8 +243,10 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
     scanned.current = true;
     try {
       const { safetyCode } = await Messenger.describeTransferKey(identityKey);
+      if (!mounted.current || scanSeq.current !== seq) return;
       setPhase({ name: 'confirm', identityKey, safetyCode });
     } catch (e) {
+      if (!mounted.current || scanSeq.current !== seq) return;
       setPhase({ name: 'error', message: errorText(e) });
     }
   };
@@ -238,7 +287,7 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
       cancellingRef.current = false;
       setCancelling(false);
     }
-    if (failed) await checkWaitingRef.current?.(false);
+    if (failed) await checkWaitingRef.current?.(false, true);
   };
 
   const remainingMs = phase.name === 'waiting' ? Math.max(0, phase.expiresAt - now) : 0;
@@ -252,7 +301,7 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
         <>
           {phase.notice && (
             <View style={[styles.card, styles.notice]}>
-              <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+              <View {...DECORATIVE_HIDE}>
                 <Icon name="info" size={20} color={colors.primary} />
               </View>
               <Text accessibilityLiveRegion="polite" style={styles.noticeText}>{phase.notice}</Text>
@@ -286,7 +335,28 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
             />
             <View pointerEvents="none" style={styles.cameraMarker} />
           </View>
-          <ActionButton variant="secondary" label="Cancel" onPress={() => setPhase({ name: 'intro' })} />
+          <ActionButton variant="secondary" label="Cancel" onPress={returnToIntro} />
+        </>
+      )}
+
+      {phase.name === 'cameraDenied' && (
+        <>
+          <Hero icon="camera" title="Camera permission is required">
+            {phase.canAskAgain
+              ? 'D5 needs camera access to scan the QR code on your new phone.'
+              : 'D5 needs camera access to scan the QR code on your new phone. Allow camera access in device settings, then try again.'}
+          </Hero>
+          <View style={styles.actions}>
+            {!phase.canAskAgain && (
+              <ActionButton
+                icon="settings"
+                label="Open settings"
+                onPress={() => { void Linking?.openSettings?.()?.catch(() => undefined); }}
+              />
+            )}
+            <ActionButton icon="scan-code" label="Try again" onPress={() => void startScan()} />
+            <ActionButton variant="secondary" label="Cancel" onPress={returnToIntro} />
+          </View>
         </>
       )}
 
@@ -297,7 +367,7 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
           </Hero>
           <View style={styles.actions}>
             <ActionButton icon="scan-code" label="Scan again" onPress={() => void startScan()} />
-            <ActionButton variant="secondary" label="Cancel" onPress={() => setPhase({ name: 'intro' })} />
+            <ActionButton variant="secondary" label="Cancel" onPress={returnToIntro} />
           </View>
         </>
       )}
@@ -311,7 +381,7 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
           <MoveNotice isOldPhone />
           <View style={styles.actions}>
             <ActionButton icon="move-account" label="Codes match, move account" onPress={() => void approve(phase.identityKey)} />
-            <ActionButton variant="secondary" label="Cancel" onPress={() => setPhase({ name: 'intro' })} />
+            <ActionButton variant="secondary" label="Cancel" onPress={returnToIntro} />
           </View>
         </>
       )}
@@ -335,7 +405,7 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
           </View>
           <View style={styles.actions}>
             <ActionButton icon="refresh" label="Retry without discarding" onPress={() => void approve(phase.identityKey)} />
-            <ActionButton variant="secondary" label="Cancel move" onPress={() => setPhase({ name: 'intro' })} />
+            <ActionButton variant="secondary" label="Cancel move" onPress={returnToIntro} />
             <ActionButton variant="danger" label={`Discard ${phase.review.ids.length === 1 ? 'this message' : `these ${phase.review.ids.length} messages`} and continue`}
               onPress={() => void approve(phase.identityKey, phase.review)} />
           </View>
@@ -361,7 +431,7 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
               Approval expires in {Math.floor(secondsLeft / 60)}:{String(secondsLeft % 60).padStart(2, '0')}.
             </Text>
           )}
-          {!!cancelNotice && (
+          {!!cancelNotice && !expiredUnreachable && (
             <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.waitingAlert}>
               {cancelNotice}
             </Text>
@@ -393,10 +463,10 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
 
       {phase.name === 'expired' && (
         <>
-          <Hero icon="clock" title="The move expired">
+          <Hero icon="clock" title="The move expired" alert>
             The new phone didn't finish in time. Your account still works on this phone.
           </Hero>
-          <ActionButton icon="refresh" label="Try again" onPress={() => setPhase({ name: 'intro' })} />
+          <ActionButton icon="refresh" label="Try again" onPress={returnToIntro} />
         </>
       )}
 
@@ -404,7 +474,7 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
         <>
           <Hero icon="dismiss" title="The move didn't work">{phase.message}</Hero>
           <Text style={styles.body}>Your account still works on this phone.</Text>
-          <ActionButton icon="refresh" label="Try again" onPress={() => setPhase({ name: 'intro' })} />
+          <ActionButton icon="refresh" label="Try again" onPress={returnToIntro} />
         </>
       )}
     </TransferScreen>
@@ -431,21 +501,38 @@ export function TransferScreen({ title, onBack, disabled, children }: {
   );
 }
 
-export function Hero({ icon, title, children }: {
+const DECORATIVE_HIDE = {
+  accessible: false,
+  'aria-hidden': true,
+  accessibilityElementsHidden: true,
+  importantForAccessibility: 'no-hide-descendants' as const,
+};
+
+function formatSpokenSafetyCode(code: string): string {
+  const trimmed = code.trim();
+  const groups = /\s/.test(trimmed)
+    ? trimmed.split(/\s+/).filter(Boolean)
+    : trimmed.replace(/(\d{4})/g, '$1, ').trim().replace(/,\s*$/, '').split(/,\s*/);
+  return groups.join(', ');
+}
+
+export function Hero({ icon, title, alert = false, children }: {
   icon: IconName;
   title: string;
+  alert?: boolean;
   children: ReactNode;
 }) {
   const colors = palettes[useTheme()];
   const styles = useStyles();
   const isWarning = icon === 'warning' || icon === 'dismiss';
+  const isAlert = isWarning || alert;
   return (
     <View style={styles.hero}>
-      <View style={styles.heroIcon} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+      <View style={styles.heroIcon} {...DECORATIVE_HIDE}>
         <Icon name={icon} size={26} color={isWarning ? colors.errorText : colors.primary} />
       </View>
       <Text accessibilityRole="header" style={styles.heroTitle}>{title}</Text>
-      <Text accessibilityRole={isWarning ? 'alert' : undefined} accessibilityLiveRegion={isWarning ? 'polite' : 'none'} style={styles.body}>
+      <Text accessibilityRole={isAlert ? 'alert' : undefined} accessibilityLiveRegion={isAlert ? 'polite' : 'none'} style={styles.body}>
         {children}
       </Text>
     </View>
@@ -458,7 +545,7 @@ export function SafetyCode({ code }: { code: string }) {
   // Keep the four groups in two equal columns, or one whole group per line at large text sizes.
   const groupWidth = { flexBasis: 96 * Math.max(1, fontScale) };
   return (
-    <View accessible accessibilityLabel={`Safety code ${code.split('').join(' ')}`} style={styles.safetyCode}>
+    <View accessible accessibilityLabel={`Safety code ${formatSpokenSafetyCode(code)}`} style={styles.safetyCode}>
       {code.split(' ').map((group, i) => <Text key={i} style={[styles.safetyGroup, groupWidth]}>{group}</Text>)}
     </View>
   );
@@ -468,7 +555,7 @@ export function Step({ number, title, children }: { number: number; title: strin
   const styles = useStyles();
   return (
     <View style={styles.stepRow}>
-      <View style={styles.stepNumber} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+      <View style={styles.stepNumber} {...DECORATIVE_HIDE}>
         <Text style={styles.stepNumberText}>{number}</Text>
       </View>
       <View style={styles.stepContent}>
@@ -484,7 +571,7 @@ export function MoveNotice({ isOldPhone = false }: { isOldPhone?: boolean }) {
   const styles = useStyles();
   return (
     <View style={styles.notice}>
-      <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+      <View {...DECORATIVE_HIDE}>
         <Icon name={isOldPhone ? 'warning' : 'info'} size={20} color={isOldPhone ? colors.errorText : colors.primary} />
       </View>
       <Text style={styles.noticeText}>
@@ -497,15 +584,29 @@ export function MoveNotice({ isOldPhone = false }: { isOldPhone?: boolean }) {
   );
 }
 
-export function Progress({ text }: { text: string }) {
+function ProgressFace({ text, reducedMotion }: { text: string; reducedMotion: boolean }) {
   const colors = palettes[useTheme()];
   const styles = useStyles();
   return (
     <View accessible accessibilityRole="progressbar" accessibilityLabel={text} accessibilityLiveRegion="polite" style={styles.progress}>
-      <ActivityIndicator accessible={false} size="small" color={colors.primary} />
+      <View {...DECORATIVE_HIDE}>
+        {reducedMotion
+          ? <Icon name="clock" size={18} color={colors.primary} />
+          : <ActivityIndicator accessible={false} size="small" color={colors.primary} />}
+      </View>
       <Text style={styles.progressText}>{text}</Text>
     </View>
   );
+}
+
+function ReducedMotionProgress({ text }: { text: string }) {
+  const reducedMotion = useReducedMotion();
+  return <ProgressFace text={text} reducedMotion={reducedMotion} />;
+}
+
+export function Progress({ text }: { text: string }) {
+  if (!AccessibilityInfo) return <ProgressFace text={text} reducedMotion={false} />;
+  return <ReducedMotionProgress text={text} />;
 }
 
 export const useStyles = themedStyles(colors => StyleSheet.create({
@@ -514,13 +615,13 @@ export const useStyles = themedStyles(colors => StyleSheet.create({
   content: { width: '100%', maxWidth: 448, gap: 16 },
   section: { gap: 12 },
   actions: { gap: 8 },
-  hero: { alignItems: 'center', gap: 8 },
+  hero: { width: '100%', alignItems: 'center', gap: 8 },
   heroIcon: {
     width: 52, height: 52, borderRadius: 26, backgroundColor: colors.surfaceContainerHigh,
     alignItems: 'center', justifyContent: 'center',
   },
-  heroTitle: { ...LucidTypeScale.headlineSm, color: colors.onSurface, textAlign: 'center' },
-  body: { ...LucidTypeScale.bodyMd, color: colors.onSurfaceVariant, textAlign: 'center' },
+  heroTitle: { ...LucidTypeScale.headlineSm, color: colors.onSurface, textAlign: 'center', maxWidth: '100%', flexShrink: 1 },
+  body: { ...LucidTypeScale.bodyMd, color: colors.onSurfaceVariant, textAlign: 'center', maxWidth: '100%', flexShrink: 1 },
   hint: { ...LucidTypeScale.bodyMdMedium, fontVariant: ['tabular-nums'], color: colors.primary, textAlign: 'center' },
   emphasis: { ...LucidTypeScale.bodyMdMedium, fontFamily: LucidFonts.interSemiBold, color: colors.onSurface },
   card: { backgroundColor: colors.surfaceContainerLow, borderRadius: 16, padding: 16, gap: 16 },
@@ -538,7 +639,7 @@ export const useStyles = themedStyles(colors => StyleSheet.create({
   warningText: { ...LucidTypeScale.bodyMd, color: colors.errorText },
   waitingAlert: { ...LucidTypeScale.bodyMd, color: colors.errorText, textAlign: 'center' },
   cameraFrame: {
-    borderRadius: 16, overflow: 'hidden', backgroundColor: colors.surfaceContainerLowest,
+    borderRadius: 16, overflow: 'hidden', backgroundColor: '#000000',
     alignItems: 'center', justifyContent: 'center',
   },
   cameraMarker: { height: '75%', aspectRatio: 1, borderRadius: 16, borderWidth: 3, borderColor: colors.primary },

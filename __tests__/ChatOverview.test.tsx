@@ -5,6 +5,7 @@ import { BlurView } from 'expo-blur';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import ChatOverview, { formatChatListTime, type Chat } from '../src/views/ChatOverview';
+import { palettes } from '../src/theme/lucidColors';
 
 let mockScrollViewMountSeq = 0;
 
@@ -16,6 +17,7 @@ jest.mock('react-native', () => {
     Image: 'Image',
     TextInput: 'TextInput',
     ActivityIndicator: 'ActivityIndicator',
+    KeyboardAvoidingView: 'KeyboardAvoidingView',
     ScrollView: ({ children, ...props }: any) => {
       const [mountId] = React.useState(() => ++mockScrollViewMountSeq);
       return React.createElement('ScrollView', { ...props, mountId }, children);
@@ -660,5 +662,151 @@ describe('ChatOverview large-text safety', () => {
     const confirmStyle = StyleSheet.flatten(screen.UNSAFE_getByType(ScrollView).props.style);
     expect(confirmStyle.overflow).not.toBe('hidden');
     expect(confirmStyle.overflow).toBeUndefined();
+  });
+});
+
+describe('ChatOverview Audit #8 accessibility, layout, and confirmation guards', () => {
+  it('uses minHeight on BlurView header, >=44x44 targets on header buttons, button roles on Settings/FAB/backdrop, and outline search border', async () => {
+    renderOverview({ chats: [makeChat({ name: 'Alice', movedRecently: true })] });
+
+    const header = screen.UNSAFE_getByType(BlurView);
+    const headerStyle = StyleSheet.flatten(header.props.style);
+    expect(headerStyle.minHeight).toBe(64);
+    expect(headerStyle.height).toBeUndefined();
+
+    const profileBtn = screen.getByRole('button', { name: 'My profile' });
+    const profileStyle = StyleSheet.flatten(profileBtn.props.style);
+    expect(Math.max(profileStyle.width ?? 0, profileStyle.minWidth ?? 0)).toBeGreaterThanOrEqual(44);
+    expect(Math.max(profileStyle.height ?? 0, profileStyle.minHeight ?? 0)).toBeGreaterThanOrEqual(44);
+
+    const settingsBtn = screen.getByRole('button', { name: 'Settings' });
+    const settingsStyle = StyleSheet.flatten(settingsBtn.props.style);
+    expect(Math.max(settingsStyle.width ?? 0, settingsStyle.minWidth ?? 0)).toBeGreaterThanOrEqual(44);
+    expect(Math.max(settingsStyle.height ?? 0, settingsStyle.minHeight ?? 0)).toBeGreaterThanOrEqual(44);
+
+    expect(screen.getByRole('button', { name: 'New chat' })).toBeTruthy();
+
+    // Idle search bar border must use colors.outline (>= 3:1 WCAG 1.4.11).
+    const searchInput = screen.getByLabelText('Search chats');
+    const searchContainerStyle = StyleSheet.flatten(searchInput.parent!.props.style);
+    expect(searchContainerStyle.borderColor).toBe(palettes.dark.outline);
+
+    // Open Action Sheet and verify backdrop role + non-focusable (does not steal initial focus).
+    await act(async () => {
+      fireEvent.press(screen.getByRole('button', { name: 'Chat options for Alice' }));
+    });
+    const backdrop = screen.getByRole('button', { name: 'Close chat actions' });
+    expect(backdrop).toHaveProp('focusable', false);
+    expect(backdrop).toHaveProp('tabIndex', -1);
+  });
+
+  it('hides all decorative icons from AXTree and sets explicit accessibilityLabel on Action Sheet buttons', async () => {
+    renderOverview({ chats: [makeChat({ name: 'Alice', movedRecently: true })] });
+    fireEvent.changeText(screen.getByLabelText('Search chats'), 'Alice');
+
+    await act(async () => {
+      fireEvent.press(screen.getByRole('button', { name: 'Chat options for Alice' }));
+    });
+
+    const clearBtn = screen.getByRole('button', { name: 'Clear chat history' });
+    expect(clearBtn).toHaveProp('accessibilityLabel', 'Clear chat history');
+    const deleteBtn = screen.getByRole('button', { name: 'Delete chat' });
+    expect(deleteBtn).toHaveProp('accessibilityLabel', 'Delete chat');
+
+    // Every rendered Icon node (or its immediate decorative wrapper View) must carry all 4 hide props.
+    const isHidden = (node: any): boolean =>
+      node?.props?.accessible === false &&
+      node?.props?.accessibilityElementsHidden === true &&
+      node?.props?.importantForAccessibility === 'no-hide-descendants' &&
+      node?.props?.['aria-hidden'] === true;
+
+    const icons = screen.UNSAFE_getAllByType('Icon' as any);
+    // search, close-circle-outline, phone-portrait-outline, ellipsis-vertical, settings-outline, chat-plus-outline, trash-bin-outline, trash-outline = 8 icons
+    expect(icons.length).toBeGreaterThanOrEqual(8);
+    for (const icon of icons) {
+      expect(isHidden(icon) || isHidden(icon.parent)).toBe(true);
+    }
+  });
+
+  it('keeps Clear and Delete confirmation modal open and busy until async handler settles and blocks double-taps', async () => {
+    let resolveClear!: () => void;
+    let resolveDelete!: () => void;
+    const onClearChat = jest.fn(() => new Promise<void>((resolve) => { resolveClear = resolve; }));
+    const onDeleteChat = jest.fn(() => new Promise<void>((resolve) => { resolveDelete = resolve; }));
+    renderOverview({ chats: [makeChat({ name: 'Alice' })], onClearChat, onDeleteChat });
+
+    const getActionModal = () =>
+      screen.UNSAFE_getAllByType(Modal).find((m) => m.props.transparent === true)!;
+
+    // Clear confirmation: double-tap in one tick calls onClearChat once and keeps modal open & busy.
+    await act(async () => {
+      fireEvent.press(screen.getByRole('button', { name: 'Chat options for Alice' }));
+    });
+    await act(async () => {
+      fireEvent.press(screen.getByRole('button', { name: 'Clear chat history' }));
+    });
+    act(() => {
+      const clearConfirm = screen.getByRole('button', { name: 'Clear' });
+      fireEvent.press(clearConfirm);
+      fireEvent.press(clearConfirm);
+    });
+    expect(onClearChat).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/Remove all messages in your chat with Alice/)).toBeTruthy();
+    expect(screen.getByLabelText('Clear')).toHaveProp('aria-busy', true);
+    expect(screen.getByLabelText('Cancel')).toBeDisabled();
+
+    // Backdrop / Back while clear is in-flight must NOT close the modal.
+    act(() => {
+      getActionModal().props.onRequestClose();
+      fireEvent.press(screen.getByRole('button', { name: 'Close chat actions' }));
+    });
+    expect(screen.getByText(/Remove all messages in your chat with Alice/)).toBeTruthy();
+
+    await act(async () => { resolveClear(); });
+    expect(screen.queryByText(/Remove all messages in your chat with Alice/)).toBeNull();
+
+    // Delete confirmation: same double-tap and open-while-busy protection.
+    await act(async () => {
+      fireEvent.press(screen.getByRole('button', { name: 'Chat options for Alice' }));
+    });
+    await act(async () => {
+      fireEvent.press(screen.getByRole('button', { name: 'Delete chat' }));
+    });
+    act(() => {
+      const deleteConfirm = screen.getByRole('button', { name: 'Delete' });
+      fireEvent.press(deleteConfirm);
+      fireEvent.press(deleteConfirm);
+    });
+    expect(onDeleteChat).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/Delete your chat with Alice/)).toBeTruthy();
+    expect(screen.getByLabelText('Delete')).toHaveProp('aria-busy', true);
+
+    await act(async () => { resolveDelete(); });
+    expect(screen.queryByText(/Delete your chat with Alice/)).toBeNull();
+  });
+
+  it('closes AddChatView QR scanner back to manual entry first on modal onRequestClose before dismissing the modal', async () => {
+    const { onAddingChatChange } = renderOverview({ isAddingChat: true });
+    const addChatModal = screen.UNSAFE_getAllByType(Modal).find((m) => m.props.presentationStyle === 'pageSheet')!;
+
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-scan-qr'));
+    });
+    expect(screen.getByTestId('add-chat-scan-cancel')).toBeTruthy();
+
+    // First Android Back closes scanner back to manual entry without dismissing the modal.
+    act(() => {
+      addChatModal.props.onRequestClose();
+    });
+    expect(screen.queryByTestId('add-chat-scan-cancel')).toBeNull();
+    expect(screen.getByTestId('add-chat-username')).toBeTruthy();
+    expect(onAddingChatChange).not.toHaveBeenCalled();
+
+    // Second Android Back dismisses the modal.
+    act(() => {
+      addChatModal.props.onRequestClose();
+    });
+    expect(onAddingChatChange).toHaveBeenCalledTimes(1);
+    expect(onAddingChatChange).toHaveBeenCalledWith(false);
   });
 });

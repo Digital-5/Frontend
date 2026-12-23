@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import ActionButton from './ActionButton';
@@ -8,13 +8,37 @@ import { PrivacyModal } from './ScreenPrivacy';
 import type { IdentityComparison } from '../service/Messenger';
 import { palettes } from '../theme/lucidColors';
 import LucidFonts, { LucidTypeScale } from '../theme/lucidFonts';
+import { useReducedMotion } from '../theme/reducedMotion';
 import { themedStyles, useTheme } from '../theme/useTheme';
 
 const ERROR_COPY =
   'Could not complete the check. Review the current code and message status before trying again.';
+const CANCEL_HELD_ERROR_COPY = 'Could not cancel held messages. Try again.';
+const DECORATIVE_ICON_PROPS = {
+  accessible: false,
+  accessibilityElementsHidden: true,
+  importantForAccessibility: 'no-hide-descendants' as const,
+  'aria-hidden': true,
+} as const;
 
 type MutatingAction = 'match' | 'mismatch' | 'cancelHeld';
 type MismatchNotice = { cancelledCount: number } | null;
+
+function ReducedMotionLoadingIndicator({ color }: { color: string }) {
+  const reducedMotion = useReducedMotion();
+  return reducedMotion ? (
+    <Ionicons name="time-outline" size={20} color={color} {...DECORATIVE_ICON_PROPS} />
+  ) : (
+    <ActivityIndicator size="small" color={color} {...DECORATIVE_ICON_PROPS} />
+  );
+}
+
+function LoadingIndicator({ color }: { color: string }) {
+  if (!AccessibilityInfo) {
+    return <ActivityIndicator size="small" color={color} {...DECORATIVE_ICON_PROPS} />;
+  }
+  return <ReducedMotionLoadingIndicator color={color} />;
+}
 
 export type IdentityReviewProps = {
   isRequired: boolean;
@@ -56,6 +80,7 @@ export function IdentityReview({
   const insets = useSafeAreaInsets();
   const [review, setReview] = useState<IdentityComparison>();
   const [error, setError] = useState('');
+  const [cancelHeldError, setCancelHeldError] = useState('');
   const [mutatingAction, setMutatingAction] = useState<MutatingAction | null>(null);
   const [comparing, setComparing] = useState(false);
   const [internalOpen, setInternalOpen] = useState(false);
@@ -91,11 +116,20 @@ export function IdentityReview({
     mutatingRef.current = actionName;
     setMutatingAction(actionName);
     setError('');
+    if (actionName === 'cancelHeld') {
+      setCancelHeldError('');
+    }
     const session = sessionRef.current;
     try {
       await action(session);
+      if (mountedRef.current && actionName !== 'cancelHeld' && session === sessionRef.current) {
+        setCancelHeldError('');
+      }
     } catch {
-      if (mountedRef.current && session === sessionRef.current) {
+      if (!mountedRef.current) return;
+      if (actionName === 'cancelHeld') {
+        setCancelHeldError(CANCEL_HELD_ERROR_COPY);
+      } else if (session === sessionRef.current) {
         setReview(undefined);
         setError(ERROR_COPY);
       }
@@ -196,7 +230,8 @@ export function IdentityReview({
   }, []);
 
   const showBanner = isRequired || hasHeld;
-  const showInlineError = !modalVisible && error !== '';
+  const activeError = error || cancelHeldError;
+  const showInlineError = !modalVisible && activeError !== '';
   const showInline = showBanner || mismatchNotice !== null || showInlineError;
 
   if (!showInline && !modalVisible) return null;
@@ -256,8 +291,8 @@ export function IdentityReview({
                 </View>
               </View>
               {showInlineError && (
-                <Text accessibilityRole="alert" style={styles.errorText}>
-                  {error}
+                <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.errorText}>
+                  {activeError}
                 </Text>
               )}
               <View style={styles.bannerActions}>
@@ -285,14 +320,17 @@ export function IdentityReview({
 
           {!showBanner && showInlineError && (
             <View style={styles.banner}>
-              <Text accessibilityRole="alert" style={styles.errorText}>
-                {error}
+              <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.errorText}>
+                {activeError}
               </Text>
               <View style={styles.dismissRow}>
                 <ActionButton
                   label="Dismiss"
                   variant="inline"
-                  onPress={() => setError('')}
+                  onPress={() => {
+                    setError('');
+                    setCancelHeldError('');
+                  }}
                 />
               </View>
             </View>
@@ -317,12 +355,14 @@ export function IdentityReview({
               {
                 paddingTop: Math.max(24, (insets.top ?? 0) + 16),
                 paddingBottom: Math.max(24, (insets.bottom ?? 0) + 16),
+                paddingLeft: Math.max(16, (insets.left ?? 0) + 16),
+                paddingRight: Math.max(16, (insets.right ?? 0) + 16),
               },
             ]}
             keyboardShouldPersistTaps="handled"
-            showsVerticalScrollIndicator={false}
+            showsVerticalScrollIndicator={true}
           >
-            <View style={styles.modalCard}>
+            <View style={styles.modalCard} aria-label="Compare security codes">
               <View style={styles.modalHeader}>
                 <View aria-hidden style={styles.modalIconBadge}>
                   <Ionicons name="shield-checkmark-outline" size={26} color={colors.primary} />
@@ -336,9 +376,9 @@ export function IdentityReview({
                 </Text>
               </View>
 
-              {error !== '' && (
-                <Text accessibilityRole="alert" style={styles.errorText}>
-                  {error}
+              {activeError !== '' && (
+                <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.errorText}>
+                  {activeError}
                 </Text>
               )}
 
@@ -394,7 +434,7 @@ export function IdentityReview({
                 </>
               ) : comparing || (error === '' && mutatingAction !== null) ? (
                 <View style={styles.loadingBlock}>
-                  <ActivityIndicator size="small" color={colors.primary} />
+                  <LoadingIndicator color={colors.primary} />
                   <Text style={styles.loadingText}>Loading security codes…</Text>
                   <ActionButton
                     label="Not now"

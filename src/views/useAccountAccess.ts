@@ -18,8 +18,9 @@ const unavailable = (error: unknown) => error instanceof ApiError &&
 const denied = (error: unknown) => error instanceof ApiError && (error.status === 401 || error.status === 403);
 
 type InviteResponseError = { message: string; valueBound?: true };
+type InviteErrorMode = 'signup' | 'claim';
 
-function invitationError(error: unknown): InviteResponseError {
+function invitationError(error: unknown, mode: InviteErrorMode = 'signup'): InviteResponseError {
   if (error instanceof ApiError) {
     if (error.status === 429) return { message: 'Too many attempts. Wait a moment and try again.' };
     if (error.code === 'INVITE_INVALID') {
@@ -29,7 +30,14 @@ function invitationError(error: unknown): InviteResponseError {
       return { message: 'This signup could not be confirmed. Start a new attempt.' };
     }
     if (error.status === 409) return { message: 'That username is taken. Choose another one.', valueBound: true };
-    if (error.status === 400) return { message: 'Check your username and invite code and try again.', valueBound: true };
+    if (error.status === 400) {
+      return {
+        message: mode === 'claim'
+          ? 'Check your invite code and try again.'
+          : 'Check your username and invite code and try again.',
+        valueBound: true,
+      };
+    }
   }
   if (error instanceof Messenger.SignupServerChanged) {
     return { message: 'Restore the original server in Settings to finish signup.' };
@@ -37,7 +45,14 @@ function invitationError(error: unknown): InviteResponseError {
   return { message: 'Could not confirm account access. Check your connection and try again.' };
 }
 
-export function useInviteResponseError() {
+function accessCheckError(error: unknown): string {
+  if (error instanceof ApiError && error.status === 429) {
+    return 'Too many attempts. Wait a moment and try again.';
+  }
+  return 'Could not confirm account access. Check your connection and try again.';
+}
+
+export function useInviteResponseError(mode: InviteErrorMode = 'signup') {
   const [error, setError] = useState<InviteResponseError>();
   const editRevision = useRef(0);
   const clearValueBound = useCallback(() => {
@@ -52,28 +67,32 @@ export function useInviteResponseError() {
     const revision = editRevision.current;
     setError(undefined);
     return (error: unknown) => {
-      const response = invitationError(error);
+      const response = invitationError(error, mode);
       // An edit can arrive while the request is in flight. Only invalidate
       // feedback about the old inputs, not the request or its global errors.
       if (!response.valueBound || editRevision.current === revision) setError(response);
     };
-  }, []);
+  }, [mode]);
   return { message: error?.message, begin, onEdit: clearValueBound, clearValueBound, clear };
 }
 
 export function useAccountAccess(userId: string | undefined, onError: (operation: string, error: unknown) => void) {
   const [decision, setDecision] = useState<Decision>();
+  const decisionRef = useRef<Decision | undefined>(undefined);
+  decisionRef.current = decision;
   const [isChecking, setIsChecking] = useState(false);
+  const [checkError, setCheckError] = useState<string>();
   const {
-    message: claimError,
+    message: claimFeedbackError,
     begin: beginClaimFeedback,
     onEdit: onClaimEdit,
     clearValueBound: onClaimFormUnmount,
     clear: clearClaimFeedback,
-  } = useInviteResponseError();
+  } = useInviteResponseError('claim');
   const latest = useRef<symbol | null>(null);
   const pollNow = useRef<(() => void) | null>(null);
   const checking = useRef(false);
+  const claimingRef = useRef(false);
 
   const setCheckingState = useCallback((active: boolean) => {
     checking.current = active;
@@ -99,6 +118,15 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
     if (!userId) return;
     setRelayAccess(false);
     setDecision(previous => {
+      if (previous?.userId === userId && previous.access?.canClaimInvite && failure !== 'denied') {
+        if (!offline && !failure && previous.access.canUseApp) {
+          return {
+            userId,
+            access: { ...previous.access, canUseApp: false, canInvite: false, mode: 'ENFORCED' },
+          };
+        }
+        return previous;
+      }
       if (offline && previous?.userId === userId) {
         if (!previous.local && !previous.access?.canUseApp) {
           if (previous.access || previous.failure || !failure) return previous;
@@ -112,20 +140,24 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
 
   const check = useCallback(async (reset: boolean, code?: string) => {
     if (!userId) return;
+    const isClaim = code !== undefined;
     const request = Symbol();
     latest.current = request;
+    claimingRef.current = isClaim;
     setCheckingState(true);
+    if (reset || isClaim) setCheckError(undefined);
     if (reset) {
       setRelayAccess(false);
       setDecision(previous => previous?.userId === userId
         && (previous.local || (previous.access?.canUseApp && !previous.access.canClaimInvite))
         ? { userId, access: null, local: 'connecting' } : previous);
     }
-    const reportClaimError = code !== undefined ? beginClaimFeedback() : undefined;
+    const reportClaimError = isClaim ? beginClaimFeedback() : undefined;
     try {
-      const access = code === undefined ? await Messenger.refreshAccess() : await Messenger.claimInvite(code);
+      const access = !isClaim ? await Messenger.refreshAccess() : await Messenger.claimInvite(code);
       if (latest.current !== request) return;
-      if (code === undefined && !access.canClaimInvite) clearClaimFeedback();
+      setCheckError(undefined);
+      if (!isClaim && !access.canClaimInvite) clearClaimFeedback();
       setRelayAccess(access.canUseApp);
       setDecision({ userId, access });
       rememberRestriction(userId, !access.canUseApp);
@@ -133,19 +165,27 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
     } catch (error) {
       if (latest.current !== request) return;
       if (denied(error)) {
+        setCheckError(undefined);
         rememberRestriction(userId, true);
         pause(false, 'denied');
-      } else if (code !== undefined) {
+      } else if (isClaim) {
         reportClaimError?.(error);
       } else {
         pause(unavailable(error), 'unreachable');
+        if (reset && decisionRef.current?.userId === userId && decisionRef.current.access?.canClaimInvite) {
+          setCheckError(accessCheckError(error));
+        }
       }
     } finally {
-      if (latest.current === request) setCheckingState(false);
+      if (latest.current === request) {
+        claimingRef.current = false;
+        setCheckingState(false);
+      }
     }
   }, [beginClaimFeedback, clearClaimFeedback, pause, rememberRestriction, setCheckingState, userId]);
 
   useEffect(() => {
+    setCheckError(undefined);
     clearClaimFeedback();
   }, [clearClaimFeedback, userId]);
 
@@ -153,6 +193,8 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
     if (!userId) return;
     if (error instanceof ApiError && error.status === 401) {
       latest.current = null;
+      claimingRef.current = false;
+      setCheckError(undefined);
       setCheckingState(false);
       rememberRestriction(userId, true);
       pause(false, 'denied');
@@ -171,7 +213,7 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
     const stop = onAccountInactive(() => {
       rememberRestriction(userId, true);
       pause(false);
-      void check(true);
+      if (!claimingRef.current) void check(true);
     });
     const appState = AppState.addEventListener('change', state => {
       if (state === 'active' && !checking.current) {
@@ -180,6 +222,7 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
     });
     return () => {
       latest.current = null;
+      claimingRef.current = false;
       checking.current = false;
       setRelayAccess(false);
       stop();
@@ -201,7 +244,7 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
     local: current?.local,
     accessFailure: current?.failure,
     isChecking,
-    checking, pollNow, claimError, onClaimEdit, onClaimFormUnmount, restore, onRelayError,
+    checking, pollNow, claimError: checkError ?? claimFeedbackError, onClaimEdit, onClaimFormUnmount, restore, onRelayError,
     refresh: async () => { await check(true); },
     claim: async (code: string) => { await check(false, code); },
   };

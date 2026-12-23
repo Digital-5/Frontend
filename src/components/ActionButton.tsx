@@ -4,6 +4,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { palettes } from '../theme/lucidColors';
 import LucidFonts, { LucidTypeScale } from '../theme/lucidFonts';
 import type { IconName } from '../theme/icons';
+import { useReducedMotion } from '../theme/reducedMotion';
 import { useTheme } from '../theme/useTheme';
 import Icon from './Icon';
 
@@ -51,14 +52,20 @@ export function NavigationCard({ label, description, icon, onPress, disabled = f
         { backgroundColor: pressed ? colors.surfaceContainerHigh : hovered ? colors.surfaceContainer : colors.surfaceContainerLow },
       ]}
     >
-      <View aria-hidden style={!compact && [styles.badge, { backgroundColor: colors.surfaceContainerHighest }]}>
+      <View
+        accessible={false}
+        accessibilityElementsHidden
+        importantForAccessibility="no-hide-descendants"
+        aria-hidden
+        style={!compact && [styles.badge, { backgroundColor: colors.surfaceContainerHighest }]}
+      >
         <Icon name={icon} size={22} color={disabled ? colors.onSurfaceVariant : colors.primary} />
       </View>
       <View style={styles.cardText}>
         <Text style={[styles.cardLabel, { color: disabled ? colors.onSurfaceVariant : colors.onSurface }]}>{label}</Text>
         <Text style={[LucidTypeScale.bodyMd, { color: colors.onSurfaceVariant }]}>{description}</Text>
       </View>
-      <View aria-hidden>
+      <View accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" aria-hidden>
         <Icon name="chevron-right" size={16} color={colors.onSurfaceVariant} />
       </View>
     </Pressable>
@@ -92,25 +99,38 @@ function useDelayedProgress(busy: boolean) {
   return busy && elapsed;
 }
 
-function Progress({ color, visible }: { color: string; visible: boolean }) {
-  // Until the preference resolves, show progress without motion.
-  const [reduceMotion, setReduceMotion] = useState(!!AccessibilityInfo);
-  useEffect(() => {
-    let active = true;
-    let changed = false;
-    const subscription = AccessibilityInfo?.addEventListener('reduceMotionChanged', value => {
-      changed = true;
-      setReduceMotion(value);
-    });
-    void AccessibilityInfo?.isReduceMotionEnabled().then(value => {
-      if (active && !changed) setReduceMotion(value);
-    }, () => { /* Keep the static indicator if the preference is unavailable. */ });
-    return () => { active = false; subscription?.remove(); };
-  }, []);
+function ReducedMotionProgress({ color, visible }: { color: string; visible: boolean }) {
+  const reduceMotion = useReducedMotion();
   if (!visible) return null;
   return (
-    <View aria-hidden pointerEvents="none" style={styles.progress}>
+    <View
+      accessible={false}
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      aria-hidden
+      pointerEvents="none"
+      style={styles.progress}
+    >
       {reduceMotion ? <Icon name="clock" size={PROGRESS_SIZE - 2} color={color} /> : <ActivityIndicator color={color} size={PROGRESS_SIZE} />}
+    </View>
+  );
+}
+
+function Progress({ color, visible }: { color: string; visible: boolean }) {
+  if (AccessibilityInfo) {
+    return <ReducedMotionProgress color={color} visible={visible} />;
+  }
+  if (!visible) return null;
+  return (
+    <View
+      accessible={false}
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      aria-hidden
+      pointerEvents="none"
+      style={styles.progress}
+    >
+      <ActivityIndicator color={color} size={PROGRESS_SIZE} />
     </View>
   );
 }
@@ -155,7 +175,11 @@ export default function ActionButton({
   };
   const content = (
     <>
-      {icon && <Icon name={icon} size={18} color={color} />}
+      {icon && (
+        <View accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" aria-hidden>
+          <Icon name={icon} size={18} color={color} />
+        </View>
+      )}
       <Text style={[styles.label, { color }]}>{displayLabel}</Text>
       {busy && <Progress color={color} visible={showProgress} />}
     </>
@@ -165,7 +189,8 @@ export default function ActionButton({
       <Pressable
         {...buttonProps}
         style={({ pressed, hovered, focused }: PressState) => [
-          styles.inline, !icon && styles.textOnly,
+          styles.inline,
+          showProgress && styles.inlineProgress,
           !isDisabled && (pressed || hovered) && { backgroundColor: pressed ? colors.surfaceBright : colors.surfaceContainer },
           !isDisabled && focused && [styles.focused, { outlineColor: colors.primary }],
         ]}
@@ -186,8 +211,11 @@ export default function ActionButton({
           {content}
         </LinearGradient>
       ) : (
-        <View style={[styles.button, (variant === 'primary' || variant === 'secondary') &&
-          { backgroundColor: colors.surfaceContainerHigh }]}>
+        <View style={[
+          styles.button,
+          (variant === 'primary' || variant === 'secondary') && { backgroundColor: colors.surfaceContainerHigh },
+          variant === 'danger' && [styles.danger, { borderColor: showDisabled ? colors.outlineVariant : colors.error }],
+        ]}>
           {content}
         </View>
       )}
@@ -200,18 +228,19 @@ const styles = StyleSheet.create({
   action: { flexGrow: 1, flexShrink: 1 },
   button: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8,
-    minHeight: 48, paddingVertical: 14, paddingStart: 16, paddingEnd: 30, borderRadius: 14,
+    minHeight: 48, paddingVertical: 14, paddingHorizontal: 30, borderRadius: 14,
   },
+  danger: { borderWidth: 1 },
   progress: {
     position: 'absolute', end: 6, top: 0, bottom: 0,
     width: PROGRESS_SIZE, alignItems: 'center', justifyContent: 'center',
   },
   inline: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
-    minHeight: 48, minWidth: 48, flexShrink: 1, paddingStart: 12, paddingEnd: 30,
+    minHeight: 48, minWidth: 48, flexShrink: 1, paddingHorizontal: 12,
     borderTopEndRadius: 13, borderBottomEndRadius: 13,
   },
-  textOnly: { paddingStart: 4 },
+  inlineProgress: { paddingEnd: 30 },
   focused: { outlineStyle: 'solid', outlineWidth: 2, outlineOffset: -3 },
   label: { flexShrink: 1, fontFamily: LucidFonts.interSemiBold, fontSize: 15, lineHeight: 20, textAlign: 'center' },
   card: { flexDirection: 'row', alignItems: 'center', padding: 16, borderRadius: 16, gap: 12 },

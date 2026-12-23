@@ -17,14 +17,14 @@ function startObserving() {
   if (subscription) return;
   if (!initialized) {
     initialized = true;
-    void AccessibilityInfo.isReduceMotionEnabled?.()
-      .then((enabled) => {
+    void AccessibilityInfo?.isReduceMotionEnabled?.()
+      ?.then((enabled) => {
         if (listeners.size > 0) notify(Boolean(enabled));
         else cachedReducedMotion = Boolean(enabled);
       })
-      .catch(() => {});
+      ?.catch(() => {});
   }
-  const sub = AccessibilityInfo.addEventListener?.('reduceMotionChanged', notify);
+  const sub = AccessibilityInfo?.addEventListener?.('reduceMotionChanged', notify);
   subscription = sub ?? null;
 }
 
@@ -44,12 +44,12 @@ export function useReducedMotion(): boolean {
     };
     listeners.add(onChange);
     startObserving();
-    void AccessibilityInfo.isReduceMotionEnabled?.()
-      .then((enabled) => {
+    void AccessibilityInfo?.isReduceMotionEnabled?.()
+      ?.then((enabled) => {
         cachedReducedMotion = Boolean(enabled);
         if (active) setReducedMotion(Boolean(enabled));
       })
-      .catch(() => {});
+      ?.catch(() => {});
     return () => {
       active = false;
       listeners.delete(onChange);

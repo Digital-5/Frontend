@@ -27,7 +27,7 @@ export function onAccountInactive(listener: () => void) {
   return () => { inactiveListeners.delete(listener); };
 }
 
-// Stop already queued work too. Access checks, claims and the old phone's status poll stay available.
+// Stop already queued work too. Access checks, claims, transfer cancellation and the old phone's status poll stay available.
 export function setRelayAccess(allowed: boolean) {
   relayPaused = !allowed;
 }
@@ -68,7 +68,9 @@ function httpError(status: number, text: string, sensitive = false) {
 }
 
 async function request<T>(method: string, path: string, token: string | null, body?: unknown, expectedStatus?: number, extraHeaders?: Record<string, string>): Promise<T> {
-  if (token && path !== '/account/status') requireRelayAccess();
+  const bypassRelayGate = (method === 'GET' && path === '/account/status')
+    || (method === 'DELETE' && path === '/account/transfer');
+  if (token && !bypassRelayGate) requireRelayAccess();
   const { response, text } = await transport(method, path, token, body, getApiUrl(), extraHeaders);
   if (!response.ok) throw httpError(response.status, text);
   if (expectedStatus !== undefined && response.status !== expectedStatus) throw new Error('Unexpected relay response.');

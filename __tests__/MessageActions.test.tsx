@@ -5,7 +5,12 @@ import ChatView from '../src/views/ChatView';
 import ChatOverview, { type Chat } from '../src/views/ChatOverview';
 import { ScreenPrivacy } from '../src/components/ScreenPrivacy';
 import type { ChatMessage } from '../src/service/Messenger';
+import { palettes } from '../src/theme/lucidColors';
+import { ThemeContext } from '../src/theme/useTheme';
 import { chatProps } from '../test/chatProps';
+
+const mockInputFocus = jest.fn();
+let mockSafeAreaInsets = { top: 0, bottom: 0 };
 
 // This project runs Jest in Node: replace native host views, while rendering Modal children when visible.
 jest.mock('react-native', () => {
@@ -14,10 +19,13 @@ jest.mock('react-native', () => {
     View: 'View',
     Text: 'Text',
     Image: 'Image',
-    TextInput: 'TextInput',
+    TextInput: React.forwardRef((props: any, ref: any) => {
+      React.useImperativeHandle(ref, () => ({ focus: mockInputFocus }));
+      return React.createElement('TextInput', props);
+    }),
     ActivityIndicator: 'ActivityIndicator',
     KeyboardAvoidingView: 'View',
-    ScrollView: 'View',
+    ScrollView: 'ScrollView',
     Modal: ({ visible, children, ...rest }: any) =>
       React.createElement('Modal', { visible, ...rest }, visible ? children : null),
     TouchableOpacity: 'TouchableOpacity',
@@ -72,7 +80,7 @@ jest.mock('expo-blur', () => ({ BlurView: 'View' }));
 jest.mock('react-native-svg', () => ({ __esModule: true, default: 'Svg', Path: 'Path' }));
 jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
-jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0 }) }));
+jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => mockSafeAreaInsets }));
 jest.mock('../src/components', () => ({
   Icon: 'Icon',
   IdentityChangedNotice: () => null,
@@ -154,6 +162,7 @@ function renderChat(messages: ChatMessage[], overrides: Partial<Parameters<typeo
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockSafeAreaInsets = { top: 0, bottom: 0 };
   Platform.OS = 'android';
 });
 
@@ -305,10 +314,13 @@ describe('ChatView message actions', () => {
     expect(screen.queryByLabelText('Close photo')).toBeNull();
   });
 
-  it('opens message options via accessibilityActions on the text bubble Pressable', async () => {
+  it('opens message options and starts reply via accessibilityActions on the text bubble Pressable', async () => {
     renderChat([textMsg({ id: 'm-a11y', text: 'Accessible text' })]);
     const bubble = screen.getByTestId('message-row-m-a11y').findByType('Pressable' as any);
-    expect(bubble.props.accessibilityActions).toEqual([{ name: 'options', label: 'Message options' }]);
+    expect(bubble.props.accessibilityActions).toEqual([
+      { name: 'options', label: 'Message options' },
+      { name: 'reply', label: 'Reply' },
+    ]);
 
     await act(async () => {
       fireEvent(bubble, 'accessibilityAction', { nativeEvent: { actionName: 'options' } });
@@ -316,6 +328,26 @@ describe('ChatView message actions', () => {
     expect(screen.getByText('Copy text')).toBeTruthy();
     expect(screen.getByText('Reply')).toBeTruthy();
     expect(screen.getByText('Delete locally')).toBeTruthy();
+
+    await tap(screen.getByText('Cancel'));
+    await act(async () => {
+      fireEvent(bubble, 'accessibilityAction', { nativeEvent: { actionName: 'reply' } });
+    });
+    expect(screen.getByText('Replying to Alice')).toBeTruthy();
+  });
+
+  it('omits and ignores the reply accessibilityAction while a heldDraft is active', async () => {
+    renderChat([
+      textMsg({ id: 'm-a11y-held', text: 'Regular text' }),
+      textMsg({ id: 'm-held', text: 'Held text', isSent: true, held: true }),
+    ]);
+    const bubble = screen.getByTestId('message-row-m-a11y-held').findByType('Pressable' as any);
+    expect(bubble.props.accessibilityActions).toEqual([{ name: 'options', label: 'Message options' }]);
+
+    await act(async () => {
+      fireEvent(bubble, 'accessibilityAction', { nativeEvent: { actionName: 'reply' } });
+    });
+    expect(screen.queryByText('Replying to Alice')).toBeNull();
   });
 
   it('shows pending clock feedback and blocks double-tap while retrying a failed text, then alerts on rejection', async () => {
@@ -643,6 +675,200 @@ describe('ChatView message actions', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it('uses minHeight/flex-safe replyPreviewBar, announces preview politely, labels composer Message, and focuses composer on reply', async () => {
+    renderChat([textMsg({ id: 'm-focus', text: 'Focus target' })]);
+
+    const composer = screen.getByLabelText('Message');
+    expect(composer).toBeTruthy();
+    expect(StyleSheet.flatten(composer.props.style).borderColor).toBe(palettes.dark.outline);
+
+    await longPress(screen.getByText('Focus target'));
+    await tap(screen.getByText('Reply'));
+
+    expect(mockInputFocus).toHaveBeenCalledTimes(1);
+    const authorText = screen.getByText('Replying to Alice');
+    expect(authorText.props.accessibilityLiveRegion).toBe('polite');
+
+    const previewContent = authorText.parent!;
+    const contentStyle = StyleSheet.flatten(previewContent.props.style);
+    expect(contentStyle.minWidth).toBe(0);
+    expect(contentStyle.marginEnd).toBe(8);
+
+    const previewBar = previewContent.parent!;
+    const barStyle = StyleSheet.flatten(previewBar.props.style);
+    expect(barStyle.height).toBeUndefined();
+    expect(barStyle.minHeight).toBe(44);
+    expect(barStyle.paddingVertical).toBe(6);
+
+    const closeBtn = screen.getByRole('button', { name: 'Cancel reply' });
+    const closeStyle = StyleSheet.flatten(closeBtn.props.style);
+    expect(closeStyle.minWidth).toBe(44);
+    expect(closeStyle.minHeight).toBe(44);
+    expect(closeStyle.flexShrink).toBe(0);
+  });
+
+  it('uses onSurfaceVariant for disabled Send icon in both dark and light modes and outline border on composer', () => {
+    const { rerender } = render(
+      <ThemeContext.Provider value="dark">
+        <ChatView {...chatProps} chatPartnerName="Alice" messages={[]} peer="peer-1" />
+      </ThemeContext.Provider>,
+    );
+    const darkSendIcon = screen.UNSAFE_getByProps({ name: 'send' });
+    expect(darkSendIcon.props.color).toBe(palettes.dark.onSurfaceVariant);
+    expect(StyleSheet.flatten(screen.getByLabelText('Message').props.style).borderColor).toBe(palettes.dark.outline);
+
+    fireEvent.changeText(screen.getByLabelText('Message'), 'Ready');
+    expect(screen.UNSAFE_getByProps({ name: 'send' }).props.color).toBe(palettes.dark.onAction);
+
+    rerender(
+      <ThemeContext.Provider value="light">
+        <ChatView {...chatProps} chatPartnerName="Alice" messages={[]} peer="peer-1" />
+      </ThemeContext.Provider>,
+    );
+    fireEvent.changeText(screen.getByLabelText('Message'), '');
+    expect(screen.UNSAFE_getByProps({ name: 'send' }).props.color).toBe(palettes.light.onSurfaceVariant);
+    expect(StyleSheet.flatten(screen.getByLabelText('Message').props.style).borderColor).toBe(palettes.light.outline);
+  });
+
+  it('hardens Message Actions sheet with hidden icons, explicit labels, non-bouncing ScrollView, non-focusable backdrop, and optional Delete locally', async () => {
+    renderChat([textMsg({ id: 'm-sheet', text: 'Sheet msg' })]);
+    await longPress(screen.getByText('Sheet msg'));
+
+    const backdrop = screen.getByRole('button', { name: 'Close actions' });
+    expect(backdrop.props.tabIndex).toBe(-1);
+    expect(backdrop.props.focusable).toBe(false);
+
+    const copyBtn = screen.getByRole('button', { name: 'Copy text' });
+    const replyBtn = screen.getByRole('button', { name: 'Reply' });
+    const deleteBtn = screen.getByRole('button', { name: 'Delete locally' });
+    const cancelBtn = screen.getByRole('button', { name: 'Cancel' });
+    expect(copyBtn.props.accessibilityLabel).toBe('Copy text');
+    expect(replyBtn.props.accessibilityLabel).toBe('Reply');
+    expect(deleteBtn.props.accessibilityLabel).toBe('Delete locally');
+    expect(cancelBtn.props.accessibilityLabel).toBe('Cancel');
+    expect(StyleSheet.flatten(copyBtn.props.style).paddingVertical).toBe(12);
+
+    const scrollView = copyBtn.parent!;
+    expect(scrollView.type).toBe('ScrollView');
+    expect(scrollView.props.bounces).toBe(false);
+
+    for (const iconName of ['copy-outline', 'arrow-undo-outline', 'trash-outline']) {
+      const icon = scrollView.findByProps({ name: iconName });
+      expect(icon.props.accessible).toBe(false);
+      expect(icon.props.accessibilityElementsHidden).toBe(true);
+      expect(icon.props.importantForAccessibility).toBe('no-hide-descendants');
+      expect(icon.props['aria-hidden']).toBe(true);
+    }
+
+    // Without onDeleteMessage, Delete locally is not rendered
+    render(
+      <ChatView
+        {...chatProps}
+        chatPartnerName="Alice"
+        messages={[textMsg({ id: 'm-nodel', text: 'No delete msg' })]}
+        peer="peer-1"
+      />,
+    );
+    await longPress(screen.getByText('No delete msg'));
+    expect(screen.getByRole('button', { name: 'Copy text' })).toBeTruthy();
+    expect(screen.queryByText('Delete locally')).toBeNull();
+  });
+
+  it('hides decorative Ionicons across ChatView controls and sets aria-busy on retrying text bubbles', async () => {
+    let resolveRetry!: () => void;
+    const onRetry = jest.fn(() => new Promise<void>((resolve) => { resolveRetry = resolve; }));
+    renderChat(
+      [textMsg({ id: 'm-dec', text: 'Retry icon check', isSent: true, failed: true })],
+      { onRetry, onReadProtection: async () => false, onReadGrant: async () => false },
+    );
+
+    const bubble = () => screen.getByTestId('message-row-m-dec').findByType('Pressable' as any);
+    expect(bubble().props['aria-busy']).toBe(false);
+    fireEvent.press(bubble());
+    expect(bubble().props['aria-busy']).toBe(true);
+    await act(async () => { resolveRetry(); });
+    expect(bubble().props['aria-busy']).toBe(false);
+
+    // Open reply preview to render replyPreviewClose icon
+    await longPress(screen.getByText(/Retry icon check/));
+    await tap(screen.getByText('Reply'));
+
+    for (const iconName of ['ellipsis-vertical', 'send', 'close']) {
+      const icon = screen.UNSAFE_getByProps({ name: iconName });
+      expect(icon.props.accessible).toBe(false);
+      expect(icon.props.accessibilityElementsHidden).toBe(true);
+      expect(icon.props.importantForAccessibility).toBe('no-hide-descendants');
+      expect(icon.props['aria-hidden']).toBe(true);
+    }
+
+    // Open profile modal to verify edit-name pencil icon is hidden
+    await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+    const pencil = screen.UNSAFE_getByProps({ name: 'pencil-outline' });
+    expect(pencil.props.accessible).toBe(false);
+    expect(pencil.props.accessibilityElementsHidden).toBe(true);
+    expect(pencil.props.importantForAccessibility).toBe('no-hide-descendants');
+    expect(pencil.props['aria-hidden']).toBe(true);
+  });
+
+  it('hardens Profile rename modal with savingRef double-submit guard, error clear on edit, safe-area insets, header role, and busy states', async () => {
+    mockSafeAreaInsets = { top: 28, bottom: 34 };
+    let rejectFirst!: (err: Error) => void;
+    let resolveSecond!: () => void;
+    const onRename = jest.fn()
+      .mockImplementationOnce(() => new Promise<void>((_resolve, reject) => { rejectFirst = reject; }))
+      .mockImplementationOnce(() => new Promise<void>((resolve) => { resolveSecond = resolve; }));
+
+    renderChat([textMsg()], {
+      onRename,
+      onReadProtection: async () => false,
+      onReadGrant: async () => false,
+    });
+
+    await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+    // Verify safe-area inset padding on profile modal ScrollView
+    const profileModal = screen.UNSAFE_getAllByType('Modal' as any).find((m) => m.props.visible)!;
+    const modalScroll = profileModal.findByType('ScrollView' as any);
+    const scrollContentStyle = StyleSheet.flatten(modalScroll.props.contentContainerStyle);
+    expect(scrollContentStyle.paddingTop).toBeGreaterThanOrEqual(28 + 16);
+    expect(scrollContentStyle.paddingBottom).toBeGreaterThanOrEqual(34 + 16);
+
+    await tap(screen.getByLabelText('Edit display name'));
+    // Rename heading exposes accessibilityRole="header"
+    expect(screen.getByRole('header', { name: 'Edit display name' })).toBeTruthy();
+
+    const input = screen.getByLabelText('Contact name');
+    fireEvent.changeText(input, 'Alicia');
+
+    const saveBtn = () => screen.getByRole('button', { name: 'Save' });
+    const cancelBtn = () => screen.getByRole('button', { name: 'Cancel' });
+    expect(saveBtn().props.accessibilityState).toEqual({ disabled: false, busy: false });
+    expect(cancelBtn().props.accessibilityState).toEqual({ disabled: false, busy: false });
+
+    // Two synchronous presses in the same tick must invoke onRename only once (savingRef guard)
+    act(() => {
+      fireEvent.press(saveBtn());
+      fireEvent.press(saveBtn());
+    });
+    expect(onRename).toHaveBeenCalledTimes(1);
+    expect(saveBtn().props.accessibilityState).toEqual({ disabled: true, busy: true });
+    expect(cancelBtn().props.accessibilityState).toEqual({ disabled: true, busy: true });
+    expect(saveBtn().props['aria-busy']).toBe(true);
+    expect(cancelBtn().props['aria-busy']).toBe(true);
+
+    // Reject -> shows alert error, editing input immediately clears renameError
+    await act(async () => { rejectFirst(new Error('Name failed')); });
+    expect(screen.getByRole('alert')).toHaveTextContent('Name failed');
+
+    fireEvent.changeText(screen.getByLabelText('Contact name'), 'Alicia B');
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // Second save resolves -> returns to profile view
+    fireEvent.press(saveBtn());
+    expect(onRename).toHaveBeenCalledTimes(2);
+    await act(async () => { resolveSecond(); });
+    expect(screen.getByText('Safety number')).toBeTruthy();
   });
 });
 

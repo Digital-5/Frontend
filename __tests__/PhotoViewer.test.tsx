@@ -1,8 +1,10 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
-import { Alert, Platform } from 'react-native';
+import { Alert, Platform, StyleSheet } from 'react-native';
 import { PhotoBubble } from '../src/components/PhotoBubble';
 import { PhotoViewerModal } from '../src/components/PhotoViewerModal';
 import type { ChatMessage } from '../src/service/Messenger';
+import { palettes } from '../src/theme/lucidColors';
+import { formatMessageTime } from '../src/views/messageMeta';
 import {
   PhotoExportError,
   PhotoPermissionError,
@@ -24,7 +26,14 @@ jest.mock('react-native', () => {
       lastModalProps = props;
       return props.visible ? React.createElement(React.Fragment, {}, props.children) : null;
     },
-    StyleSheet: { create: (s: unknown) => s, flatten: (s: unknown) => s },
+    StyleSheet: {
+      create: (s: unknown) => s,
+      flatten: (s: unknown) =>
+        [s]
+          .flat(Infinity)
+          .filter(Boolean)
+          .reduce((acc: Record<string, unknown>, item) => ({ ...acc, ...(item as object) }), {}),
+    },
     Platform: { OS: 'ios' },
     Alert: { alert: jest.fn() },
     useWindowDimensions: () => ({ width: 390, height: 844 }),
@@ -162,6 +171,132 @@ describe('PhotoBubble tap handling', () => {
     expect(placeholder.parent?.props.disabled).toBe(true);
     expect(screen.queryByHintText('Double tap to view photo')).toBeNull();
     expect(screen.queryByHintText('Double tap to retry sending')).toBeNull();
+  });
+
+  test('failed-photo retry immediately displays pending fill, time-outline, busy/disabled button state, and sending label', async () => {
+    let rejectRetry!: (err: Error) => void;
+    const onLoad = jest.fn().mockResolvedValue(SAMPLE_BASE64);
+    const onRetry = jest.fn(() => new Promise<void>((_resolve, reject) => { rejectRetry = reject; }));
+    const time = formatMessageTime(SAMPLE_TIMESTAMP);
+
+    render(
+      <PhotoBubble
+        message={makePhotoMessage('failed', true)}
+        peer="peer-1"
+        onLoad={onLoad}
+        onRetry={onRetry}
+      />,
+    );
+
+    const pressable = await screen.findByHintText('Double tap to retry sending');
+    expect(screen.UNSAFE_queryAllByProps({ name: 'alert-circle' })).toHaveLength(1);
+    expect(screen.UNSAFE_queryAllByProps({ name: 'time-outline' })).toHaveLength(0);
+
+    fireEvent.press(pressable);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    const retryingBubble = screen.getByLabelText(`Sent photo, ${time}, sending`);
+    expect(StyleSheet.flatten(retryingBubble.props.style).backgroundColor).toBe(palettes.dark.pendingSentBubble);
+    expect(screen.UNSAFE_queryAllByProps({ name: 'time-outline' })).toHaveLength(1);
+    expect(screen.UNSAFE_queryAllByProps({ name: 'alert-circle' })).toHaveLength(0);
+    expect(retryingBubble.props.disabled).toBe(true);
+    expect(retryingBubble.props.accessibilityRole).toBe('button');
+    expect(retryingBubble.props.accessibilityState).toEqual({ busy: true, disabled: true });
+    expect(retryingBubble.props['aria-busy']).toBe(true);
+
+    // Double tap while in flight is ignored
+    fireEvent.press(retryingBubble);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      rejectRetry(new Error('network failure'));
+    });
+
+    expect(Alert.alert).toHaveBeenCalledWith(
+      'Photo',
+      'Could not retry this photo. Try again or choose another photo.',
+    );
+    expect(screen.UNSAFE_queryAllByProps({ name: 'alert-circle' })).toHaveLength(1);
+    expect(screen.UNSAFE_queryAllByProps({ name: 'time-outline' })).toHaveLength(0);
+    const restored = screen.getByLabelText(`Sent photo, ${time}, failed`);
+    expect(restored.props.disabled).toBe(false);
+    expect(restored.props['aria-busy']).toBe(false);
+  });
+
+  test('does not flash Photo unavailable in a live region while onLoad is pending, then announces once missing', async () => {
+    let resolveLoad!: (data: string | null) => void;
+    const onLoad = jest.fn(() => new Promise<string | null>((resolve) => { resolveLoad = resolve; }));
+
+    render(
+      <PhotoBubble
+        message={makePhotoMessage('delivered', false)}
+        peer="peer-1"
+        onLoad={onLoad}
+        onRetry={jest.fn()}
+      />,
+    );
+
+    // Pending load must NOT flash "Photo unavailable" or announce in a live region
+    expect(screen.queryByText('Photo unavailable')).toBeNull();
+    const loadingText = screen.getByText('Photo');
+    expect(loadingText.props.accessibilityLiveRegion).not.toBe('polite');
+
+    await act(async () => { resolveLoad(null); });
+    const missingText = screen.getByText('Photo unavailable');
+    expect(missingText.props.accessibilityLiveRegion).toBe('polite');
+  });
+
+  test('avoids invalid aria-disabled on role-less web containers when photo is non-interactive', async () => {
+    Platform.OS = 'web';
+    const onLoad = jest.fn().mockResolvedValue(null);
+
+    render(
+      <PhotoBubble
+        message={makePhotoMessage('delivered', false)}
+        peer="peer-1"
+        onLoad={onLoad}
+        onRetry={jest.fn()}
+      />,
+    );
+
+    const placeholder = await screen.findByText('Photo unavailable');
+    const container = placeholder.parent!;
+    expect(container.type).toBe('View');
+    expect(container.props.disabled).toBeUndefined();
+    expect(container.props['aria-disabled']).toBeUndefined();
+    expect(container.props.accessibilityRole).toBeUndefined();
+  });
+
+  test('exposes Message options accessibilityAction when onLongPress is provided and omits it otherwise', async () => {
+    const onLongPress = jest.fn();
+    const onLoad = jest.fn().mockResolvedValue(SAMPLE_BASE64);
+
+    const { rerender } = render(
+      <PhotoBubble
+        message={makePhotoMessage('delivered', true)}
+        peer="peer-1"
+        onLoad={onLoad}
+        onRetry={jest.fn()}
+        onLongPress={onLongPress}
+      />,
+    );
+
+    await screen.findByLabelText('Sent photo');
+    const bubbleWithOptions = screen.getByLabelText(/^Sent photo, /);
+    expect(bubbleWithOptions.props.accessibilityActions).toEqual([{ name: 'options', label: 'Message options' }]);
+
+    fireEvent(bubbleWithOptions, 'accessibilityAction', { nativeEvent: { actionName: 'options' } });
+    expect(onLongPress).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <PhotoBubble
+        message={makePhotoMessage('delivered', true)}
+        peer="peer-1"
+        onLoad={onLoad}
+        onRetry={jest.fn()}
+      />,
+    );
+    expect(screen.getByLabelText(/^Sent photo, /).props.accessibilityActions).toBeUndefined();
   });
 });
 
@@ -457,5 +592,145 @@ describe('PhotoViewerModal', () => {
     expect(screen.queryByLabelText('Photo saved')).toBeNull();
     expect(screen.getByText('Save')).toBeTruthy();
     expect(screen.queryByText('Saved')).toBeNull();
+  });
+
+  test('wraps action buttons with flexShrink for narrow 2x screens and sizes image from measured ScrollView layout', () => {
+    render(
+      <PhotoViewerModal
+        visible
+        base64={SAMPLE_BASE64}
+        label="Sent photo"
+        timestamp={SAMPLE_TIMESTAMP}
+        onClose={jest.fn()}
+      />,
+    );
+
+    const shareButton = screen.getByLabelText('Share photo');
+    const saveButton = screen.getByLabelText('Save photo');
+    const actionsRow = shareButton.parent!;
+    expect(StyleSheet.flatten(actionsRow.props.style).flexWrap).toBe('wrap');
+    expect(StyleSheet.flatten(shareButton.props.style).flexShrink).toBe(1);
+    expect(StyleSheet.flatten(saveButton.props.style).flexShrink).toBe(1);
+    expect(StyleSheet.flatten(screen.getByText('Share').props.style).flexShrink).toBe(1);
+
+    const scrollView = screen.UNSAFE_getByType('ScrollView' as any);
+    act(() => {
+      fireEvent(scrollView, 'layout', { nativeEvent: { layout: { width: 320, height: 342 } } });
+    });
+
+    const image = screen.getByLabelText('Sent photo');
+    const imgStyle = StyleSheet.flatten(image.props.style);
+    expect(imgStyle.width).toBe(320);
+    expect(imgStyle.height).toBe(342);
+  });
+
+  test('hides decorative viewer icons with aria-hidden and exposes aria-busy plus a polite live region on save', async () => {
+    let finishSave!: () => void;
+    jest.mocked(savePhotoToLibrary).mockReturnValue(new Promise<void>((resolve) => { finishSave = resolve; }));
+
+    render(
+      <PhotoViewerModal
+        visible
+        base64={SAMPLE_BASE64}
+        label="Sent photo"
+        onClose={jest.fn()}
+      />,
+    );
+
+    const icons = screen.UNSAFE_getAllByType('Ionicons' as any);
+    expect(icons.length).toBeGreaterThanOrEqual(3);
+    for (const icon of icons) {
+      expect(icon.props['aria-hidden']).toBe(true);
+      expect(icon.props.accessible).toBe(false);
+      expect(icon.props.accessibilityElementsHidden).toBe(true);
+      expect(icon.props.importantForAccessibility).toBe('no-hide-descendants');
+    }
+
+    expect(screen.getByLabelText('Share photo').props['aria-busy']).toBe(false);
+    expect(screen.getByLabelText('Save photo').props['aria-busy']).toBe(false);
+    expect(screen.queryByText('Photo saved')).toBeNull();
+
+    fireEvent.press(screen.getByLabelText('Save photo'));
+    expect(screen.getByLabelText('Save photo').props['aria-busy']).toBe(true);
+    expect(screen.getByLabelText('Share photo').props['aria-busy']).toBe(false);
+
+    await act(async () => { finishSave(); });
+    expect(screen.getByLabelText('Photo saved').props['aria-busy']).toBe(false);
+    const liveStatus = screen.getByText('Photo saved');
+    expect(liveStatus.props.accessibilityLiveRegion).toBe('polite');
+  });
+
+  test('switching photos mid-save or mid-share unlocks the new photo, ignores stale rejection alerts, and preserves the new photo busy lock', async () => {
+    let rejectFirstSave!: (err: Error) => void;
+    let finishSecondSave!: () => void;
+    jest.mocked(savePhotoToLibrary)
+      .mockReturnValueOnce(new Promise<void>((_resolve, reject) => { rejectFirstSave = reject; }))
+      .mockReturnValueOnce(new Promise<void>((resolve) => { finishSecondSave = resolve; }));
+
+    const onClose = jest.fn();
+    const { rerender } = render(
+      <PhotoViewerModal
+        visible
+        base64={SAMPLE_BASE64}
+        label="First photo"
+        onClose={onClose}
+      />,
+    );
+
+    fireEvent.press(screen.getByLabelText('Save photo'));
+    expect(screen.getByLabelText('Save photo').props.disabled).toBe(true);
+    expect(screen.getByLabelText('Close photo').props.disabled).toBe(true);
+
+    // Switch to photo B while photo A's save is still pending: photo B must be unlocked immediately.
+    rerender(
+      <PhotoViewerModal
+        visible
+        base64="/9j/SECOND=="
+        label="Second photo"
+        onClose={onClose}
+      />,
+    );
+
+    expect(screen.getByLabelText('Save photo').props.disabled).toBe(false);
+    expect(screen.getByLabelText('Share photo').props.disabled).toBe(false);
+    expect(screen.getByLabelText('Close photo').props.disabled).toBe(false);
+
+    // Start saving photo B while photo A's save is still pending.
+    fireEvent.press(screen.getByLabelText('Save photo'));
+    expect(savePhotoToLibrary).toHaveBeenLastCalledWith('/9j/SECOND==');
+    expect(screen.getByLabelText('Save photo').props['aria-busy']).toBe(true);
+
+    // Stale photo A save rejects: must NOT alert on photo B and must NOT clear photo B's busy lock.
+    await act(async () => {
+      rejectFirstSave(new PhotoExportError('Stale first photo failure'));
+    });
+    expect(Alert.alert).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('Save photo').props['aria-busy']).toBe(true);
+    expect(screen.getByLabelText('Save photo').props.disabled).toBe(true);
+
+    // Photo B save completes cleanly.
+    await act(async () => { finishSecondSave(); });
+    expect(screen.getByLabelText('Photo saved')).toBeTruthy();
+    expect(screen.getByLabelText('Photo saved').props['aria-busy']).toBe(false);
+
+    // Also test stale share rejection after switching photos.
+    let rejectStaleShare!: (err: Error) => void;
+    jest.mocked(sharePhoto).mockReturnValueOnce(
+      new Promise<void>((_resolve, reject) => { rejectStaleShare = reject; }),
+    );
+    fireEvent.press(screen.getByLabelText('Share photo'));
+    rerender(
+      <PhotoViewerModal
+        visible
+        base64="/9j/THIRD=="
+        label="Third photo"
+        onClose={onClose}
+      />,
+    );
+    expect(screen.getByLabelText('Share photo').props.disabled).toBe(false);
+    await act(async () => {
+      rejectStaleShare(new PhotoExportError('Stale share failure'));
+    });
+    expect(Alert.alert).not.toHaveBeenCalled();
   });
 });

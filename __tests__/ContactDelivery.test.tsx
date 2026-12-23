@@ -7,6 +7,8 @@ import { ApiError } from '../src/service/api';
 import { DeliveryDeniedError } from '../src/service/DeliveryDenied';
 import { pickChatPhoto } from '../src/views/photoPicker';
 import AppShell from '../src/views/AppShell';
+import { DeliveryGrantControl } from '../src/components/DeliveryGrantControl';
+import { palettes } from '../src/theme/lucidColors';
 import * as Messenger from '../src/service/Messenger';
 
 jest.mock('../src/components', () => ({ Icon: 'Icon', SafetyNumber: jest.requireActual('../src/components/SafetyNumber').default, ChatHeader: jest.requireActual('../src/components/ChatHeader').default }));
@@ -299,4 +301,168 @@ test('without opt-in, a missing explicit grant is not described as a closed inbo
   render(<AppShell />); await openProfile('alice');
   expect(screen.getByText(/revoking a grant alone does not prevent delivery/i)).toBeTruthy();
   expect(screen.queryByText('Delivery not allowed')).toBeNull();
+});
+
+const flatStyle = (s: unknown): Record<string, unknown> =>
+  [s].flat(Infinity).filter(Boolean).reduce<Record<string, unknown>>(
+    (acc, item) => ({ ...acc, ...(item as Record<string, unknown>) }),
+    {},
+  );
+
+describe('DeliveryGrantControl stability, refs, and accessibility', () => {
+  test('keeps buttons mounted with disabled, busy, aria-busy, and minHeight 48 while saving and sending', async () => {
+    let finishSave!: () => void;
+    let finishRequest!: () => void;
+    const onSetGrant = jest.fn(() => new Promise<void>((resolve) => { finishSave = resolve; }));
+    const onRequestDelivery = jest.fn(() => new Promise<void>((resolve) => { finishRequest = resolve; }));
+
+    render(
+      <DeliveryGrantControl
+        peer="alice-id"
+        onReadProtection={async () => true}
+        onReadGrant={async () => false}
+        onSetGrant={onSetGrant}
+        onRequestDelivery={onRequestDelivery}
+      />,
+    );
+
+    const allowBtn = () => screen.getByRole('button', { name: 'Allow delivery' });
+    const requestBtn = () => screen.getByRole('button', { name: /Request permission to send|Requesting…/ });
+    await screen.findByText('Allow delivery');
+
+    expect(flatStyle(allowBtn().props.style).minHeight).toBe(48);
+    expect(flatStyle(requestBtn().props.style).minHeight).toBe(48);
+
+    // While saving grant: BOTH grant toggle and request button stay mounted (no layout collapse).
+    fireEvent.press(allowBtn());
+    expect(onSetGrant).toHaveBeenCalledWith('alice-id', true);
+    expect(allowBtn().props.disabled).toBe(true);
+    expect(allowBtn().props.accessibilityState).toEqual({ disabled: true, busy: true });
+    expect(allowBtn().props['aria-busy']).toBe(true);
+    expect(requestBtn().props.disabled).toBe(true);
+    expect(requestBtn().props.accessibilityState).toEqual({ disabled: true, busy: false });
+    expect(requestBtn().props['aria-busy']).toBe(false);
+
+    await act(async () => { finishSave(); });
+
+    const revokeBtn = () => screen.getByRole('button', { name: 'Revoke delivery' });
+    expect(revokeBtn().props.disabled).toBe(false);
+    expect(revokeBtn().props['aria-busy']).toBe(false);
+
+    // While sending request: BOTH Revoke delivery and Requesting… stay mounted.
+    fireEvent.press(requestBtn());
+    expect(onRequestDelivery).toHaveBeenCalledWith('alice-id');
+    expect(revokeBtn().props.disabled).toBe(true);
+    expect(revokeBtn().props.accessibilityState).toEqual({ disabled: true, busy: false });
+    expect(revokeBtn().props['aria-busy']).toBe(false);
+    expect(requestBtn().props.disabled).toBe(true);
+    expect(requestBtn().props.accessibilityState).toEqual({ disabled: true, busy: true });
+    expect(requestBtn().props['aria-busy']).toBe(true);
+
+    await act(async () => { finishRequest(); });
+    expect(screen.getByText(/Request submitted/i)).toBeTruthy();
+    expect(revokeBtn().props.disabled).toBe(false);
+  });
+
+  test('resets stale requestStatus when rechecking permission', async () => {
+    const onReadGrant = jest.fn<Promise<boolean>, [string]>()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(false);
+    const onSetGrant = jest.fn().mockRejectedValueOnce(new Error('lost response'));
+    const onRequestDelivery = jest.fn().mockRejectedValueOnce(new ApiError(429, 'rate limited'));
+
+    render(
+      <DeliveryGrantControl
+        peer="alice-id"
+        onReadProtection={async () => true}
+        onReadGrant={onReadGrant}
+        onSetGrant={onSetGrant}
+        onRequestDelivery={onRequestDelivery}
+      />,
+    );
+
+    await screen.findByText('Allow delivery');
+    await tap(screen.getByText('Request permission to send'));
+    expect(screen.getByText('Request limit reached. Try again later.')).toBeTruthy();
+
+    await tap(screen.getByText('Allow delivery'));
+    await tap(screen.getByText('Check permission again'));
+
+    expect(screen.getByText('Allow delivery')).toBeTruthy();
+    expect(screen.queryByText('Request limit reached. Try again later.')).toBeNull();
+  });
+
+  test('keeps callback refs fresh so prop identity changes mid-request do not wedge sending', async () => {
+    let finishRequest!: () => void;
+    const onReadProtection = jest.fn<Promise<boolean>, []>(async () => true);
+    const onReadGrant = jest.fn<Promise<boolean>, [string]>(async () => false);
+    const onSetGrant = jest.fn<Promise<void>, [string, boolean]>(async () => {});
+    const onRequestDelivery = jest.fn<Promise<void>, [string]>(() => new Promise<void>((resolve) => { finishRequest = resolve; }));
+
+    const { rerender } = render(
+      <DeliveryGrantControl
+        peer="alice-id"
+        onReadProtection={() => onReadProtection()}
+        onReadGrant={(id) => onReadGrant(id)}
+        onSetGrant={(id, allowed) => onSetGrant(id, allowed)}
+        onRequestDelivery={(id) => onRequestDelivery(id)}
+      />,
+    );
+
+    await screen.findByText('Request permission to send');
+    expect(onReadGrant).toHaveBeenCalledTimes(1);
+
+    fireEvent.press(screen.getByText('Request permission to send'));
+    expect(screen.getByText('Requesting…')).toBeTruthy();
+
+    // Parent rerenders with fresh inline callback identities while request is in flight.
+    rerender(
+      <DeliveryGrantControl
+        peer="alice-id"
+        onReadProtection={() => onReadProtection()}
+        onReadGrant={(id) => onReadGrant(id)}
+        onSetGrant={(id, allowed) => onSetGrant(id, allowed)}
+        onRequestDelivery={(id) => onRequestDelivery(id)}
+      />,
+    );
+
+    expect(onReadGrant).toHaveBeenCalledTimes(1);
+    await act(async () => { finishRequest(); });
+    expect(screen.getByText(/Request submitted/i)).toBeTruthy();
+    expect(screen.queryByText('Requesting…')).toBeNull();
+  });
+
+  test('marks errors as polite alerts with theme error color and centers wrapped status text', async () => {
+    const onReadGrant = jest.fn<Promise<boolean>, [string]>()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(false);
+    const onRequestDelivery = jest.fn().mockRejectedValueOnce(new ApiError(429, 'rate limited'));
+
+    render(
+      <DeliveryGrantControl
+        peer="alice-id"
+        onReadProtection={async () => true}
+        onReadGrant={onReadGrant}
+        onSetGrant={async () => {}}
+        onRequestDelivery={onRequestDelivery}
+      />,
+    );
+
+    const unknownStatus = await screen.findByText('Could not confirm the current permission.');
+    expect(unknownStatus.props.accessibilityRole).toBe('alert');
+    expect(unknownStatus.props.accessibilityLiveRegion).toBe('polite');
+    expect(flatStyle(unknownStatus.props.style).color).toBe(palettes.dark.error);
+    expect(flatStyle(unknownStatus.props.style).textAlign).toBe('center');
+
+    await tap(screen.getByText('Check permission again'));
+    const statusText = screen.getByText('Delivery not allowed');
+    expect(flatStyle(statusText.props.style).textAlign).toBe('center');
+    expect(statusText.props.accessibilityRole).toBeUndefined();
+
+    await tap(screen.getByText('Request permission to send'));
+    const limitedError = screen.getByText('Request limit reached. Try again later.');
+    expect(limitedError.props.accessibilityRole).toBe('alert');
+    expect(limitedError.props.accessibilityLiveRegion).toBe('polite');
+    expect(flatStyle(limitedError.props.style).color).toBe(palettes.dark.error);
+  });
 });

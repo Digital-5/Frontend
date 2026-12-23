@@ -1,6 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { ActivityIndicator, Alert, Platform, StyleSheet, TouchableOpacity } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, Alert, Platform, StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import { DeliveryDeniedError } from '../service/DeliveryDenied';
+import { useReducedMotion } from '../theme/reducedMotion';
+
+const useFallbackReducedMotion = () => false;
+const useSafeReducedMotion =
+  typeof AccessibilityInfo?.isReduceMotionEnabled === 'function'
+    ? useReducedMotion
+    : useFallbackReducedMotion;
 
 type PhotoActionProps = {
   label: string;
@@ -13,6 +21,7 @@ type PhotoActionProps = {
 
 /** Lock immediately, including two taps before the disabled state renders. */
 export function PhotoAction({ label, busyColor, disabled = false, onPress, onError, children }: PhotoActionProps) {
+  const reducedMotion = useSafeReducedMotion();
   const [isBusy, setBusy] = useState(false);
   const locked = useRef(false);
   const mounted = useRef(false);
@@ -40,9 +49,37 @@ export function PhotoAction({ label, busyColor, disabled = false, onPress, onErr
   const isDisabled = disabled || isBusy;
   return (
     <TouchableOpacity accessible accessibilityRole="button" accessibilityLabel={label}
-      accessibilityState={{ busy: isBusy, disabled: isDisabled }} disabled={isDisabled} onPress={press}
+      accessibilityState={{ busy: isBusy, disabled: isDisabled }} aria-busy={isBusy} disabled={isDisabled} onPress={press}
       style={[styles.button, disabled && !isBusy && styles.disabled]}>
-      {isBusy ? <ActivityIndicator color={busyColor} /> : children}
+      {isBusy ? (
+        <View
+          accessible={false}
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          aria-hidden
+          pointerEvents="none"
+        >
+          {reducedMotion ? (
+            <Ionicons
+              name="time-outline"
+              size={20}
+              color={busyColor}
+              accessible={false}
+              accessibilityElementsHidden
+              importantForAccessibility="no-hide-descendants"
+              aria-hidden
+            />
+          ) : (
+            <ActivityIndicator
+              color={busyColor}
+              accessible={false}
+              accessibilityElementsHidden
+              importantForAccessibility="no-hide-descendants"
+              aria-hidden
+            />
+          )}
+        </View>
+      ) : children}
     </TouchableOpacity>
   );
 }

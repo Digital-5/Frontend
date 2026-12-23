@@ -1,6 +1,7 @@
 import {
-  ApiError, IDENTITY_CHANGED, accountAccess, checkServer, claimInvite, createInvitation, hasCode, lookupUsername,
-  onAccountInactive, register, revokeInvitation, sendEnvelope, setRelayAccess,
+  ApiError, IDENTITY_CHANGED, accountAccess, approveTransfer, cancelTransfer, checkServer, claimInvite,
+  createInvitation, hasCode, lookupUsername, onAccountInactive, register, revokeInvitation, sendEnvelope,
+  setRelayAccess, transferChallenge,
 } from '../src/service/api';
 
 jest.mock('../src/service/config', () => ({ getApiUrl: () => 'https://example.test/api/v1' }));
@@ -182,4 +183,25 @@ test.each([404, 405, 401, 403, 500, 200])('only capability 404/405 means legacy 
   global.fetch = jest.fn().mockResolvedValue({ ok: status === 200, status, text: async () => '{}' });
   if (status === 404 || status === 405) await expect(textReplaySupported('token')).resolves.toBe(false);
   else await expect(textReplaySupported('token')).rejects.toThrow();
+});
+
+test('cancelTransfer bypasses local relay pause while transferChallenge and approveTransfer stay gated', async () => {
+  setRelayAccess(false);
+  jest.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+  await expect(transferChallenge('token')).rejects.toMatchObject({ status: 403, code: 'ACCOUNT_INACTIVE' });
+  await expect(approveTransfer('token', {
+    transferId: 't1', newIdentityKey: 'k1', signature: 's1',
+  })).rejects.toMatchObject({ status: 403, code: 'ACCOUNT_INACTIVE' });
+  expect(fetch).not.toHaveBeenCalled();
+
+  await expect(cancelTransfer('token')).resolves.toBeUndefined();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch).toHaveBeenCalledWith(
+    'https://example.test/api/v1/account/transfer',
+    expect.objectContaining({
+      method: 'DELETE',
+      headers: expect.objectContaining({ Authorization: 'Bearer token' }),
+    }),
+  );
 });

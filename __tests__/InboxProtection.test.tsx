@@ -4,6 +4,7 @@ import { ActivityIndicator } from 'react-native';
 import InboxProtection from '../src/components/InboxProtection';
 import { ApiError } from '../src/service/api';
 import { palettes } from '../src/theme/lucidColors';
+import { ThemeContext } from '../src/theme/useTheme';
 
 jest.mock('../src/service/config', () => ({ getApiUrl: () => 'https://example.test' }));
 
@@ -222,4 +223,93 @@ test('keeps DelayedProgress clear of Accept, Decline, and Block labels and stack
   } finally {
     jest.useRealTimers();
   }
+});
+
+function contrastRatio(a: string, b: string) {
+  const luminance = (hex: string) => {
+    const channels = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255)
+      .map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+  const x = luminance(a), y = luminance(b);
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+}
+
+test.each(['dark', 'light'] as const)(
+  'drops primary fill on disabled Accept button in %s mode so disabled label stays legible',
+  async mode => {
+    const colors = palettes[mode];
+    const decline = deferred<void>();
+    const actions = {
+      onReadProtection: jest.fn(async () => false),
+      onReadRequests: jest.fn(async () => [request]),
+      onEnableProtection: jest.fn(),
+      onAccept: jest.fn(),
+      onDecline: jest.fn(() => decline.promise),
+      onBlock: jest.fn(),
+    };
+    const view = (disabled = false) => (
+      <ThemeContext.Provider value={mode}>
+        <InboxProtection actions={actions} disabled={disabled} />
+      </ThemeContext.Provider>
+    );
+    const { rerender } = render(view(true));
+    await screen.findByText('Inbox protection is off');
+
+    const assertDisabledAcceptContrast = () => {
+      const accept = screen.getByLabelText('Accept request from reader');
+      const acceptBg = String(flatStyle(accept.props.style).backgroundColor);
+      const acceptFg = String(flatStyle(screen.getByText('Accept').props.style).color);
+      expect(acceptBg).toBe(colors.surfaceContainerHigh);
+      expect(acceptFg).toBe(colors.onSurfaceVariant);
+      expect(contrastRatio(acceptFg, acceptBg)).toBeGreaterThanOrEqual(4.5);
+    };
+
+    // Externally disabled Accept drops primary background.
+    assertDisabledAcceptContrast();
+
+    // Unlocked Accept uses primary background and high-contrast surface label.
+    rerender(view(false));
+    expect(flatStyle(screen.getByLabelText('Accept request from reader').props.style).backgroundColor).toBe(colors.primary);
+    expect(flatStyle(screen.getByText('Accept').props.style).color).toBe(colors.surface);
+
+    // Locked by another pending decision (Decline) also drops primary background on Accept.
+    act(() => { fireEvent.press(screen.getByLabelText('Decline request from reader')); });
+    assertDisabledAcceptContrast();
+
+    await act(async () => { decline.resolve(undefined); });
+  },
+);
+
+test('keeps status text accessibilityLiveRegion="polite" mounted continuously across state transitions', async () => {
+  const initialRead = deferred<boolean>();
+  const enable = deferred<void>();
+  const stale = new ApiError(409, 'Stale', { code: 'STALE_DELIVERY_REQUEST' });
+  const actions = {
+    onReadProtection: jest.fn(() => initialRead.promise),
+    onReadRequests: jest.fn(async () => [request]),
+    onEnableProtection: jest.fn(() => enable.promise),
+    onAccept: jest.fn(async () => { throw stale; }),
+    onDecline: jest.fn(),
+    onBlock: jest.fn(),
+  };
+  render(<InboxProtection actions={actions} />);
+
+  const statusNode = screen.getByText('Checking inbox controls…');
+  expect(statusNode.props.accessibilityLiveRegion).toBe('polite');
+
+  await act(async () => { initialRead.resolve(false); });
+  expect(screen.getByText('Inbox protection is off')).toBe(statusNode);
+  expect(statusNode.props.accessibilityLiveRegion).toBe('polite');
+
+  act(() => { fireEvent.press(screen.getByLabelText('Enable inbox protection')); });
+  expect(statusNode.props.accessibilityLiveRegion).toBe('polite');
+
+  await act(async () => { enable.resolve(undefined); });
+  expect(screen.getByText('Inbox protection is on')).toBe(statusNode);
+  expect(statusNode.props.accessibilityLiveRegion).toBe('polite');
+
+  await act(async () => { fireEvent.press(screen.getByLabelText('Accept request from reader')); });
+  expect(screen.getByText('This request is no longer current. Check your inbox again before accepting.')).toBe(statusNode);
+  expect(statusNode.props.accessibilityLiveRegion).toBe('polite');
 });

@@ -1,7 +1,8 @@
 import '../test/chatHost';
-import { BackHandler } from 'react-native';
+import { ActivityIndicator, BackHandler } from 'react-native';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import TransferSendView from '../src/views/TransferSendView';
+import TransferSendView, { Progress, SafetyCode } from '../src/views/TransferSendView';
+import { ThemeContext } from '../src/theme/useTheme';
 import * as Messenger from '../src/service/Messenger';
 
 jest.mock('../src/service/Messenger', () => ({
@@ -410,5 +411,262 @@ describe('waiting cancel guard and confirmation', () => {
     await act(async () => { await jest.advanceTimersByTimeAsync(3000); });
     expect(screen.getByText('Approval expires in 0:07.')).toBeTruthy();
     expect(screen.queryByText(/Approval time ended/)).toBeNull();
+  });
+
+  test('failed cancel forces a fresh post-cancel transferState poll instead of joining a stale pre-cancel poll', async () => {
+    let finishStalePoll!: (state: 'waiting' | 'moved' | 'expired') => void;
+    let finishFreshPoll!: (state: 'waiting' | 'moved' | 'expired') => void;
+    jest.mocked(Messenger.transferState)
+      .mockReturnValueOnce(new Promise((resolve) => { finishStalePoll = resolve; }))
+      .mockReturnValueOnce(new Promise((resolve) => { finishFreshPoll = resolve; }));
+    jest.mocked(Messenger.cancelTransfer).mockRejectedValueOnce(new Error('401 unauthorized'));
+
+    // Enter waiting: poll #1 starts and stays in-flight (pre-cancel).
+    await enterWaiting(60_000);
+    expect(Messenger.transferState).toHaveBeenCalledTimes(1);
+
+    // Tapping Cancel move fails -> MUST immediately start poll #2 (fresh post-cancel check), NOT join poll #1.
+    act(() => { fireEvent.press(screen.getByLabelText('Cancel move')); });
+    await act(async () => { await Promise.resolve(); });
+    expect(Messenger.transferState).toHaveBeenCalledTimes(2);
+
+    // Stale pre-cancel poll #1 resolving with 'waiting' must not clear the checking notice.
+    await act(async () => { finishStalePoll('waiting'); });
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Could not cancel. Checking whether your account has already moved.',
+    );
+
+    // Fresh post-cancel poll #2 returning 'moved' completes cleanup -> onMoved.
+    await act(async () => { finishFreshPoll('moved'); });
+    expect(Messenger.forgetMovedAccount).toHaveBeenCalledTimes(1);
+    expect(onMoved).toHaveBeenCalledTimes(1);
+  });
+
+  test('failed cancel updates cancelNotice once post-cancel recheck returns waiting, and hides it when expiredUnreachable takes over', async () => {
+    jest.mocked(Messenger.cancelTransfer).mockRejectedValueOnce(new Error('temporary error'));
+    jest.mocked(Messenger.transferState)
+      .mockResolvedValueOnce('waiting')
+      .mockResolvedValueOnce('waiting')
+      .mockRejectedValueOnce(new Error('offline'));
+
+    await enterWaiting(3000);
+    await tap('Cancel move');
+
+    // Post-cancel recheck succeeded as 'waiting': notice must no longer say "Checking whether your account has already moved."
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('Could not cancel. Try again.');
+    expect(screen.queryByText(/Checking whether your account has already moved/i)).toBeNull();
+
+    // Advance past 0:00 with offline poll -> expiredUnreachable takes over with ONLY one alert (no stacked alerts!).
+    await act(async () => { await jest.advanceTimersByTimeAsync(3000); });
+    const alerts = screen.getAllByRole('alert');
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent('Approval time ended. Check your connection to confirm whether your account moved.');
+  });
+
+  test('countdown ticks smoothly every 1 second and transitions past 0:00 even while a poll hangs', async () => {
+    jest.mocked(Messenger.transferState).mockReturnValue(new Promise(() => {}));
+
+    await enterWaiting(4000);
+    expect(screen.getByText('Approval expires in 0:04.')).toBeTruthy();
+
+    await act(async () => { jest.advanceTimersByTime(1000); });
+    expect(screen.getByText('Approval expires in 0:03.')).toBeTruthy();
+
+    await act(async () => { jest.advanceTimersByTime(1000); });
+    expect(screen.getByText('Approval expires in 0:02.')).toBeTruthy();
+
+    await act(async () => { jest.advanceTimersByTime(1000); });
+    expect(screen.getByText('Approval expires in 0:01.')).toBeTruthy();
+
+    await act(async () => { jest.advanceTimersByTime(1000); });
+    expect(screen.queryByText(/Approval expires in 0:00/)).toBeNull();
+    expect(screen.getByText('Checking whether the move finished…')).toBeTruthy();
+  });
+});
+
+describe('camera permission UX, guards, and stale scan recovery', () => {
+  test('guards startScan against rapid double-taps and catches requestPermission rejections without alarmist copy', async () => {
+    const cameraMock = jest.requireMock<{ useCameraPermissions: () => unknown }>('expo-camera');
+    const origUsePerms = cameraMock.useCameraPermissions;
+    let rejectPermission!: (err: Error) => void;
+    const requestPermission = jest.fn(
+      () => new Promise<{ granted: boolean; canAskAgain?: boolean }>((_res, rej) => { rejectPermission = rej; }),
+    );
+    cameraMock.useCameraPermissions = () => [{ granted: false, canAskAgain: true }, requestPermission];
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      render(<TransferSendView account={{ userId: 'fixture', username: 'fixture' }} onBack={jest.fn()} onMoved={onMoved} />);
+
+      // Two same-tick taps before re-render must only invoke requestPermission once.
+      act(() => {
+        const btn = screen.getByLabelText('Scan code on new phone');
+        fireEvent.press(btn);
+        fireEvent.press(btn);
+      });
+      expect(requestPermission).toHaveBeenCalledTimes(1);
+
+      await act(async () => { rejectPermission(new Error('camera service down')); });
+      await act(async () => { await Promise.resolve(); });
+      expect(unhandled).toEqual([]);
+      expect(screen.getByRole('header', { name: 'Camera permission is required' })).toBeTruthy();
+      expect(screen.queryByText(/The move didn['’]t work/i)).toBeNull();
+      expect(screen.queryByText(/Android settings/i)).toBeNull();
+      expect(screen.queryByLabelText('Open settings')).toBeNull();
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      cameraMock.useCameraPermissions = origUsePerms;
+    }
+  });
+
+  test('shows platform-neutral copy and Open settings button when camera permission is permanently blocked (canAskAgain === false)', async () => {
+    const cameraMock = jest.requireMock<{ useCameraPermissions: () => unknown }>('expo-camera');
+    const rnMock = jest.requireMock<Record<string, unknown>>('react-native');
+    const origUsePerms = cameraMock.useCameraPermissions;
+    const origLinking = rnMock.Linking;
+    const openSettings = jest.fn(async () => {});
+    rnMock.Linking = { openSettings };
+    const requestPermission = jest.fn(async () => ({ granted: false, canAskAgain: false }));
+    cameraMock.useCameraPermissions = () => [{ granted: false, canAskAgain: false }, requestPermission];
+
+    try {
+      render(<TransferSendView account={{ userId: 'fixture', username: 'fixture' }} onBack={jest.fn()} onMoved={onMoved} />);
+      await tap('Scan code on new phone');
+
+      expect(screen.getByRole('header', { name: 'Camera permission is required' })).toBeTruthy();
+      expect(screen.queryByText(/The move didn['’]t work/i)).toBeNull();
+      expect(screen.queryByText(/Android settings/i)).toBeNull();
+
+      await tap('Open settings');
+      expect(openSettings).toHaveBeenCalledTimes(1);
+    } finally {
+      cameraMock.useCameraPermissions = origUsePerms;
+      rnMock.Linking = origLinking;
+    }
+  });
+
+  test('cancelling back to intro discards a late describeTransferKey settlement instead of hijacking to confirm', async () => {
+    let resolveDescribe!: (val: { safetyCode: string }) => void;
+    jest.mocked(Messenger.describeTransferKey)
+      .mockReturnValueOnce(new Promise((resolve) => { resolveDescribe = resolve; }))
+      .mockResolvedValueOnce({ safetyCode: '9999 8888 7777 6666' });
+
+    render(<TransferSendView account={{ userId: 'fixture', username: 'fixture' }} onBack={jest.fn()} onMoved={onMoved} />);
+    await tap('Scan code on new phone');
+
+    // Barcode scanned triggers slow describeTransferKey, then user taps Cancel back to intro.
+    act(() => {
+      fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data: 'd5-transfer:stale' });
+    });
+    await tap('Cancel');
+    expect(screen.getByText('Scan code on new phone')).toBeTruthy();
+
+    // Late resolution from the cancelled scan must be discarded.
+    await act(async () => { resolveDescribe({ safetyCode: '1111 2222 3333 4444' }); });
+    expect(screen.queryByRole('header', { name: 'Compare the safety code' })).toBeNull();
+    expect(screen.getByText('Scan code on new phone')).toBeTruthy();
+
+    // A fresh scan afterwards still works normally.
+    await tap('Scan code on new phone');
+    await act(async () => {
+      fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data: 'd5-transfer:fresh' });
+    });
+    expect(screen.getByRole('header', { name: 'Compare the safety code' })).toBeTruthy();
+  });
+});
+
+describe('responsive layout, accessibility, and reduced motion', () => {
+  test('wraps a 30-char Hero username cleanly, hides decorative icons/step badges, and uses #000000 cameraFrame in light mode', async () => {
+    const longUsername = 'a'.repeat(30);
+    render(
+      <ThemeContext.Provider value="light">
+        <TransferSendView
+          account={{ userId: 'fixture', username: longUsername }}
+          onBack={jest.fn()}
+          onMoved={onMoved}
+        />
+      </ThemeContext.Provider>,
+    );
+
+    const heroTitle = screen.getByRole('header', { name: `Move @${longUsername}` });
+    const heroStyle = Object.assign({}, ...[heroTitle.props.style].flat(Infinity).filter(Boolean));
+    expect(heroStyle).toMatchObject({ maxWidth: '100%', flexShrink: 1 });
+
+    // Decorative hero icon, step badges, and move-notice icon must all carry aria-hidden + native hide props.
+    const stepOne = screen.getByText('1', { includeHiddenElements: true }).parent!;
+    expect(stepOne).toHaveProp('aria-hidden', true);
+    expect(stepOne).toHaveProp('accessible', false);
+    expect(stepOne).toHaveProp('accessibilityElementsHidden', true);
+    expect(stepOne).toHaveProp('importantForAccessibility', 'no-hide-descendants');
+
+    const hiddenNodes = screen.UNSAFE_getAllByProps({ 'aria-hidden': true });
+    // At least Hero icon + Step 1 + Step 2 + MoveNotice icon = 4 decorative wrappers.
+    expect(hiddenNodes.length).toBeGreaterThanOrEqual(4);
+    for (const node of hiddenNodes) {
+      expect(node.props.accessibilityElementsHidden).toBe(true);
+      expect(node.props.importantForAccessibility).toBe('no-hide-descendants');
+    }
+
+    // Camera frame uses #000000 even in light mode (no white flash).
+    await tap('Scan code on new phone');
+    const camera = screen.UNSAFE_getByProps({ facing: 'back' });
+    const frameStyle = Object.assign({}, ...[camera.parent!.props.style].flat(Infinity).filter(Boolean));
+    expect(frameStyle.backgroundColor).toBe('#000000');
+  });
+
+  test('announces expired phase with alert role and polite live region', async () => {
+    jest.mocked(Messenger.approveTransfer).mockResolvedValueOnce({ expiresAt: Date.now() + 60_000 });
+    jest.mocked(Messenger.transferState).mockResolvedValueOnce('expired');
+
+    render(<TransferSendView account={{ userId: 'fixture', username: 'fixture' }} onBack={jest.fn()} onMoved={onMoved} />);
+    await tap('Scan code on new phone');
+    await act(async () => {
+      fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data: 'fixture' });
+    });
+    await tap('Codes match, move account');
+
+    expect(screen.getByRole('header', { name: 'The move expired' })).toBeTruthy();
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent(/didn't finish in time/i);
+    expect(alert).toHaveProp('accessibilityLiveRegion', 'polite');
+  });
+
+  test('formats spoken SafetyCode with comma-separated groups', () => {
+    const { rerender } = render(<SafetyCode code="1234567890123456" />);
+    expect(screen.getByLabelText('Safety code 1234, 5678, 9012, 3456')).toBeTruthy();
+
+    rerender(<SafetyCode code="1234 5678 9012 3456" />);
+    expect(screen.getByLabelText('Safety code 1234, 5678, 9012, 3456')).toBeTruthy();
+
+    rerender(<SafetyCode code="11111 22222 33333 44444" />);
+    expect(screen.getByLabelText('Safety code 11111, 22222, 33333, 44444')).toBeTruthy();
+  });
+
+  test('Progress respects useReducedMotion and replaces ActivityIndicator with a static icon', async () => {
+    const rnMock = jest.requireMock<Record<string, unknown>>('react-native');
+    const origAccessibilityInfo = rnMock.AccessibilityInfo;
+    const isReduceMotionEnabled = jest.fn(async () => true);
+    let listener: ((enabled: boolean) => void) | null = null;
+    rnMock.AccessibilityInfo = {
+      isReduceMotionEnabled,
+      addEventListener: jest.fn((_event: string, cb: (enabled: boolean) => void) => {
+        listener = cb;
+        return { remove: jest.fn() };
+      }),
+    };
+    try {
+      render(<Progress text="Approving the new phone…" />);
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.getByRole('progressbar', { name: 'Approving the new phone…' })).toBeTruthy();
+      expect(screen.UNSAFE_queryByType(ActivityIndicator)).toBeNull();
+
+      await act(async () => { listener?.(false); });
+      expect(screen.UNSAFE_getByType(ActivityIndicator)).toBeTruthy();
+    } finally {
+      rnMock.AccessibilityInfo = origAccessibilityInfo;
+    }
   });
 });

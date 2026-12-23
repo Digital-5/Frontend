@@ -54,6 +54,12 @@ export interface Chat {
 const HEADER_CONTENT_HEIGHT = 64;
 const MIN_SEARCH_TARGET = 48;
 const DAY_MS = 86_400_000;
+const DECORATIVE_ICON_PROPS = {
+  accessible: false,
+  accessibilityElementsHidden: true,
+  importantForAccessibility: 'no-hide-descendants' as const,
+  'aria-hidden': true,
+};
 
 export function formatChatListTime(timestamp: number, now: number = Date.now()): string {
   if (!Number.isFinite(timestamp) || timestamp <= 0) return '';
@@ -107,7 +113,9 @@ export default function ChatOverview({
   const LucidColors = palettes[mode];
   const styles = useStyles();
   const insets = useSafeAreaInsets();
-  const HEADER_HEIGHT = insets.top + HEADER_CONTENT_HEIGHT;
+  const HEADER_MIN_HEIGHT = insets.top + HEADER_CONTENT_HEIGHT;
+  const [measuredHeaderHeight, setMeasuredHeaderHeight] = useState(0);
+  const resolvedHeaderHeight = Math.max(HEADER_MIN_HEIGHT, measuredHeaderHeight);
 
   const { width, fontScale = 1 } = useWindowDimensions();
   // Give the single-line input priority over its decorative icon.
@@ -117,15 +125,59 @@ export default function ChatOverview({
   const [searchFocused, setSearchFocused] = useState(false);
   const [addingBusy, setAddingBusy] = useState(false);
   const addingBusyRef = useRef(false);
+  const addChatDismissRef = useRef<(() => void) | null>(null);
   const setAddBusy = (busy: boolean) => {
     addingBusyRef.current = busy;
     setAddingBusy(busy);
   };
   const [noticeHeight, setNoticeHeight] = useState(0);
   const [action, setAction] = useState<{ chat: Chat; confirm?: 'clear' | 'delete' } | null>(null);
-  const closeActions = () => setAction(null);
+  const [actionBusy, setActionBusy] = useState(false);
+  const actionBusyRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const closeActions = () => {
+    if (actionBusyRef.current) return;
+    setAction(null);
+  };
+
+  const runConfirmedAction = async (chat: Chat, choice: 'clear' | 'delete') => {
+    if (actionBusyRef.current) return;
+    const onConfirm = choice === 'clear' ? onClearChat : onDeleteChat;
+    if (!onConfirm) {
+      setAction(null);
+      return;
+    }
+    actionBusyRef.current = true;
+    setActionBusy(true);
+    try {
+      await onConfirm(chat);
+    } catch {
+      // Caller reports persistence errors; always unlock and close cleanly once settled.
+    } finally {
+      actionBusyRef.current = false;
+      if (mountedRef.current) {
+        setActionBusy(false);
+        setAction(null);
+      }
+    }
+  };
+
   const closeAddChat = () => {
     if (!addingBusyRef.current && !addingBusy) onAddingChatChange(false);
+  };
+  const requestCloseAddChat = () => {
+    if (addingBusyRef.current || addingBusy) return;
+    if (addChatDismissRef.current) {
+      addChatDismissRef.current();
+      return;
+    }
+    closeAddChat();
   };
 
   useEffect(() => {
@@ -136,7 +188,7 @@ export default function ChatOverview({
     if (!connectionNotice) setNoticeHeight(0);
   }, [connectionNotice]);
 
-  const topClearance = HEADER_HEIGHT + (connectionNotice ? noticeHeight : 0) + 12;
+  const topClearance = resolvedHeaderHeight + (connectionNotice ? noticeHeight : 0) + 12;
 
   const totalUnread = chats.filter((chat) => chat.unreadCount > 0).length;
 
@@ -158,26 +210,25 @@ export default function ChatOverview({
   // A platform Alert uses a separate window that can expose the contact name.
   const renderConfirmation = (chat: Chat, choice: 'clear' | 'delete') => {
     const clear = choice === 'clear';
-    const onConfirm = clear ? onClearChat : onDeleteChat;
     return (
       <ScrollView
         key={`confirm-${choice}`}
         style={styles.actionSheet}
         contentContainerStyle={styles.confirmation}
         bounces={false}
-        accessibilityViewIsModal
-        onAccessibilityEscape={closeActions}
       >
         <Text accessibilityRole="alert" style={styles.actionText}>
           {clear ? `Remove all messages in your chat with ${chat.name} on this device?`
             : `Delete your chat with ${chat.name} and its local history from this device?`}
         </Text>
         <ActionRow>
-          <ActionButton variant="secondary" label="Cancel" onPress={closeActions} />
-          <ActionButton variant="danger" label={clear ? 'Clear' : 'Delete'} onPress={() => {
-            closeActions();
-            void onConfirm?.(chat);
-          }} />
+          <ActionButton variant="secondary" label="Cancel" disabled={actionBusy} onPress={closeActions} />
+          <ActionButton
+            variant="danger"
+            label={clear ? 'Clear' : 'Delete'}
+            busy={actionBusy}
+            onPress={() => { void runConfirmedAction(chat, choice); }}
+          />
         </ActionRow>
       </ScrollView>
     );
@@ -188,7 +239,7 @@ export default function ChatOverview({
       {/* Search bar */}
       <View style={[styles.searchContainer, searchFocused && styles.searchFocused]}>
         {showSearchIcon && (
-          <Ionicons name="search" size={16} color={LucidColors.outline} style={styles.searchIcon} accessible={false} allowFontScaling={false} />
+          <Ionicons name="search" size={16} color={LucidColors.outline} style={styles.searchIcon} allowFontScaling={false} {...DECORATIVE_ICON_PROPS} />
         )}
         <TextInput
           ref={searchInputRef}
@@ -216,7 +267,7 @@ export default function ChatOverview({
               searchInputRef.current?.focus();
             }}
           >
-            <Ionicons name="close-circle-outline" size={18} color={LucidColors.onSurfaceVariant} accessible={false} allowFontScaling={false} />
+            <Ionicons name="close-circle-outline" size={18} color={LucidColors.onSurfaceVariant} allowFontScaling={false} {...DECORATIVE_ICON_PROPS} />
           </TouchableOpacity>
         )}
       </View>
@@ -275,7 +326,7 @@ export default function ChatOverview({
         accessibilityRole="button"
         accessibilityLabel={chatRowAccessibilityLabel(item)}
         onPress={() => handleChatPress(item)}
-        onLongPress={() => setAction({ chat: item })}
+        onLongPress={() => { if (!actionBusyRef.current) setAction({ chat: item }); }}
       >
         <View style={styles.avatarContainer}>
           <Image source={item.avatar} style={styles.avatarNoHalo} />
@@ -293,7 +344,7 @@ export default function ChatOverview({
                 style={styles.movedChip}
                 accessibilityLabel="Security code changed"
               >
-                <Ionicons name="phone-portrait-outline" size={10} color={LucidColors.tertiaryText} />
+                <Ionicons name="phone-portrait-outline" size={10} color={LucidColors.tertiaryText} {...DECORATIVE_ICON_PROPS} />
                 <Text style={styles.movedChipText}>Code changed</Text>
               </LinearGradient>
             )}
@@ -332,9 +383,9 @@ export default function ChatOverview({
         accessibilityRole="button"
         accessibilityLabel={`Chat options for ${item.name}`}
         style={styles.chatOptions}
-        onPress={() => setAction({ chat: item })}
+        onPress={() => { if (!actionBusyRef.current) setAction({ chat: item }); }}
       >
-        <Ionicons name="ellipsis-vertical" size={20} color={LucidColors.onSurfaceVariant} accessible={false} allowFontScaling={false} />
+        <Ionicons name="ellipsis-vertical" size={20} color={LucidColors.onSurfaceVariant} allowFontScaling={false} {...DECORATIVE_ICON_PROPS} />
       </TouchableOpacity>
     </View>
   );
@@ -379,7 +430,7 @@ export default function ChatOverview({
       {connectionNotice && (
         <View
           testID="chat-overview-connection-notice"
-          style={[styles.noticeStrip, { top: HEADER_HEIGHT, backgroundColor: LucidColors.surfaceContainerLow }]}
+          style={[styles.noticeStrip, { top: resolvedHeaderHeight, backgroundColor: LucidColors.surfaceContainerLow }]}
           onLayout={(e) => setNoticeHeight(Math.ceil(e.nativeEvent.layout.height))}
         >
           {connectionNotice}
@@ -390,10 +441,11 @@ export default function ChatOverview({
       <BlurView
         intensity={50}
         tint={mode}
+        onLayout={(e) => setMeasuredHeaderHeight(Math.ceil(e.nativeEvent.layout.height))}
         style={[
           styles.header,
           {
-            height: HEADER_HEIGHT,
+            minHeight: HEADER_MIN_HEIGHT,
             paddingTop: insets.top,
             backgroundColor: LucidColors.glassSurface,
           },
@@ -402,6 +454,7 @@ export default function ChatOverview({
         <View style={styles.headerInner}>
           <View style={styles.headerLeft}>
             <TouchableOpacity
+              accessible
               accessibilityLabel="My profile"
               accessibilityRole="button"
               style={styles.headerAvatarWrapper}
@@ -422,8 +475,15 @@ export default function ChatOverview({
             </Text>
           </View>
           <View style={styles.headerRight}>
-            <TouchableOpacity accessibilityLabel="Settings" style={styles.headerIconBtn} activeOpacity={0.7} onPress={onOpenSettings}>
-              <Ionicons name="settings-outline" size={22} color={LucidColors.onSurfaceVariant} />
+            <TouchableOpacity
+              accessible
+              accessibilityRole="button"
+              accessibilityLabel="Settings"
+              style={styles.headerIconBtn}
+              activeOpacity={0.7}
+              onPress={onOpenSettings}
+            >
+              <Ionicons name="settings-outline" size={22} color={LucidColors.onSurfaceVariant} {...DECORATIVE_ICON_PROPS} />
             </TouchableOpacity>
           </View>
         </View>
@@ -431,6 +491,8 @@ export default function ChatOverview({
 
       {/* ── FAB ──────────────────────────────────────────────────────────── */}
       <TouchableOpacity
+        accessible
+        accessibilityRole="button"
         accessibilityLabel="New chat"
         style={[styles.fabWrapper, { bottom: insets.bottom + 16 }]}
         onPress={() => onAddingChatChange(true)}
@@ -442,7 +504,9 @@ export default function ChatOverview({
           end={{ x: 1, y: 1 }}
           style={styles.fab}
         >
-          <Icon name="chat-plus-outline" size={26} color={LucidColors.onAction} />
+          <View {...DECORATIVE_ICON_PROPS}>
+            <Icon name="chat-plus-outline" size={26} color={LucidColors.onAction} />
+          </View>
         </LinearGradient>
       </TouchableOpacity>
 
@@ -451,13 +515,14 @@ export default function ChatOverview({
         visible={isAddingChat}
         animationType="slide"
         presentationStyle="pageSheet"
-        onRequestClose={closeAddChat}
+        onRequestClose={requestCloseAddChat}
       >
         <AddChatView
           onClose={closeAddChat}
           onAdd={onAddChat}
           ownUsername={ownUsername}
           onBusyChange={setAddBusy}
+          dismissRef={addChatDismissRef}
         />
       </PrivacyModal>
 
@@ -468,49 +533,63 @@ export default function ChatOverview({
         animationType="fade"
         onRequestClose={closeActions}
       >
-        <View style={[styles.actionOverlay, { paddingBottom: Math.max(16, insets.bottom + 8) }]}>
-          <Pressable
-            style={styles.actionBackdrop}
-            accessibilityLabel="Close chat actions"
-            onPress={closeActions}
-          />
-          {action?.confirm ? renderConfirmation(action.chat, action.confirm) : action && (
-            <ScrollView
-              key="options"
-              style={styles.actionSheet}
-              bounces={false}
-              accessibilityViewIsModal
-              onAccessibilityEscape={closeActions}
-            >
-              <Text style={styles.actionTitle}>{action.chat.name}</Text>
-              <View style={styles.actionDivider} />
-              <TouchableOpacity
-                accessibilityRole="button"
-                style={styles.actionItem}
-                onPress={() => setAction({ chat: action.chat, confirm: 'clear' })}
+        <View style={styles.actionModalHost}>
+          <View
+            style={[styles.actionOverlay, { paddingBottom: Math.max(16, insets.bottom + 8) }]}
+            accessibilityViewIsModal
+            onAccessibilityEscape={closeActions}
+          >
+            <Pressable
+              accessible
+              accessibilityRole="button"
+              style={styles.actionBackdrop}
+              accessibilityLabel="Close chat actions"
+              focusable={false}
+              tabIndex={-1}
+              onPress={closeActions}
+            />
+            {action?.confirm ? renderConfirmation(action.chat, action.confirm) : action && (
+              <ScrollView
+                key="options"
+                style={styles.actionSheet}
+                bounces={false}
               >
-                <Ionicons name="trash-bin-outline" size={20} color={LucidColors.onSurface} />
-                <Text style={styles.actionText}>Clear chat history</Text>
-              </TouchableOpacity>
-              <View style={styles.actionDivider} />
-              <TouchableOpacity
-                accessibilityRole="button"
-                style={styles.actionItem}
-                onPress={() => setAction({ chat: action.chat, confirm: 'delete' })}
-              >
-                <Ionicons name="trash-outline" size={20} color={LucidColors.errorText} />
-                <Text style={[styles.actionText, styles.actionDestructive]}>Delete chat</Text>
-              </TouchableOpacity>
-              <View style={styles.actionDivider} />
-              <TouchableOpacity
-                accessibilityRole="button"
-                style={styles.actionCancelItem}
-                onPress={closeActions}
-              >
-                <Text style={styles.actionCancelText}>Cancel</Text>
-              </TouchableOpacity>
-            </ScrollView>
-          )}
+                <Text style={styles.actionTitle}>{action.chat.name}</Text>
+                <View style={styles.actionDivider} />
+                <TouchableOpacity
+                  accessible
+                  accessibilityRole="button"
+                  accessibilityLabel="Clear chat history"
+                  style={styles.actionItem}
+                  onPress={() => setAction({ chat: action.chat, confirm: 'clear' })}
+                >
+                  <Ionicons name="trash-bin-outline" size={20} color={LucidColors.onSurface} {...DECORATIVE_ICON_PROPS} />
+                  <Text style={styles.actionText}>Clear chat history</Text>
+                </TouchableOpacity>
+                <View style={styles.actionDivider} />
+                <TouchableOpacity
+                  accessible
+                  accessibilityRole="button"
+                  accessibilityLabel="Delete chat"
+                  style={styles.actionItem}
+                  onPress={() => setAction({ chat: action.chat, confirm: 'delete' })}
+                >
+                  <Ionicons name="trash-outline" size={20} color={LucidColors.errorText} {...DECORATIVE_ICON_PROPS} />
+                  <Text style={[styles.actionText, styles.actionDestructive]}>Delete chat</Text>
+                </TouchableOpacity>
+                <View style={styles.actionDivider} />
+                <TouchableOpacity
+                  accessible
+                  accessibilityRole="button"
+                  accessibilityLabel="Cancel"
+                  style={styles.actionCancelItem}
+                  onPress={closeActions}
+                >
+                  <Text style={styles.actionCancelText}>Cancel</Text>
+                </TouchableOpacity>
+              </ScrollView>
+            )}
+          </View>
         </View>
       </PrivacyModal>
     </View>
@@ -536,7 +615,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     backgroundColor: LucidColors.surfaceContainerLowest,
     borderRadius: 9999,
     borderWidth: 1,
-    borderColor: LucidColors.outlineVariant,
+    borderColor: LucidColors.outline,
   },
   searchFocused: {
     borderColor: LucidColors.primary,
@@ -769,6 +848,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   },
   headerInner: {
     flex: 1,
+    minHeight: HEADER_CONTENT_HEIGHT,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
@@ -782,6 +862,10 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   },
   headerAvatarWrapper: {
     position: 'relative',
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   headerAvatar: {
     width: 40,
@@ -802,9 +886,9 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     gap: 4,
   },
   headerIconBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    minWidth: 44,
+    minHeight: 44,
+    borderRadius: 22,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -829,6 +913,9 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   },
 
   // ── Chat Management Action Sheet ──────────────────────────────────────────
+  actionModalHost: {
+    flex: 1,
+  },
   actionOverlay: {
     flex: 1,
     backgroundColor: 'rgba(0, 0, 0, 0.55)',

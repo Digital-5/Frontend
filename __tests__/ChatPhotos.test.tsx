@@ -538,3 +538,17 @@ test('a sent text bubble draws its time once; the space reserved for it has no g
   const spacer = screen.getByLabelText('Hi, 12:34, Sent to server').findByProps({ importantForAccessibility: 'no' });
   expect(spacer.props.children).toMatch(/^\s+$/);
 });
+
+test('sending a photo clears any active replyingTo preview bar', async () => {
+  jest.mocked(Messenger.getMessages).mockResolvedValue([{ id: 'm1', text: 'Quote me', isSent: false, timestamp: 1 }]);
+  jest.mocked(pickChatPhoto).mockResolvedValue('/9j/');
+  await openChat();
+
+  await act(async () => { fireEvent(screen.getByText('Quote me'), 'longPress'); });
+  await tap(screen.getByText('Reply'));
+  expect(screen.getByText('Replying to Friend')).toBeTruthy();
+
+  await tap(choose());
+  expect(Messenger.sendPhoto).toHaveBeenCalledWith('peer', '/9j/');
+  expect(screen.queryByText('Replying to Friend')).toBeNull();
+});

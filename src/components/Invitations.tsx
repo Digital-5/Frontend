@@ -24,7 +24,7 @@ const errorMessages = {
   share: 'Could not share the code. Try Copy instead.',
 };
 type Operation = keyof typeof errorMessages;
-type Notice = { text: string; isError?: boolean; isCopied?: boolean };
+type Notice = { text: string; tone?: 'info' | 'error' | 'copied' };
 const hasExpired = (invite: Invitation) => invite.expiresAt <= Date.now();
 
 export default function Invitations({ actions: { onLoad, onCreate, onCancel }, disabled = false }: {
@@ -32,12 +32,13 @@ export default function Invitations({ actions: { onLoad, onCreate, onCancel }, d
 }) {
   const styles = useStyles();
   const colors = palettes[useTheme()];
+  const webHeading = Platform.OS === 'web' ? { 'aria-level': 3 } : undefined;
   // An unknown local invitation must not be overwritten without confirmation.
   const [invite, setInvite] = useState<DisplayedInvitation | null>();
   const [isConfirming, setIsConfirming] = useState(false);
   const [pending, setPending] = useState<Operation | null>('load');
   const [notice, setNotice] = useState<Notice | null>(null);
-  const active = useRef<symbol | null>(null);
+  const active = useRef<{ id: symbol; operation: Operation } | null>(null);
   const locked = disabled || !!pending;
   const deferBusy = !disabled && !!pending;
   const [codeOpacity] = useState(() => new Animated.Value(1));
@@ -93,17 +94,20 @@ export default function Invitations({ actions: { onLoad, onCreate, onCancel }, d
     return finish;
   }, [codeOpacity, disabled, invite, reduceMotion]);
 
-  const expire = useCallback(() => {
+  const expire = useCallback((forceNotice = false) => {
     setInvite(null);
     setIsConfirming(false);
-    setNotice({ text: 'Invitation expired.' });
+    if (!forceNotice && active.current?.operation === 'create') return;
+    active.current = null;
+    setPending(null);
+    setNotice({ text: 'Invitation expired.', tone: 'info' });
   }, []);
 
   const run = useCallback(async (operation: Operation, current?: Invitation) => {
     if (active.current) return;
     if (current && hasExpired(current)) return expire();
     const request = Symbol();
-    active.current = request;
+    active.current = { id: request, operation };
     setPending(operation);
     setIsConfirming(false);
     setNotice(null);
@@ -111,32 +115,36 @@ export default function Invitations({ actions: { onLoad, onCreate, onCancel }, d
       if (operation === 'load' || operation === 'create') {
         if (operation === 'load') setInvite(undefined);
         const next = await (operation === 'load' ? onLoad() : onCreate());
-        if (active.current !== request) return;
-        if (next && hasExpired(next)) return expire();
+        if (active.current?.id !== request) return;
+        if (next && hasExpired(next)) return expire(true);
         setNotice(null);
         setInvite(next && {
           inviteCode: next.inviteCode, expiresAt: next.expiresAt, created: operation === 'create',
         });
       } else if (operation === 'cancel') {
         await onCancel();
-        if (active.current !== request) return;
+        if (active.current?.id !== request) return;
         setInvite(null);
-        setNotice({ text: 'Invitation cancelled.' });
+        setNotice({ text: 'Invitation cancelled.', tone: 'info' });
       } else if (operation === 'copy' && current) {
         const copied = await Clipboard.setStringAsync(current.inviteCode);
-        if (active.current !== request) return;
+        if (active.current?.id !== request) return;
         if (hasExpired(current)) return expire();
-        setNotice(copied ? { text: 'Code copied.', isCopied: true } : { text: errorMessages.copy, isError: true });
+        setNotice(copied ? { text: 'Code copied.', tone: 'copied' } : { text: errorMessages.copy, tone: 'error' });
       } else if (operation === 'share' && current) {
         await Share.share({ message: current.inviteCode });
       }
     } catch (error) {
-      if (active.current !== request) return;
-      if (current && hasExpired(current)) return expire();
+      if (active.current?.id !== request) return;
+      if (current && hasExpired(current)) {
+        if (operation !== 'create') return expire();
+        setInvite(null);
+        setIsConfirming(false);
+      }
       const limited = error instanceof ApiError && error.status === 429;
-      setNotice({ text: limited ? 'Invitation limit reached. Try again later.' : errorMessages[operation], isError: true });
+      setNotice({ text: limited ? 'Invitation limit reached. Try again later.' : errorMessages[operation], tone: 'error' });
     } finally {
-      if (active.current === request) {
+      if (active.current?.id === request) {
         active.current = null;
         setPending(null);
       }
@@ -149,7 +157,7 @@ export default function Invitations({ actions: { onLoad, onCreate, onCancel }, d
   }, [run]);
 
   useEffect(() => {
-    if (!notice?.isCopied) return;
+    if (notice?.tone !== 'copied') return;
     const timer = setTimeout(() => setNotice(current => current === notice ? null : current), 3000);
     return () => clearTimeout(timer);
   }, [notice]);
@@ -173,31 +181,41 @@ export default function Invitations({ actions: { onLoad, onCreate, onCancel }, d
   return (
     <View style={styles.panel}>
       <View style={styles.heading}>
-        <Text accessibilityRole="header" style={styles.title}>Invite someone</Text>
+        <Text accessibilityRole="header" {...webHeading} style={styles.title}>Invite someone</Text>
         <Text textBreakStrategy="balanced" style={styles.text}>Share with one person you trust.</Text>
       </View>
       {invite === null && (
         <View style={styles.details}>
-          <View aria-hidden><Icon name="clock" size={18} color={colors.primary} /></View>
+          <View accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" aria-hidden>
+            <Icon name="clock" size={18} color={colors.primary} />
+          </View>
           <Text textBreakStrategy="balanced" style={styles.validity}>One use. Expires in 7 days.</Text>
         </View>
       )}
       {invite && (
         <View style={styles.codeArea}>
-          <Text accessibilityLiveRegion="polite" style={[styles.codeLabel, notice?.isCopied && styles.success]}>
-            {notice?.isCopied ? notice.text : 'Single-use code'}
-          </Text>
+          <Text style={styles.codeLabel}>Single-use code</Text>
           <Animated.Text selectable={false} textBreakStrategy="balanced" style={[styles.code, { opacity: codeOpacity }]}>
             {invite.inviteCode}
           </Animated.Text>
           <Text textBreakStrategy="balanced" style={styles.expiry}>Expires {new Date(invite.expiresAt).toLocaleString()}</Text>
         </View>
       )}
-      {(pending === 'load' || (notice && !notice.isCopied)) && (
-        <Text accessibilityLiveRegion="polite" style={[styles.text, notice?.isError && styles.error]}>
-          {pending === 'load' ? 'Loading invitation…' : notice?.text}
-        </Text>
+      {pending === 'load' && (
+        <Text style={styles.text}>Loading invitation…</Text>
       )}
+      <Text
+        testID="invitations-notice"
+        accessibilityRole={notice?.tone === 'error' ? 'alert' : undefined}
+        accessibilityLiveRegion="polite"
+        style={[
+          styles.notice,
+          notice?.tone === 'error' && styles.error,
+          notice?.tone === 'copied' && styles.success,
+        ]}
+      >
+        {notice?.text ?? ''}
+      </Text>
       {invite === undefined && !pending && (
         <ActionButton label="Retry" variant="secondary" disabled={disabled} onPress={() => void run('load')} />
       )}
@@ -223,7 +241,7 @@ export default function Invitations({ actions: { onLoad, onCreate, onCancel }, d
               icon="share" disabled={locked} busy={pending === 'share'}
               onPress={() => void run('share', invite)} />
             <ActionButton label="Copy" accessibilityLabel="Copy code" accessibilityUserInputLabels={['Copy', 'Copy code']}
-              icon={notice?.isCopied ? 'checkmark-single' : 'copy'}
+              icon={notice?.tone === 'copied' ? 'checkmark-single' : 'copy'}
               variant="secondary" disabled={locked} busy={pending === 'copy'} onPress={() => void run('copy', invite)} />
           </ActionRow>
           <View style={styles.managementActions}>
@@ -251,6 +269,7 @@ const useStyles = themedStyles(colors => StyleSheet.create({
   heading: { gap: 4 },
   title: { fontFamily: LucidFonts.manropeBold, fontSize: 18, lineHeight: 24, color: colors.onSurface },
   text: { ...LucidTypeScale.bodyMd, color: colors.onSurfaceVariant },
+  notice: { ...LucidTypeScale.bodyMd, color: colors.onSurfaceVariant, minHeight: 20 },
   details: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   validity: { ...LucidTypeScale.bodyMdMedium, flexShrink: 1, color: colors.onSurface },
   warning: { ...LucidTypeScale.bodyMdMedium, color: colors.onSurface },

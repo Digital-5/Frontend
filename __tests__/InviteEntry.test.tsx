@@ -3,6 +3,7 @@ import { act, fireEvent, render, renderHook, screen } from '@testing-library/rea
 import { AppState, Platform, type AppStateStatus } from 'react-native';
 import { accountInactive, ApiError, requireRelayAccess, setRelayAccess, type AccountAccess } from '../src/service/api';
 import * as Messenger from '../src/service/Messenger';
+import { palettes } from '../src/theme/lucidColors';
 import { ThemeContext } from '../src/theme/useTheme';
 import ActivationView from '../src/views/ActivationView';
 import SignupView from '../src/views/SignupView';
@@ -226,6 +227,185 @@ describe('Invite entry', () => {
     await act(async () => finish());
     expect(control('Continue')).toBeEnabled();
   });
+
+  test('InviteScreen announces server errors with role alert and scrolls to top respecting reduced motion', async () => {
+    const native = jest.requireMock<Record<string, unknown>>('react-native');
+    let onReduceMotionChange: ((enabled: boolean) => void) | undefined;
+    native.AccessibilityInfo = {
+      isReduceMotionEnabled: jest.fn().mockResolvedValue(false),
+      addEventListener: jest.fn((event: string, listener: (enabled: boolean) => void) => {
+        if (event === 'reduceMotionChanged') onReduceMotionChange = listener;
+        return { remove: jest.fn() };
+      }),
+    };
+    const scrollTo = jest.fn();
+    const createNodeMock = (node: { props: unknown }) =>
+      (node.props as Record<string, unknown> | undefined)?.keyboardShouldPersistTaps === 'handled' ? { scrollTo } : null;
+    const baseProps = {
+      username: 'user123',
+      onSubmit: jest.fn(),
+      onRefresh: jest.fn(),
+      onOpenSettings: jest.fn(),
+    };
+
+    try {
+      const view = render(<ActivationView {...baseProps} />, { createNodeMock });
+      await act(async () => {});
+      expect(scrollTo).not.toHaveBeenCalled();
+      expect(screen.queryByRole('alert')).toBeNull();
+
+      view.rerender(<ActivationView {...baseProps} error="First error" />);
+      expect(screen.getByRole('alert')).toHaveTextContent('First error');
+      expect(scrollTo).toHaveBeenCalledTimes(1);
+      expect(scrollTo).toHaveBeenLastCalledWith({ y: 0, animated: true });
+
+      // Rerendering with the same error does not scroll again.
+      view.rerender(<ActivationView {...baseProps} error="First error" />);
+      expect(scrollTo).toHaveBeenCalledTimes(1);
+
+      // Clearing the error does not scroll.
+      view.rerender(<ActivationView {...baseProps} error={undefined} />);
+      expect(scrollTo).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('alert')).toBeNull();
+
+      // Enabling reduce motion makes the next error scroll non-animated.
+      act(() => { onReduceMotionChange?.(true); });
+      view.rerender(<ActivationView {...baseProps} error="Rate limited" />);
+      expect(screen.getByRole('alert')).toHaveTextContent('Rate limited');
+      expect(scrollTo).toHaveBeenCalledTimes(2);
+      expect(scrollTo).toHaveBeenLastCalledWith({ y: 0, animated: false });
+
+      act(() => { onReduceMotionChange?.(false); });
+      view.unmount();
+    } finally {
+      delete native.AccessibilityInfo;
+    }
+  });
+
+  test('scales the display title at large fontScale so Activate your account stays on word boundaries', () => {
+    const flattenStyle = (style: unknown) =>
+      Object.assign({}, ...[style].flat(Infinity).filter(Boolean)) as Record<string, unknown>;
+    const native = jest.requireMock<typeof import('react-native')>('react-native');
+    const dims = jest.spyOn(native, 'useWindowDimensions');
+    const props = { username: 'user123', onSubmit: jest.fn(), onRefresh: jest.fn(), onOpenSettings: jest.fn() };
+
+    dims.mockReturnValue({ width: 360, height: 800, scale: 2, fontScale: 1 });
+    const view = render(<ActivationView {...props} />);
+    const defaultTitle = screen.getByRole('header', { name: 'Activate your account' });
+    expect(flattenStyle(defaultTitle.props.style).fontSize).toBe(40);
+    expect(defaultTitle.props.maxFontSizeMultiplier).toBe(1.4);
+
+    dims.mockReturnValue({ width: 320, height: 640, scale: 2, fontScale: 2 });
+    view.rerender(<ActivationView {...props} />);
+    const largeTitle = screen.getByRole('header', { name: 'Activate your account' });
+    expect(flattenStyle(largeTitle.props.style).fontSize).toBe(28);
+    expect(largeTitle.props.maxFontSizeMultiplier).toBe(1.4);
+  });
+
+  test.each(['dark', 'light'] as const)('EntryField meets WCAG 1.4.11 idle border contrast and keeps a 2px focus ring when invalid in %s mode', async (mode) => {
+    const flattenStyle = (style: unknown) =>
+      Object.assign({}, ...[style].flat(Infinity).filter(Boolean)) as Record<string, unknown>;
+    const contrast = (a: string, b: string) => {
+      const lum = (hex: string) => {
+        const [r, g, bl] = [1, 3, 5]
+          .map(i => parseInt(hex.slice(i, i + 2), 16) / 255)
+          .map(c => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+        return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+      };
+      const x = lum(a);
+      const y = lum(b);
+      return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+    };
+
+    const colors = palettes[mode];
+    render(
+      <ThemeContext.Provider value={mode}>
+        <SignupView onSubmit={jest.fn()} />
+      </ThemeContext.Provider>,
+    );
+    const input = control('Invite code');
+    const borderStyle = () => flattenStyle(input.parent?.props.style);
+
+    // Idle border uses outline, passing WCAG 1.4.11 (>= 3:1) against both outer surface and field fill.
+    expect(borderStyle()).toMatchObject({ borderWidth: 1, borderColor: colors.outline });
+    expect(contrast(colors.outline, colors.surface)).toBeGreaterThanOrEqual(3);
+    expect(contrast(colors.outline, colors.surfaceContainerHigh)).toBeGreaterThanOrEqual(3);
+
+    // Focused valid border uses 2px primary.
+    fireEvent(input, 'focus');
+    expect(borderStyle()).toMatchObject({ borderWidth: 2, borderColor: colors.primary });
+
+    // Blur and submit invalid code -> unfocused invalid border is 1px errorText.
+    fireEvent(input, 'blur');
+    fireEvent.changeText(control('Username'), 'user123');
+    fireEvent.changeText(input, 'bad');
+    await tap('Create account');
+    expect(borderStyle()).toMatchObject({ borderWidth: 1, borderColor: colors.errorText });
+
+    // Focusing an invalid field visibly distinguishes it with a 2px errorText border.
+    fireEvent(input, 'focus');
+    expect(borderStyle()).toMatchObject({ borderWidth: 2, borderColor: colors.errorText });
+  });
+
+  test('return-key flow advances from Username without blurring and submits from Invite code on Done', async () => {
+    const onSignupSubmit = jest.fn();
+    const codeFocus = jest.fn();
+    const createNodeMock = (node: { props: unknown }) =>
+      (node.props as Record<string, unknown> | undefined)?.accessibilityLabel === 'Invite code' ? { focus: codeFocus } : null;
+
+    render(<SignupView onSubmit={onSignupSubmit} />, { createNodeMock });
+    const username = control('Username');
+    const code = control('Invite code');
+    expect(username.props.returnKeyType).toBe('next');
+    expect(username.props.submitBehavior).toBe('submit');
+    expect(code.props.returnKeyType).toBe('done');
+
+    fireEvent.changeText(username, 'user123');
+    fireEvent(username, 'submitEditing');
+    expect(codeFocus).toHaveBeenCalledTimes(1);
+
+    fireEvent.changeText(code, inviteCode);
+    await act(async () => { fireEvent(code, 'submitEditing'); });
+    expect(onSignupSubmit).toHaveBeenCalledTimes(1);
+    expect(onSignupSubmit).toHaveBeenCalledWith({ username: 'user123', inviteCode });
+  });
+
+  test('exposes the D5 logo as an accessible image and hides the decorative Settings icon', () => {
+    render(<ActivationView username="user123" onSubmit={jest.fn()} onRefresh={jest.fn()} onOpenSettings={jest.fn()} />);
+    const logo = screen.getByRole('image', { name: 'D5' });
+    expect(logo.props.accessible).toBe(true);
+    expect(logo.props.accessibilityRole).toBe('image');
+
+    const settingsButton = screen.getByRole('button', { name: 'Settings' });
+    const iconWrapper = settingsButton.children[0];
+    expect(typeof iconWrapper).toBe('object');
+    if (typeof iconWrapper === 'object' && iconWrapper !== null) {
+      expect(iconWrapper.props['aria-hidden']).toBe(true);
+      expect(iconWrapper.props.accessibilityElementsHidden).toBe(true);
+      expect(iconWrapper.props.importantForAccessibility).toBe('no-hide-descendants');
+    }
+  });
+
+  test('same-tick submit immediately after Paste checks running synchronously and never flashes invalid error', async () => {
+    const onSubmit = jest.fn();
+    let finishPaste!: (value: string) => void;
+    getStringAsync.mockReturnValueOnce(new Promise(resolve => { finishPaste = resolve; }));
+
+    render(<ActivationView username="user123" onSubmit={onSubmit} onRefresh={jest.fn()} onOpenSettings={jest.fn()} />);
+    act(() => {
+      fireEvent.press(control('Paste'));
+      fireEvent.press(control('Activate account'));
+    });
+
+    expect(screen.queryByText(/invalid or expired/i)).toBeNull();
+    expect(control('Invite code')).toHaveProp('aria-invalid', false);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    await act(async () => { finishPaste(inviteCode); });
+    expect(control('Invite code')).toHaveDisplayValue(inviteCode);
+    expect(screen.getByText('Code pasted.')).toBeVisible();
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
 });
 
 describe('Account access claim feedback', () => {
@@ -348,6 +528,148 @@ describe('Account access claim feedback', () => {
     });
     expect(result.current.access).toEqual(grace);
     expect(result.current.claimError).toBe(expectedMessage);
+  });
+
+  test('GRACE mode keeps access and claimError intact on offline resume, offline relay error, and 429, while still denying on 401', async () => {
+    const foreground = foregroundEvent();
+    const invalid = 'This code is invalid or has expired. Ask for a new one.';
+    jest.mocked(Messenger.refreshAccess)
+      .mockResolvedValueOnce(grace)
+      .mockRejectedValueOnce(new ApiError(0, 'offline'))
+      .mockRejectedValueOnce(new ApiError(429, 'rate limited'))
+      .mockRejectedValueOnce(new ApiError(401, 'unauthorized'));
+    jest.mocked(Messenger.claimInvite)
+      .mockRejectedValueOnce(new ApiError(400, 'invalid', { code: 'INVITE_INVALID' }));
+
+    const { result } = renderHook(() => useAccountAccess('user-1', stableOnError));
+    await act(async () => {});
+    expect(result.current.access).toEqual(grace);
+
+    await act(async () => { await result.current.claim(inviteCode); });
+    expect(result.current.claimError).toBe(invalid);
+
+    // Offline foreground resume in GRACE must keep access=grace and local=undefined (never bounce to offline ChatOverview).
+    await foreground();
+    expect(result.current.access).toEqual(grace);
+    expect(result.current.local).toBeUndefined();
+    expect(result.current.claimError).toBe(invalid);
+    expect(requireRelayAccess).toThrow();
+
+    // Offline/5xx relay error in GRACE must also keep access=grace and local=undefined.
+    act(() => { result.current.onRelayError(new ApiError(503, 'unavailable')); });
+    expect(result.current.access).toEqual(grace);
+    expect(result.current.local).toBeUndefined();
+    expect(result.current.claimError).toBe(invalid);
+
+    // 429 during foreground resume must not bounce off ActivationView to "Could not check access".
+    await foreground();
+    expect(result.current.access).toEqual(grace);
+    expect(result.current.local).toBeUndefined();
+    expect(result.current.claimError).toBe(invalid);
+
+    // 401 denial must still revoke access and transition to denied.
+    await foreground();
+    expect(result.current.access).toBeNull();
+    expect(result.current.accessFailure).toBe('denied');
+    expect(requireRelayAccess).toThrow();
+  });
+
+  test('onAccountInactive while claimInvite is in flight does not drop the claim error or success result', async () => {
+    let rejectFirstClaim!: (error: unknown) => void;
+    let resolveSecondClaim!: (access: AccountAccess) => void;
+    jest.mocked(Messenger.refreshAccess)
+      .mockResolvedValueOnce(grace)
+      .mockResolvedValue(restricted);
+    jest.mocked(Messenger.claimInvite)
+      .mockReturnValueOnce(new Promise((_, reject) => { rejectFirstClaim = reject; }))
+      .mockReturnValueOnce(new Promise(resolve => { resolveSecondClaim = resolve; }));
+
+    const { result } = renderHook(() => useAccountAccess('user-1', stableOnError));
+    await act(async () => {});
+    expect(result.current.access).toEqual(grace);
+    expect(Messenger.refreshAccess).toHaveBeenCalledTimes(1);
+
+    // Start first claim; a concurrent relay 403 ACCOUNT_INACTIVE fires while it is in flight.
+    let firstClaim!: Promise<void>;
+    act(() => { firstClaim = result.current.claim(inviteCode); });
+    act(() => { accountInactive(); });
+    // Must not start a competing refreshAccess that overwrites latest.current.
+    expect(Messenger.refreshAccess).toHaveBeenCalledTimes(1);
+    expect(result.current.access?.canClaimInvite).toBe(true);
+    expect(result.current.access?.canUseApp).toBe(false);
+    expect(requireRelayAccess).toThrow();
+
+    await act(async () => {
+      rejectFirstClaim(new ApiError(400, 'invalid', { code: 'INVITE_INVALID' }));
+      await firstClaim;
+    });
+    expect(result.current.claimError).toBe('This code is invalid or has expired. Ask for a new one.');
+    expect(result.current.isChecking).toBe(false);
+
+    // Start second claim; even if accountInactive fires again mid-flight, the winning claim still unlocks.
+    setRelayAccess(true);
+    let secondClaim!: Promise<void>;
+    act(() => { secondClaim = result.current.claim(inviteCode); });
+    act(() => { accountInactive(); });
+    expect(Messenger.refreshAccess).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveSecondClaim(verified);
+      await secondClaim;
+    });
+    expect(result.current.access).toEqual(verified);
+    expect(result.current.claimError).toBeUndefined();
+    expect(result.current.isChecking).toBe(false);
+    expect(requireRelayAccess).not.toThrow();
+  });
+
+  test.each([
+    ['ENFORCED restricted', restricted],
+    ['GRACE', grace],
+  ] as const)('explicit Check again during %s surfaces inline feedback on offline, 503, and 429 without leaving ActivationView', async (_, initialAccess) => {
+    jest.mocked(Messenger.refreshAccess)
+      .mockResolvedValueOnce(initialAccess)
+      .mockRejectedValueOnce(new ApiError(0, 'offline'))
+      .mockRejectedValueOnce(new ApiError(503, 'unavailable'))
+      .mockRejectedValueOnce(new ApiError(429, 'too many'))
+      .mockResolvedValueOnce(initialAccess);
+
+    const { result } = renderHook(() => useAccountAccess('user-1', stableOnError));
+    await act(async () => {});
+    expect(result.current.access).toEqual(initialAccess);
+    expect(result.current.claimError).toBeUndefined();
+
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.access).toEqual(initialAccess);
+    expect(result.current.claimError).toBe('Could not confirm account access. Check your connection and try again.');
+
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.access).toEqual(initialAccess);
+    expect(result.current.claimError).toBe('Could not confirm account access. Check your connection and try again.');
+
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.access).toEqual(initialAccess);
+    expect(result.current.claimError).toBe('Too many attempts. Wait a moment and try again.');
+
+    // Once Check again succeeds, the transient check error clears.
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.access).toEqual(initialAccess);
+    expect(result.current.claimError).toBeUndefined();
+  });
+
+  test('claimInvite HTTP 400 omits username from its error message and clears on edit', async () => {
+    jest.mocked(Messenger.refreshAccess).mockResolvedValueOnce(restricted);
+    jest.mocked(Messenger.claimInvite).mockRejectedValueOnce(new ApiError(400, 'bad request'));
+
+    const { result } = renderHook(() => useAccountAccess('user-1', stableOnError));
+    await act(async () => {});
+
+    await act(async () => { await result.current.claim(inviteCode); });
+    expect(result.current.claimError).toBe('Check your invite code and try again.');
+    expect(result.current.claimError).not.toMatch(/username/i);
+
+    act(() => { result.current.onClaimEdit(); });
+    expect(result.current.claimError).toBeUndefined();
   });
 });
 

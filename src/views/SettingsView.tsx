@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Alert, AppState, Linking, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, useWindowDimensions, View } from 'react-native';
+import { AppState, KeyboardAvoidingView, Linking, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { palettes, type ThemePreference } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
@@ -73,20 +73,23 @@ function ScreenSecurityCard({ enabled, busy, onChange }: ScreenSecuritySetting) 
     }
   };
 
+  const nativeSwitchProps = Platform.OS === 'web'
+    ? undefined
+    : { accessible: true, focusable: true, accessibilityRole: 'switch' as const };
+
   return (
     <>
       <SectionHeading>Privacy</SectionHeading>
       <View style={[styles.card, styles.privacyCard]}>
         <View style={styles.switchRow}>
-          <Text accessible={false} style={styles.rowValue}>Screen security</Text>
+          <Text accessible={false} style={[styles.rowValue, styles.switchLabel]}>Screen security</Text>
           <View style={[styles.switchFrame, isFocused && styles.switchFocused]}>
             <Switch
-              accessible
-              focusable
-              accessibilityRole="switch"
+              {...nativeSwitchProps}
               accessibilityLabel="Screen security"
               accessibilityHint="Controls screenshots, screen recordings, and app-switcher previews for the chat list and signed-out settings. Sensitive screens stay protected."
               accessibilityState={{ checked: enabled, disabled: isBusy, busy: isBusy }}
+              aria-busy={isBusy}
               value={enabled}
               disabled={isBusy}
               onValueChange={change}
@@ -95,7 +98,7 @@ function ScreenSecurityCard({ enabled, busy, onChange }: ScreenSecuritySetting) 
               style={styles.securitySwitch}
             />
             {/* Keep native input and accessibility, but avoid Android's multiply tint and overhanging thumb. */}
-            <View pointerEvents="none" aria-hidden style={styles.switchFace}>
+            <View pointerEvents="none" aria-hidden style={[styles.switchFace, isBusy && styles.switchDisabled]}>
               <View testID="security-track" style={[styles.switchTrack, enabled && styles.switchTrackOn]}>
                 <View testID="security-thumb" style={[styles.switchThumb, enabled && styles.switchThumbOn]} />
               </View>
@@ -106,7 +109,7 @@ function ScreenSecurityCard({ enabled, busy, onChange }: ScreenSecuritySetting) 
           testID="screen-security-status"
           accessibilityRole={status === 'failed' ? 'alert' : undefined}
           accessibilityLiveRegion="polite"
-          style={[styles.privacyText, status === 'failed' && styles.error]}
+          style={[styles.switchStatus, status === 'failed' && styles.error]}
         >
           {status === 'failed' ? 'Could not save screen security. Try again.' : isBusy ? 'Saving…' : ''}
         </Text>
@@ -214,19 +217,22 @@ function VerboseDeliveryCard({
     }
   };
 
+  const nativeSwitchProps = Platform.OS === 'web'
+    ? undefined
+    : { accessible: true, focusable: true, accessibilityRole: 'switch' as const };
+
   return (
-    <View style={styles.card}>
+    <View style={[styles.card, styles.privacyCard]}>
       <View style={styles.switchRow}>
-        <Text accessible={false} style={[styles.rowValueSmall, styles.switchLabel]}>
+        <Text accessible={false} style={[styles.rowValue, styles.switchLabel]}>
           Show verbose delivery status labels
         </Text>
         <View style={[styles.switchFrame, isFocused && styles.switchFocused]}>
           <Switch
-            accessible
-            focusable
-            accessibilityRole="switch"
+            {...nativeSwitchProps}
             accessibilityLabel="Show verbose delivery status labels"
             accessibilityState={{ checked: enabled, disabled: isDisabled, busy: saving }}
+            aria-busy={saving}
             value={enabled}
             disabled={isDisabled}
             onValueChange={(next) => void change(next)}
@@ -234,7 +240,7 @@ function VerboseDeliveryCard({
             onBlur={() => setFocused(false)}
             style={styles.securitySwitch}
           />
-          <View pointerEvents="none" aria-hidden style={styles.switchFace}>
+          <View pointerEvents="none" aria-hidden style={[styles.switchFace, isDisabled && styles.switchDisabled]}>
             <View style={[styles.switchTrack, enabled && styles.switchTrackOn]}>
               <View style={[styles.switchThumb, enabled && styles.switchThumbOn]} />
             </View>
@@ -245,7 +251,7 @@ function VerboseDeliveryCard({
         testID="verbose-delivery-status"
         accessibilityRole={status === 'failed' ? 'alert' : undefined}
         accessibilityLiveRegion="polite"
-        style={[styles.privacyText, status === 'failed' && styles.error]}
+        style={[styles.switchStatus, status === 'failed' && styles.error]}
       >
         {status === 'failed' ? 'Could not save diagnostics setting.' : saving ? 'Saving…' : ''}
       </Text>
@@ -273,9 +279,13 @@ export default function SettingsView({
   const savingUrl = !!urlAction;
   const writing = useRef(false);
   const [savingTheme, setSavingTheme] = useState(false);
+  const savingThemeRef = useRef(false);
+  const [themeError, setThemeError] = useState('');
   const [enabling, setEnabling] = useState(false);
+  const enablingRef = useRef(false);
   const [crashReport, setCrashReport] = useState('');
   const [clearingCrash, setClearingCrash] = useState(false);
+  const clearingCrashRef = useRef(false);
   const [crashClearError, setCrashClearError] = useState('');
   const { appVersion, appBuildNumber, appId } = getAppStats();
   const hasServerAccess = !!account && !isRestricted;
@@ -308,30 +318,36 @@ export default function SettingsView({
 
   const changeTheme = async (nextPreference: ThemePreference) => {
     urlInput.current?.blur();
-    if (nextPreference === themePreference || savingTheme) return;
+    if (nextPreference === themePreference || savingThemeRef.current) return;
+    savingThemeRef.current = true;
     setSavingTheme(true);
+    setThemeError('');
     try {
       await onChangeTheme(nextPreference);
     } catch (e) {
       onError('Save appearance', e);
-      Alert.alert('Could not save appearance', errorText(e));
+      setThemeError(`Could not save appearance. ${errorText(e)}`);
     } finally {
+      savingThemeRef.current = false;
       setSavingTheme(false);
     }
   };
 
   const enableNotifications = async () => {
-    if (!notifications || enabling) return;
+    if (!notifications || enablingRef.current) return;
+    enablingRef.current = true;
     setEnabling(true);
     try {
       await notifications.onEnable();
     } finally {
+      enablingRef.current = false;
       setEnabling(false);
     }
   };
 
   const clearCrash = async () => {
-    if (clearingCrash) return;
+    if (clearingCrashRef.current) return;
+    clearingCrashRef.current = true;
     setClearingCrash(true);
     setCrashClearError('');
     try {
@@ -341,15 +357,20 @@ export default function SettingsView({
       onError('Clear crash report', e);
       setCrashClearError(`Could not clear crash report. ${errorText(e)}`);
     } finally {
+      clearingCrashRef.current = false;
       setClearingCrash(false);
     }
   };
 
   return (
-    <View style={styles.container} onTouchEnd={event => {
-      // Android Back can hide the keyboard without blurring the field.
-      if (event.target !== urlInput.current) urlInput.current?.blur();
-    }}>
+    <KeyboardAvoidingView
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      style={[styles.container, { paddingLeft: insets.left ?? 0, paddingRight: insets.right ?? 0 }]}
+      onTouchEnd={event => {
+        // Android Back can hide the keyboard without blurring the field.
+        if (event.target !== urlInput.current) urlInput.current?.blur();
+      }}
+    >
       <ScreenHeader title="Settings" onBack={onBack} />
 
       <ScrollView
@@ -390,6 +411,14 @@ export default function SettingsView({
           {themePreference === 'system' && (
             <Text style={styles.hint}>Currently: {THEME_LABELS[mode]}</Text>
           )}
+          <Text
+            testID="theme-save-error"
+            accessibilityRole={themeError ? 'alert' : undefined}
+            accessibilityLiveRegion="polite"
+            style={[styles.rowValueSmall, styles.error]}
+          >
+            {themeError}
+          </Text>
         </View>
 
         {screenSecurity && <ScreenSecurityCard {...screenSecurity} />}
@@ -441,7 +470,9 @@ export default function SettingsView({
               <Text selectable style={styles.rowValue}>{account.username}</Text>
               {invitations && (
                 <View accessible accessibilityLabel="Verified account" style={styles.verified}>
-                  <Icon name="verify" size={17} color={colors.primary} />
+                  <View accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" aria-hidden>
+                    <Icon name="verify" size={17} color={colors.primary} />
+                  </View>
                   <Text style={styles.verifiedText}>Verified account</Text>
                 </View>
               )}
@@ -579,7 +610,7 @@ export default function SettingsView({
           </Text>
         </View>
       </ScrollView>
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 
@@ -601,6 +632,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   card: { backgroundColor: LucidColors.surfaceContainerLow, borderRadius: 16, padding: 16 },
   privacyCard: { gap: 8 },
   privacyText: { ...LucidTypeScale.bodyMd, color: LucidColors.onSurfaceVariant },
+  switchStatus: { ...LucidTypeScale.bodyMd, color: LucidColors.onSurfaceVariant, minHeight: 20 },
   switchRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   switchLabel: { flexShrink: 1 },
   switchFrame: { borderRadius: 14, borderWidth: 2, borderColor: LucidColors.surfaceContainerLow, paddingHorizontal: 4 },
@@ -610,6 +642,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center',
     backgroundColor: LucidColors.surfaceContainerLow, borderRadius: 12,
   },
+  switchDisabled: { opacity: 0.5 },
   switchTrack: {
     width: 48, height: 28, padding: 3, borderRadius: 14, borderWidth: 1,
     alignItems: 'flex-start', justifyContent: 'center',

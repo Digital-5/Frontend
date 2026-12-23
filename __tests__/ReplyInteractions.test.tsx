@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import { Platform, StyleSheet, Text } from 'react-native';
 import ChatView, {
+  COPY_FEEDBACK_DURATION_MS,
   FALLBACK_ITEM_HEIGHT,
   JUMP_HIGHLIGHT_DURATION_MS,
   SCROLL_RETRY_DELAY_MS,
@@ -22,6 +23,8 @@ import { chatProps } from '../test/chatProps';
 const mockScrollToIndex = jest.fn();
 const mockScrollToOffset = jest.fn();
 const mockSpring = jest.fn((..._args: unknown[]) => ({ start: jest.fn(), stop: jest.fn() }));
+const mockReduceMotionListeners = new Set<(enabled: boolean) => void>();
+const mockIsReduceMotionEnabled = jest.fn<Promise<boolean>, []>(() => new Promise(() => {}));
 let lastFlatListProps: any = null;
 
 jest.mock('react-native', () => {
@@ -81,7 +84,15 @@ jest.mock('react-native', () => {
     },
     Keyboard: { addListener: () => ({ remove() {} }) },
     Alert: { alert: jest.fn() },
+    AccessibilityInfo: {
+      isReduceMotionEnabled: () => mockIsReduceMotionEnabled(),
+      addEventListener: (event: string, listener: (enabled: boolean) => void) => {
+        if (event === 'reduceMotionChanged') mockReduceMotionListeners.add(listener);
+        return { remove: () => { mockReduceMotionListeners.delete(listener); } };
+      },
+    },
     useColorScheme: () => 'dark',
+    useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }),
     Animated: {
       View: 'AnimatedView',
       Value: MockAnimatedValue,
@@ -194,11 +205,15 @@ function getIndicatorForRow(messageId: string) {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockIsReduceMotionEnabled.mockImplementation(() => new Promise(() => {}));
   lastFlatListProps = null;
   Platform.OS = 'ios';
 });
 
 afterEach(() => {
+  act(() => {
+    mockReduceMotionListeners.forEach((listener) => listener(false));
+  });
   jest.useRealTimers();
 });
 
@@ -277,7 +292,10 @@ describe('ChatView tap quote to jump to original message', () => {
       `Reply to Alice: Original text, Replying back, ${formatMessageTime(4000)}, Sent to server`,
     );
     expect(replyBody.props.accessibilityRole).toBeUndefined();
-    expect(replyBody.props.accessibilityActions).toEqual([{ name: 'options', label: 'Message options' }]);
+    expect(replyBody.props.accessibilityActions).toEqual([
+      { name: 'options', label: 'Message options' },
+      { name: 'reply', label: 'Reply' },
+    ]);
 
     const plainBubble = screen.getByTestId('message-row-m1').findByType('Pressable' as any);
     expect(plainBubble.props.accessible).toBe(true);
@@ -574,6 +592,41 @@ describe('ChatView tap quote to jump to original message', () => {
     expect(mockScrollToOffset).not.toHaveBeenCalled();
     expect(StyleSheet.flatten(screen.getByTestId('message-row-m-missing-id').props.style).backgroundColor).toBeUndefined();
     expect(StyleSheet.flatten(screen.getByTestId('message-row-m-deleted-target').props.style).backgroundColor).toBeUndefined();
+  });
+
+  it('shows a brief polite status toast when jumping to a deleted or unmatched original message and clears it on timer or peer switch', () => {
+    jest.useFakeTimers();
+    const messages = [
+      textMsg({
+        id: 'm-deleted-target',
+        text: 'Reply to deleted',
+        isSent: false,
+        replyTo: { id: 'deleted-123', author: 'Bob', snippet: 'Gone forever' },
+      }),
+    ];
+    const { rerender, unmount } = renderChat(messages, { peer: 'peer-1' });
+
+    fireEvent.press(screen.getByLabelText('Reply to Bob: Gone forever. Jump to original message'));
+    const toast = screen.getByText('Original message is no longer in this chat');
+    expect(toast.props.accessibilityLiveRegion).toBe('polite');
+
+    act(() => { jest.advanceTimersByTime(COPY_FEEDBACK_DURATION_MS - 1); });
+    expect(screen.getByText('Original message is no longer in this chat')).toBeTruthy();
+
+    act(() => { jest.advanceTimersByTime(1); });
+    expect(screen.queryByText('Original message is no longer in this chat')).toBeNull();
+
+    // Peer switch clears active jumpNotice immediately
+    fireEvent.press(screen.getByLabelText('Reply to Bob: Gone forever. Jump to original message'));
+    expect(screen.getByText('Original message is no longer in this chat')).toBeTruthy();
+    rerender(buildChatElement(messages, { peer: 'peer-2' }).element);
+    expect(screen.queryByText('Original message is no longer in this chat')).toBeNull();
+
+    // Unmount while timer is active cleans up cleanly
+    fireEvent.press(screen.getByLabelText('Reply to Bob: Gone forever. Jump to original message'));
+    expect(screen.getByText('Original message is no longer in this chat')).toBeTruthy();
+    unmount();
+    act(() => { jest.advanceTimersByTime(COPY_FEEDBACK_DURATION_MS + 500); });
   });
 
   it('calls stopPropagation on quote press/long-press and preserves failed-bubble tap-to-retry and busy a11y state', async () => {
@@ -997,6 +1050,149 @@ describe('ChatView swipe-to-reply gesture and conflict guards', () => {
     expect(screen.getByText('Alice moved')).toBeTruthy();
     expect(screen.queryByTestId('message-row-notice-1')).toBeNull();
   });
+
+  it('hides the reply indicator icon and wrapper from screen readers with aria-hidden and native hide props', () => {
+    renderChat([textMsg({ id: 'm1', text: 'Hide indicator' })]);
+    const indicator = getIndicatorForRow('m1');
+    const icon = indicator.findByType('Icon' as any);
+
+    expect(indicator.props['aria-hidden']).toBe(true);
+    expect(icon.props.accessible).toBe(false);
+    expect(icon.props.accessibilityElementsHidden).toBe(true);
+    expect(icon.props.importantForAccessibility).toBe('no-hide-descendants');
+    expect(icon.props['aria-hidden']).toBe(true);
+  });
+
+  it('rejects multi-touch and zero-touch gestures while claiming single-touch right swipes', () => {
+    renderChat([textMsg({ id: 'm1', text: 'Touch guard' })]);
+    const pan = getPanConfigForRow('m1');
+
+    expect(pan.onStartShouldSetPanResponderCapture({ nativeEvent: { pageX: 100 } })).toBe(false);
+    expect(
+      pan.onMoveShouldSetPanResponder({}, { dx: 30, dy: 0, x0: 100, moveX: 130, numberActiveTouches: 2 }),
+    ).toBe(false);
+    expect(
+      pan.onMoveShouldSetPanResponder({}, { dx: 30, dy: 0, x0: 100, moveX: 130, numberActiveTouches: 0 }),
+    ).toBe(false);
+    expect(
+      pan.onMoveShouldSetPanResponder({}, { dx: 30, dy: 0, x0: 100, moveX: 130, numberActiveTouches: 1 }),
+    ).toBe(true);
+  });
+
+  it('respects useReducedMotion by snapping translateX directly without spring and skipping indicator scale bounce', async () => {
+    mockIsReduceMotionEnabled.mockResolvedValue(true);
+    renderChat([textMsg({ id: 'm1', text: 'Reduced motion swipe' })]);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const indicator = getIndicatorForRow('m1');
+    const indicatorStyle = StyleSheet.flatten(indicator.props.style);
+    const transforms = indicatorStyle.transform as Record<string, unknown>[];
+    expect(transforms.some((entry) => 'scale' in entry)).toBe(false);
+
+    const row = screen.getByTestId('message-row-m1');
+    const swipeTarget = row.findAllByType('AnimatedView' as any).find((node: any) => node.props.__panConfig);
+    const translateX = StyleSheet.flatten(swipeTarget.props.style).transform[0].translateX;
+    const pan = swipeTarget.props.__panConfig;
+
+    act(() => {
+      pan.onPanResponderGrant();
+      pan.onPanResponderMove({}, { dx: 64, dy: 0, x0: 100, moveX: 164, numberActiveTouches: 1 });
+      pan.onPanResponderRelease({}, { dx: 64, dy: 0, x0: 100, moveX: 164, numberActiveTouches: 1 });
+    });
+
+    expect(mockSpring).not.toHaveBeenCalled();
+    expect(translateX.setValue).toHaveBeenLastCalledWith(0);
+    expect(screen.getByText('Replying to Alice')).toBeTruthy();
+
+    // Reset cached reduced motion back to false for subsequent tests.
+    await act(async () => {
+      mockReduceMotionListeners.forEach((listener) => listener(false));
+    });
+  });
+
+  it('applies userSelect none on the SwipeToReplyRow container on web only', () => {
+    Platform.OS = 'ios';
+    const { rerender } = renderChat([textMsg({ id: 'm1', text: 'Platform check' })]);
+    expect(StyleSheet.flatten(screen.getByTestId('message-row-m1').props.style).userSelect).toBeUndefined();
+
+    Platform.OS = 'web';
+    rerender(buildChatElement([textMsg({ id: 'm1', text: 'Platform check' })]).element);
+    expect(StyleSheet.flatten(screen.getByTestId('message-row-m1').props.style).userSelect).toBe('none');
+  });
+
+  it('disables swipe-to-reply while heldDraft is active or action sheet is open, and hides Reply in Message Actions during heldDraft', async () => {
+    const regular = textMsg({ id: 'm1', text: 'Normal message', isSent: false });
+    const held = textMsg({ id: 'm-held', text: 'Held draft', isSent: true, held: true });
+    const { rerender } = renderChat([regular]);
+
+    // While action sheet is open, swipe-to-reply is disabled
+    const pan = getPanConfigForRow('m1');
+    await act(async () => {
+      fireEvent(screen.getByText('Normal message'), 'longPress');
+    });
+    expect(screen.getByText('Reply')).toBeTruthy();
+    expect(
+      pan.onMoveShouldSetPanResponder({}, { dx: 30, dy: 0, x0: 100, moveX: 130, numberActiveTouches: 1 }),
+    ).toBe(false);
+    await act(async () => {
+      fireEvent.press(screen.getByText('Cancel'));
+    });
+    expect(
+      pan.onMoveShouldSetPanResponder({}, { dx: 30, dy: 0, x0: 100, moveX: 130, numberActiveTouches: 1 }),
+    ).toBe(true);
+
+    // While heldDraft is active, swipe-to-reply is disabled and Reply is hidden in Message Actions
+    rerender(buildChatElement([regular, held]).element);
+    expect(
+      getPanConfigForRow('m1').onMoveShouldSetPanResponder({}, { dx: 30, dy: 0, x0: 100, moveX: 130, numberActiveTouches: 1 }),
+    ).toBe(false);
+
+    await act(async () => {
+      fireEvent(screen.getByText('Normal message'), 'longPress');
+    });
+    expect(screen.getByText('Copy text')).toBeTruthy();
+    expect(screen.queryByText('Reply')).toBeNull();
+  });
+
+  it('resets replyingTo, actionMessage, and viewerPhoto when peer changes', async () => {
+    const m1 = textMsg({ id: 'm1', text: 'Peer 1 message', isSent: false });
+    const p1 = photoMsg({ id: 'p1', isSent: true });
+    const onLoadPhoto = jest.fn(async () => '/9j/4AAQ==');
+    const { rerender } = renderChat([m1, p1], { peer: 'peer-1', onLoadPhoto });
+
+    await screen.findByLabelText('Sent photo');
+
+    // Open reply preview and action sheet on peer-1
+    const pan = getPanConfigForRow('m1');
+    act(() => {
+      pan.onPanResponderGrant();
+      pan.onPanResponderMove({}, { dx: 64, dy: 0, x0: 100, moveX: 164, numberActiveTouches: 1 });
+      pan.onPanResponderRelease({}, { dx: 64, dy: 0, x0: 100, moveX: 164, numberActiveTouches: 1 });
+    });
+    expect(screen.getByText('Replying to Alice')).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('message-options-m1'));
+    });
+    expect(screen.getByText('Copy text')).toBeTruthy();
+
+    // Switch to peer-2 -> replyingTo and actionMessage reset immediately
+    rerender(buildChatElement([photoMsg({ id: 'p2', isSent: true })], { peer: 'peer-2', onLoadPhoto }).element);
+    expect(screen.queryByText('Replying to Alice')).toBeNull();
+    expect(screen.queryByText('Copy text')).toBeNull();
+
+    // Open photo viewer on peer-2, then switch to peer-3 -> viewerPhoto resets immediately
+    await screen.findByLabelText('Sent photo');
+    await act(async () => {
+      fireEvent.press(screen.getByHintText('Double tap to view photo'));
+    });
+    expect(screen.getByLabelText('Close photo')).toBeTruthy();
+
+    rerender(buildChatElement([textMsg({ id: 'm3', text: 'Peer 3 message' })], { peer: 'peer-3', onLoadPhoto }).element);
+    expect(screen.queryByLabelText('Close photo')).toBeNull();
+  });
 });
 
 describe.each<ThemeMode>(['light', 'dark'])('Theme support (%s mode)', (mode) => {
@@ -1040,5 +1236,14 @@ describe.each<ThemeMode>(['light', 'dark'])('Theme support (%s mode)', (mode) =>
     const iconAfter = indicatorAfter.findByType('Icon' as any);
     expect(indicatorAfterStyle.backgroundColor).toBe(colors.primaryDim);
     expect(iconAfter.props.color).toBe(colors.onAction);
+  });
+
+  it('uses minHeight without fixed height on MessageMeta so 2x scaled timestamps do not overflow', () => {
+    const timestamp = new Date(2026, 0, 1, 12, 34).getTime();
+    renderChat([textMsg({ id: 'm-meta', text: 'Scaled time', isSent: true, timestamp })], {}, mode);
+    const timeNode = screen.getByText('12:34');
+    const metaStyle = StyleSheet.flatten(timeNode.parent?.props.style);
+    expect(metaStyle.minHeight).toBe(21);
+    expect(metaStyle.height).toBeUndefined();
   });
 });

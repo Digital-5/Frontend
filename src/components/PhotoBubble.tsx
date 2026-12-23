@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Alert, Image, Platform, Pressable, StyleSheet, Text } from 'react-native';
+import { Alert, Image, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import type { ChatMessage } from '../service/Messenger';
 import { themedStyles } from '../theme/useTheme';
 import { DeliveryDeniedError, DELIVERY_DENIED_HINT } from '../service/DeliveryDenied';
@@ -16,35 +16,56 @@ type PhotoBubbleProps = {
   verboseStatus?: boolean;
 };
 
+type PhotoLoadState =
+  | { status: 'loading' }
+  | { status: 'loaded'; base64: string }
+  | { status: 'missing' };
+
 export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPress, verboseStatus = false }: PhotoBubbleProps) {
   const { id, isSent } = message;
   const state = message.photo?.state;
   const styles = useStyles();
   const textStyle = isSent ? styles.sentText : styles.receivedText;
-  const [rawBase64, setRawBase64] = useState<string | null>(null);
+  const [photoState, setPhotoState] = useState<PhotoLoadState>({ status: 'loading' });
+  const rawBase64 = photoState.status === 'loaded' ? photoState.base64 : null;
   const uri = rawBase64 ? `data:image/jpeg;base64,${rawBase64}` : null;
-  const retrying = useRef(false);
+  const [isRetrying, setIsRetrying] = useState(false);
+  const retryingRef = useRef(false);
   const mounted = useRef(false);
+  const loadedForRef = useRef(`${peer}:${id}`);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
   useEffect(() => {
     let active = true;
+    const key = `${peer}:${id}`;
+    if (loadedForRef.current !== key) {
+      loadedForRef.current = key;
+      setPhotoState({ status: 'loading' });
+    }
     onLoad(peer, id).then(data => {
-      if (active) setRawBase64(data ?? null);
-    }).catch(() => { if (active) setRawBase64(null); });
+      if (active) setPhotoState(data ? { status: 'loaded', base64: data } : { status: 'missing' });
+    }).catch(() => {
+      if (active) setPhotoState({ status: 'missing' });
+    });
     return () => { active = false; };
   }, [id, peer, state, onLoad]);
 
-  const status = sendStatus(message);
-  const retryable = canRetry(message);
-  const canOpen = !retryable && Boolean(rawBase64 && onOpen);
-  const hint = failureHint(message);
+  const effectiveMessage: ChatMessage = isRetrying && message.photo
+    ? { ...message, photo: { ...message.photo, state: 'uploading' } }
+    : message;
+  const effectiveState = effectiveMessage.photo?.state;
+  const status = sendStatus(effectiveMessage);
+  const itemCanRetry = canRetry(message);
+  const retryable = !isRetrying && itemCanRetry;
+  const canOpen = !itemCanRetry && !isRetrying && Boolean(rawBase64 && onOpen);
+  const hint = failureHint(effectiveMessage);
   // Lock immediately, including two taps before the pending state renders.
   const retry = async () => {
-    if (retrying.current) return;
-    retrying.current = true;
+    if (retryingRef.current) return;
+    retryingRef.current = true;
+    setIsRetrying(true);
     try {
       await onRetry(peer, id);
     } catch (error) {
@@ -54,7 +75,8 @@ export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPres
         else Alert.alert('Photo', text);
       }
     } finally {
-      retrying.current = false;
+      retryingRef.current = false;
+      if (mounted.current) setIsRetrying(false);
     }
   };
   const label = isSent ? 'Sent photo' : 'Received photo';
@@ -65,32 +87,84 @@ export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPres
       onOpen({ base64: rawBase64, label, timestamp: message.timestamp });
     }
   };
-  // Without an image there is nothing else to see, so say why.
-  const placeholder = isSent
-    ? (state === 'delivered' ? 'Photo unavailable' : 'Photo')
-    : (state === 'waiting' ? 'Waiting for photo' : 'Photo unavailable');
+  // Without an image there is nothing else to see, so say why (only after load resolves missing).
+  const placeholder = photoState.status === 'loading'
+    ? (!isSent && effectiveState === 'waiting' ? 'Waiting for photo' : 'Photo')
+    : isSent
+      ? (effectiveState === 'delivered' ? 'Photo unavailable' : 'Photo')
+      : (effectiveState === 'waiting' ? 'Waiting for photo' : 'Photo unavailable');
   const verboseCaption = verboseStatus && isSent
-    ? state === 'uploading' ? 'Uploading'
-      : state === 'queued' || state === 'waiting' ? 'Queued'
-      : state === 'delivered' ? 'Saved on recipient’s device'
+    ? effectiveState === 'uploading' ? 'Uploading'
+      : effectiveState === 'queued' || effectiveState === 'waiting' ? 'Queued'
+      : effectiveState === 'delivered' ? 'Saved on recipient’s device'
       : undefined
     : undefined;
-  return (
-    <Pressable disabled={!retryable && !canOpen && !onLongPress} onPress={retryable || canOpen ? handlePress : undefined} onLongPress={onLongPress} accessible
-      accessibilityRole={retryable || canOpen ? 'button' : undefined}
-      accessibilityLabel={messageAccessibilityLabel(message)}
-      accessibilityHint={state === 'permissionRequired' ? DELIVERY_DENIED_HINT :
-        retryable ? 'Double tap to retry sending' : canOpen ? 'Double tap to view photo' : undefined}
-      style={[styles.bubble, isSent ? styles.sent : styles.received,
-        status === 'failed' && styles.failed, status === 'sending' && styles.pending]}>
-      {uri ? <Image accessible accessibilityLabel={label}
-        style={styles.image} source={{ uri }} resizeMode="contain" onError={() => setRawBase64(null)} />
-        : <Text style={textStyle} accessibilityLiveRegion="polite">{placeholder}</Text>}
-      {state === 'permissionRequired' && <Text style={textStyle}>{DELIVERY_DENIED_HINT}</Text>}
+  const bubbleStyle = [
+    styles.bubble,
+    isSent ? styles.sent : styles.received,
+    status === 'failed' && styles.failed,
+    status === 'sending' && styles.pending,
+  ];
+  const a11yLabel = messageAccessibilityLabel(effectiveMessage);
+  const content = (
+    <>
+      {uri ? (
+        <Image
+          accessible
+          accessibilityLabel={label}
+          style={styles.image}
+          source={{ uri }}
+          resizeMode="contain"
+          onError={() => setPhotoState({ status: 'missing' })}
+        />
+      ) : (
+        <Text
+          style={textStyle}
+          accessibilityLiveRegion={photoState.status === 'missing' ? 'polite' : undefined}
+        >
+          {placeholder}
+        </Text>
+      )}
+      {effectiveState === 'permissionRequired' && <Text style={textStyle}>{DELIVERY_DENIED_HINT}</Text>}
       {hint ? <Text style={textStyle} accessibilityLiveRegion="polite">{hint}</Text> : null}
       {verboseCaption ? <Text style={[styles.statusCaption, textStyle]}>{verboseCaption}</Text> : null}
-      <MessageMeta timestamp={message.timestamp} status={status} color={textStyle.color}
-        style={isSent ? styles.sentMeta : styles.receivedMeta} />
+      <MessageMeta
+        timestamp={message.timestamp}
+        status={status}
+        color={textStyle.color}
+        style={isSent ? styles.sentMeta : styles.receivedMeta}
+      />
+    </>
+  );
+  const isNonInteractive = !itemCanRetry && !canOpen && !onLongPress;
+  // RN Web Pressable emits aria-disabled="true" on a role-less <div> when disabled.
+  if (Platform.OS === 'web' && isNonInteractive) {
+    return (
+      <View accessible accessibilityLabel={a11yLabel} style={bubbleStyle}>
+        {content}
+      </View>
+    );
+  }
+  const isDisabled = isRetrying || isNonInteractive;
+  return (
+    <Pressable
+      disabled={isDisabled}
+      onPress={retryable || canOpen ? handlePress : undefined}
+      onLongPress={onLongPress}
+      accessible
+      accessibilityRole={itemCanRetry || canOpen ? 'button' : undefined}
+      accessibilityState={isRetrying ? { busy: true, disabled: true } : undefined}
+      aria-busy={isRetrying}
+      accessibilityLabel={a11yLabel}
+      accessibilityHint={effectiveState === 'permissionRequired' ? DELIVERY_DENIED_HINT :
+        retryable ? 'Double tap to retry sending' : canOpen ? 'Double tap to view photo' : undefined}
+      accessibilityActions={onLongPress ? [{ name: 'options', label: 'Message options' }] : undefined}
+      onAccessibilityAction={onLongPress ? (event) => {
+        if (event.nativeEvent.actionName === 'options') onLongPress();
+      } : undefined}
+      style={bubbleStyle}
+    >
+      {content}
     </Pressable>
   );
 }

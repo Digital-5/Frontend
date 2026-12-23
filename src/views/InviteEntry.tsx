@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react';
 import {
-  Image, Keyboard, KeyboardAvoidingView, Platform, ScrollView, StyleSheet,
+  AccessibilityInfo, Image, Keyboard, KeyboardAvoidingView, Platform, ScrollView, StyleSheet,
   Text, TextInput, TouchableOpacity, useWindowDimensions, View, type TextInputProps,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -8,6 +8,7 @@ import ActionButton from '../components/ActionButton';
 import Icon from '../components/Icon';
 import { palettes } from '../theme/lucidColors';
 import LucidFonts from '../theme/lucidFonts';
+import { useReducedMotion } from '../theme/reducedMotion';
 import { themedStyles, useTheme } from '../theme/useTheme';
 
 type Action = 'paste' | 'submit' | 'refresh';
@@ -33,7 +34,7 @@ export function useInviteAction() {
     }
   };
 
-  return { current, isBusy: current !== undefined, run, navigate };
+  return { current, isBusy: current !== undefined, running, run, navigate };
 }
 
 type InviteScreenProps = {
@@ -46,13 +47,33 @@ type InviteScreenProps = {
   children: ReactNode;
 };
 
+function ReducedMotionSync({ valueRef }: { valueRef: RefObject<boolean> }) {
+  const reducedMotion = useReducedMotion();
+  valueRef.current = reducedMotion;
+  useEffect(() => {
+    valueRef.current = reducedMotion;
+  }, [reducedMotion, valueRef]);
+  return null;
+}
+
 export function InviteScreen({
   title, eyebrow, error, action, onOpenSettings, settingsTestID, children,
 }: InviteScreenProps) {
   const colors = palettes[useTheme()];
   const styles = useInviteStyles();
   const insets = useSafeAreaInsets();
+  const { fontScale = 1 } = useWindowDimensions();
+  const scrollRef = useRef<ScrollView>(null);
+  const reducedMotionRef = useRef(false);
+  const previousError = useRef<string | undefined>(undefined);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
+
+  useEffect(() => {
+    if (error && error !== previousError.current) {
+      scrollRef.current?.scrollTo({ y: 0, animated: !reducedMotionRef.current });
+    }
+    previousError.current = error;
+  }, [error]);
 
   useEffect(() => {
     if (Platform.OS !== 'android') return;
@@ -71,7 +92,9 @@ export function InviteScreen({
       // Edge-to-edge Android leaves a stale offset after the keyboard hides.
       enabled={Platform.OS === 'ios' || keyboardVisible}
     >
+      {!!AccessibilityInfo && <ReducedMotionSync valueRef={reducedMotionRef} />}
       <ScrollView
+        ref={scrollRef}
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={[styles.scroll, { paddingTop: insets.top + 32, paddingBottom: insets.bottom + 24 }]}
       >
@@ -87,16 +110,35 @@ export function InviteScreen({
             disabled={action.isBusy}
             activeOpacity={0.7}
           >
-            <Icon name="settings" size={24} color={colors.onSurfaceVariant} />
+            <View aria-hidden accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+              <Icon name="settings" size={24} color={colors.onSurfaceVariant} />
+            </View>
           </TouchableOpacity>
         )}
         <View style={styles.content}>
-          <Image source={require('../../assets/D5_icon.png')} accessibilityLabel="D5" style={styles.logo} resizeMode="cover" />
+          <Image
+            source={require('../../assets/D5_icon.png')}
+            accessible
+            accessibilityRole="image"
+            accessibilityLabel="D5"
+            style={styles.logo}
+            resizeMode="cover"
+          />
           <View>
             {eyebrow && <Text style={styles.eyebrow}>{eyebrow}</Text>}
-            <Text accessibilityRole="header" style={styles.title}>{title}</Text>
+            <Text
+              accessibilityRole="header"
+              maxFontSizeMultiplier={1.4}
+              style={[styles.title, fontScale > 1.3 && styles.compactTitle]}
+            >
+              {title}
+            </Text>
             <View accessibilityLiveRegion="polite">
-              {!!error && <Text style={[styles.body, styles.errorText, styles.serverError]}>{error}</Text>}
+              {!!error && (
+                <Text accessibilityRole="alert" style={[styles.body, styles.errorText, styles.serverError]}>
+                  {error}
+                </Text>
+              )}
             </View>
           </View>
           {children}
@@ -106,7 +148,10 @@ export function InviteScreen({
   );
 }
 
-type EntryFieldProps = Pick<TextInputProps, 'value' | 'onChangeText' | 'editable' | 'onSubmitEditing'> & {
+type EntryFieldProps = Pick<
+  TextInputProps,
+  'value' | 'onChangeText' | 'editable' | 'onSubmitEditing' | 'returnKeyType' | 'submitBehavior'
+> & {
   inputRef: RefObject<TextInput | null>;
   label: string;
   notice?: string;
@@ -140,7 +185,7 @@ function EntryField({
           aria-describedby={notice ? `${id}-notice ${id}-hint` : `${id}-hint`}
           aria-invalid={isInvalid}
           keyboardAppearance={mode}
-          returnKeyType={input.onSubmitEditing ? 'next' : 'done'}
+          returnKeyType={input.returnKeyType ?? 'done'}
           autoCapitalize="none"
           autoCorrect={false}
           spellCheck={false}
@@ -227,7 +272,7 @@ export function InviteForm(props: InviteFormProps) {
   });
 
   const submit = () => {
-    if (isWebPreview || action.isBusy || !props.onSubmit) return;
+    if (isWebPreview || action.isBusy || action.running.current || !props.onSubmit) return;
     const { username, code } = draft.current;
     if (isSignup && !/^[a-z0-9]{4,30}$/.test(username)) {
       setUsernameInvalid(true);
@@ -262,6 +307,8 @@ export function InviteForm(props: InviteFormProps) {
             setUsername(value);
             setUsernameInvalid(false);
           }}
+          returnKeyType="next"
+          submitBehavior="submit"
           onSubmitEditing={() => codeInput.current?.focus()}
           isInvalid={isUsernameInvalid}
           hint={isWebPreview ? 'Use the mobile app to create or move an account.'
@@ -274,6 +321,8 @@ export function InviteForm(props: InviteFormProps) {
         value={code}
         editable={!action.isBusy}
         onChangeText={(value) => updateCode(value, 'idle')}
+        returnKeyType="done"
+        onSubmitEditing={submit}
         onPaste={paste}
         isPasting={action.current === 'paste'}
         hasPasted={codeStatus === 'pasted'}
@@ -304,12 +353,13 @@ export const useInviteStyles = themedStyles((colors) => StyleSheet.create({
     letterSpacing: 1.2, textTransform: 'uppercase',
   },
   title: { fontSize: 40, fontFamily: LucidFonts.manropeExtraBold, color: colors.onSurface, letterSpacing: -1 },
+  compactTitle: { fontSize: 28, letterSpacing: -0.5 },
   panel: { padding: 16, gap: 8, borderRadius: 16, backgroundColor: colors.surfaceContainerLow },
   field: { gap: 8 },
   label: { color: colors.onSurface, fontSize: 15, fontFamily: LucidFonts.interSemiBold },
   controls: {
     flexDirection: 'row', minHeight: 52, backgroundColor: colors.surfaceContainerHigh,
-    borderRadius: 14, borderWidth: 1, borderColor: colors.outlineVariant,
+    borderRadius: 14, borderWidth: 1, borderColor: colors.outline,
   },
   input: {
     flex: 1, minWidth: 48, paddingHorizontal: 16, paddingVertical: 14, outlineWidth: 0,
@@ -317,7 +367,7 @@ export const useInviteStyles = themedStyles((colors) => StyleSheet.create({
   },
   compactInput: { paddingHorizontal: 6 },
   divider: { alignSelf: 'center', width: 1, height: 20, backgroundColor: colors.outline },
-  focused: { borderColor: colors.primary },
+  focused: { borderColor: colors.primary, borderWidth: 2 },
   invalid: { borderColor: colors.errorText },
   body: { color: colors.onSurfaceVariant, fontFamily: LucidFonts.interRegular, fontSize: 14, lineHeight: 20 },
   notice: { color: colors.onSurface, fontFamily: LucidFonts.interMedium },

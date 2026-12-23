@@ -90,15 +90,15 @@ export default function InboxProtection({ actions, disabled = false }: { actions
           styles.button,
           variant && styles.decision,
           variant && stackActions && styles.stackedDecision,
-          variant === 'primary' && styles.primary,
+          variant === 'primary' && !showDisabled && styles.primary,
           showDisabled && styles.disabled,
         ]}
       >
         <Text style={[
           styles.label,
           variant && styles.decisionLabel,
-          variant === 'primary' && styles.primaryLabel,
-          variant === 'danger' && styles.dangerLabel,
+          variant === 'primary' && !showDisabled && styles.primaryLabel,
+          variant === 'danger' && !showDisabled && styles.dangerLabel,
           showDisabled && styles.disabledLabel,
         ]}>
           {label}
@@ -107,36 +107,42 @@ export default function InboxProtection({ actions, disabled = false }: { actions
       </TouchableOpacity>
     );
   };
-  if (typeof state === 'string') return (
-    <View style={styles.section} onLayout={onLayout}>
-      <Text accessibilityLiveRegion={state === 'initial' ? 'none' : 'polite'} style={styles.text}>{state === 'initial' ? 'Checking inbox controls…' : state === 'unsupported'
+  const statusText = typeof state === 'string'
+    ? (state === 'initial' ? 'Checking inbox controls…'
+      : state === 'unsupported'
         ? 'This relay does not support inbox controls. Protection cannot be confirmed.'
-        : state === 'stale' ? 'This request is no longer current. Check your inbox again before accepting.'
-          : 'Could not confirm inbox settings and requests.'}</Text>
-      {state !== 'initial' && button('Check inbox again', 'refresh')}
-    </View>
-  );
+        : state === 'stale'
+          ? 'This request is no longer current. Check your inbox again before accepting.'
+          : 'Could not confirm inbox settings and requests.')
+    : (state.protectedInbox ? 'Inbox protection is on' : 'Inbox protection is off');
+
   return (
     <View style={styles.section} onLayout={onLayout}>
-      <Text accessibilityLiveRegion={pending ? 'none' : 'polite'} style={styles.heading}>
-        {state.protectedInbox ? 'Inbox protection is on' : 'Inbox protection is off'}
+      <Text accessibilityLiveRegion="polite" style={typeof state === 'string' ? styles.text : styles.heading}>
+        {statusText}
       </Text>
-      <Text style={styles.text}>With protection on, only contacts you allow can send you new texts and photos. Existing chats do not grant permission. Once enabled, protection cannot be turned off.</Text>
-      {!state.protectedInbox && button('Enable inbox protection', 'enable')}
-      <Text style={styles.heading}>Incoming delivery requests</Text>
-      <Text style={styles.text}>Accept allows future delivery. Decline dismisses this request. Block stops new requests and deliveries from this sender.</Text>
-      {!state.requests.length && <Text style={styles.text}>No pending requests</Text>}
-      {state.requests.map(({ senderId, username, requestId }) => (
-        <View key={requestId} style={styles.section}>
-          <Text style={styles.heading}>@{username}</Text>
-          <View style={styles.row}>
-            {button('Accept', `accept:${requestId}`, () => actions.onAccept(senderId, requestId), `Accept request from ${username}`, 'primary')}
-            {button('Decline', `decline:${requestId}`, () => actions.onDecline(senderId), `Decline request from ${username}`, 'neutral')}
-            {button('Block', `block:${requestId}`, () => actions.onBlock(senderId), `Block request from ${username}`, 'danger')}
-          </View>
-        </View>
-      ))}
-      {button('Refresh requests', 'refresh')}
+      {typeof state === 'string' ? (
+        state !== 'initial' && button('Check inbox again', 'refresh')
+      ) : (
+        <>
+          <Text style={styles.text}>With protection on, only contacts you allow can send you new texts and photos. Existing chats do not grant permission. Once enabled, protection cannot be turned off.</Text>
+          {!state.protectedInbox && button('Enable inbox protection', 'enable')}
+          <Text style={styles.heading}>Incoming delivery requests</Text>
+          <Text style={styles.text}>Accept allows future delivery. Decline dismisses this request. Block stops new requests and deliveries from this sender.</Text>
+          {!state.requests.length && <Text style={styles.text}>No pending requests</Text>}
+          {state.requests.map(({ senderId, username, requestId }) => (
+            <View key={requestId} style={styles.section}>
+              <Text style={styles.heading}>@{username}</Text>
+              <View style={styles.row}>
+                {button('Accept', `accept:${requestId}`, () => actions.onAccept(senderId, requestId), `Accept request from ${username}`, 'primary')}
+                {button('Decline', `decline:${requestId}`, () => actions.onDecline(senderId), `Decline request from ${username}`, 'neutral')}
+                {button('Block', `block:${requestId}`, () => actions.onBlock(senderId), `Block request from ${username}`, 'danger')}
+              </View>
+            </View>
+          ))}
+          {button('Refresh requests', 'refresh')}
+        </>
+      )}
     </View>
   );
 }

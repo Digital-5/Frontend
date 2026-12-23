@@ -50,6 +50,12 @@ export const FALLBACK_ITEM_HEIGHT = 72;
 export const COPY_FEEDBACK_DURATION_MS = 2500;
 const MAX_SCROLL_RETRIES = 3;
 const TOUCH_TARGET_HIT_SLOP = { top: 4, bottom: 4, left: 4, right: 4 };
+const DECORATIVE_ICON_PROPS = {
+  accessible: false,
+  accessibilityElementsHidden: true,
+  importantForAccessibility: 'no-hide-descendants' as const,
+  'aria-hidden': true,
+};
 
 const showAlert = (title: string, text: string) => {
   if (Platform.OS === 'web') window.alert(text);
@@ -124,6 +130,7 @@ export default function ChatView({
   const [reviewHeight, setReviewHeight] = useState(0);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const flatListRef = useRef<FlatList<ChatMessage>>(null);
+  const inputRef = useRef<TextInput>(null);
   const scrolledUpRef = useRef(false);
   const draggingRef = useRef(false);
   const momentumRef = useRef(false);
@@ -142,9 +149,12 @@ export default function ChatView({
   const [alias, setAlias] = useState('');
   const [renameError, setRenameError] = useState('');
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [viewerPhoto, setViewerPhoto] = useState<{ base64: string; label: string; timestamp: number } | null>(null);
   const [copyFeedback, setCopyFeedback] = useState(false);
   const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [jumpNotice, setJumpNotice] = useState<string | null>(null);
+  const jumpNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Locks a retry before the bubble re-renders as pending, so double taps send once.
   const retrying = useRef(new Set<string>());
   const [retryingIds, setRetryingIds] = useState<Set<string>>(() => new Set());
@@ -155,9 +165,10 @@ export default function ChatView({
   const scrollRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollRetryCountRef = useRef(0);
   const pendingScrollTargetIdRef = useRef<string | null>(null);
+  const actionOpen = actionMessage !== null;
   const listExtraData = useMemo(
-    () => ({ highlightedMessageId, retryingIds }),
-    [highlightedMessageId, retryingIds],
+    () => ({ highlightedMessageId, retryingIds, actionOpen }),
+    [highlightedMessageId, retryingIds, actionOpen],
   );
 
   useEffect(() => {
@@ -172,16 +183,37 @@ export default function ChatView({
     }
   }, []);
 
+  const clearJumpNoticeTimer = useCallback(() => {
+    if (jumpNoticeTimerRef.current !== null) {
+      clearTimeout(jumpNoticeTimerRef.current);
+      jumpNoticeTimerRef.current = null;
+    }
+  }, []);
+
   const showCopyConfirmation = useCallback(() => {
     clearCopyFeedbackTimer();
+    clearJumpNoticeTimer();
+    setJumpNotice(null);
     setCopyFeedback(true);
     copyFeedbackTimerRef.current = setTimeout(() => {
       copyFeedbackTimerRef.current = null;
       setCopyFeedback(false);
     }, COPY_FEEDBACK_DURATION_MS);
-  }, [clearCopyFeedbackTimer]);
+  }, [clearCopyFeedbackTimer, clearJumpNoticeTimer]);
+
+  const showJumpNotice = useCallback((text: string) => {
+    clearJumpNoticeTimer();
+    clearCopyFeedbackTimer();
+    setCopyFeedback(false);
+    setJumpNotice(text);
+    jumpNoticeTimerRef.current = setTimeout(() => {
+      jumpNoticeTimerRef.current = null;
+      setJumpNotice(null);
+    }, COPY_FEEDBACK_DURATION_MS);
+  }, [clearJumpNoticeTimer, clearCopyFeedbackTimer]);
 
   useEffect(() => clearCopyFeedbackTimer, [clearCopyFeedbackTimer]);
+  useEffect(() => clearJumpNoticeTimer, [clearJumpNoticeTimer]);
 
   const clearJumpTimers = useCallback(() => {
     if (highlightTimerRef.current !== null) {
@@ -198,13 +230,21 @@ export default function ChatView({
 
   useEffect(() => {
     clearJumpTimers();
+    clearJumpNoticeTimer();
     draggingRef.current = false;
     momentumRef.current = false;
     pendingIdentityOpenRef.current = false;
     setHighlightedMessageId(null);
     setIdentityModalOpen(false);
-    return clearJumpTimers;
-  }, [peer, clearJumpTimers]);
+    setReplyingTo(null);
+    setActionMessage(null);
+    setViewerPhoto(null);
+    setJumpNotice(null);
+    return () => {
+      clearJumpTimers();
+      clearJumpNoticeTimer();
+    };
+  }, [peer, clearJumpTimers, clearJumpNoticeTimer]);
 
   useEffect(() => {
     const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
@@ -279,21 +319,25 @@ export default function ChatView({
   }, [messages, loadingMessages, followLatest, jumpToLatest]);
 
   const saveName = async () => {
-    if (!alias.trim() || saving) return;
+    if (!alias.trim() || savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     setRenameError('');
     try {
       await onRename(alias);
-      setActiveModal('profile');
+      if (mountedRef.current) setActiveModal('profile');
     } catch (e) {
-      setRenameError(e instanceof Error ? e.message : String(e));
+      if (mountedRef.current) {
+        setRenameError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (mountedRef.current) setSaving(false);
     }
   };
 
   const closeProfile = () => {
-    if (!saving) {
+    if (!savingRef.current) {
       if (activeModal !== 'rename') pendingIdentityOpenRef.current = false;
       setActiveModal(activeModal === 'rename' ? 'profile' : null);
     }
@@ -303,6 +347,17 @@ export default function ChatView({
   // in the composer after a restart without overwriting anything typed in the meantime.
   const heldDraft = messages.find(m => m.held);
   const canSend = !connectionNotice && !!message.trim() && !heldDraft && !loadingMessages && !loadError;
+  const photoDisabled = !!connectionNotice || !!loadError || loadingMessages || !!heldDraft || !!trust?.isRequired;
+
+  useEffect(() => {
+    if (heldDraft) setReplyingTo(null);
+  }, [heldDraft]);
+
+  const handleChoosePhoto = async () => {
+    setReplyingTo(null);
+    await onChoosePhoto();
+    if (mountedRef.current) setReplyingTo(null);
+  };
   const handleSend = () => {
     if (!canSend) return;
     const text = message.trim();
@@ -344,12 +399,14 @@ export default function ChatView({
   };
 
   const handleReply = (item: ChatMessage) => {
+    if (heldDraft) return;
     setActionMessage(null);
     setReplyingTo({
       id: item.id,
       author: item.isSent ? 'You' : chatPartnerName,
       snippet: item.photo ? 'Photo' : item.text.replace(/\s+/g, ' ').trim().slice(0, 140),
     });
+    inputRef.current?.focus?.();
   };
 
   const handleDelete = async (item: ChatMessage) => {
@@ -365,10 +422,18 @@ export default function ChatView({
   };
 
   const jumpToMessage = (targetId?: string) => {
-    if (!targetId) return;
+    if (!targetId) {
+      showJumpNotice('Original message is no longer in this chat');
+      return;
+    }
     const index = reversedMessages.findIndex((m) => m.id === targetId);
-    if (index === -1) return;
+    if (index === -1) {
+      showJumpNotice('Original message is no longer in this chat');
+      return;
+    }
 
+    clearJumpNoticeTimer();
+    setJumpNotice(null);
     followAfterLayout.current = false;
     clearJumpTimers();
     pendingScrollTargetIdRef.current = targetId;
@@ -534,13 +599,14 @@ export default function ChatView({
                 onPress={() => setActionMessage(item)}
                 style={styles.messageOptionsButton}
               >
-                <Ionicons name="ellipsis-vertical" size={16} color={LucidColors.onSurfaceVariant} accessible={false} />
+                <Ionicons name="ellipsis-vertical" size={16} color={LucidColors.onSurfaceVariant} {...DECORATIVE_ICON_PROPS} />
               </TouchableOpacity>
             );
             if (item.photo) {
               return (
                 <SwipeToReplyRow
                   testID={`message-row-${item.id}`}
+                  enabled={!heldDraft && actionMessage === null}
                   highlighted={highlightedMessageId === item.id}
                   onReply={() => handleReply(item)}
                 >
@@ -668,18 +734,26 @@ export default function ChatView({
               accessible: true,
               accessibilityRole: itemCanRetry ? ('button' as const) : undefined,
               accessibilityState: isRetrying ? { busy: true, disabled: true } : undefined,
+              'aria-busy': isRetrying,
               accessibilityLabel: messageAccessibilityLabel(effectiveItem),
               accessibilityHint: retryable
                 ? item.failureReason === 'deliveryDenied' ? DELIVERY_DENIED_HINT : 'Double tap to retry sending'
                 : undefined,
-              accessibilityActions: [{ name: 'options', label: 'Message options' }],
+              accessibilityActions: heldDraft
+                ? [{ name: 'options', label: 'Message options' }]
+                : [
+                    { name: 'options', label: 'Message options' },
+                    { name: 'reply', label: 'Reply' },
+                  ],
               onAccessibilityAction: (event: { nativeEvent: { actionName: string } }) => {
                 if (event.nativeEvent.actionName === 'options') setActionMessage(item);
+                else if (event.nativeEvent.actionName === 'reply' && !heldDraft) handleReply(item);
               },
             };
             return (
               <SwipeToReplyRow
                 testID={`message-row-${item.id}`}
+                enabled={!heldDraft && actionMessage === null}
                 highlighted={highlightedMessageId === item.id}
                 onReply={() => handleReply(item)}
               >
@@ -790,30 +864,35 @@ export default function ChatView({
             onPress={jumpToLatest}
             style={[styles.scrollToBottomButton, { bottom: bottomClearance }]}
           >
-            <Ionicons name="chevron-down" size={22} color={LucidColors.onSurface} />
+            <Ionicons name="chevron-down" size={22} color={LucidColors.onSurface} {...DECORATIVE_ICON_PROPS} />
           </TouchableOpacity>
         )}
 
-        {copyFeedback && (
+        {(copyFeedback || jumpNotice) && (
           <View pointerEvents="none" style={[styles.copyToast, { bottom: bottomClearance + 8 }]}>
             <Text accessibilityLiveRegion="polite" style={styles.copyToastText}>
-              Message copied.
+              {jumpNotice ?? 'Message copied.'}
             </Text>
           </View>
         )}
       </View>
 
       {/* ── Glass Chat Header ──────────────────────────────────────────────── */}
-      <View style={[styles.reviewOverlay, { top: HEADER_HEIGHT }]}
-        onLayout={e => setReviewHeight(Math.ceil(e.nativeEvent.layout.height))}>
-        {connectionNotice && <View style={{ backgroundColor: LucidColors.surfaceContainerLow }}>{connectionNotice}</View>}
-        <IdentityReview
-          key={peer}
-          {...trust}
-          contactName={chatPartnerName}
-          open={identityModalOpen}
-          onOpenChange={setIdentityModalOpen}
-        />
+      <View
+        testID="chat-review-overlay"
+        style={[styles.reviewOverlay, { top: HEADER_HEIGHT }]}
+        onLayout={e => setReviewHeight(Math.ceil(e.nativeEvent.layout.height))}
+      >
+        <ScrollView bounces={false} keyboardShouldPersistTaps="handled" style={styles.reviewScroll}>
+          {connectionNotice && <View style={{ backgroundColor: LucidColors.surfaceContainerLow }}>{connectionNotice}</View>}
+          <IdentityReview
+            key={peer}
+            {...trust}
+            contactName={chatPartnerName}
+            open={identityModalOpen}
+            onOpenChange={setIdentityModalOpen}
+          />
+        </ScrollView>
       </View>
       <ChatHeader
         profilePicture={avatar}
@@ -841,11 +920,21 @@ export default function ChatView({
         }}
       >
         <KeyboardAvoidingView style={styles.modalOverlay} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-          <ScrollView contentContainerStyle={styles.modalContent} keyboardShouldPersistTaps="handled">
+          <ScrollView
+            contentContainerStyle={[
+              styles.modalContent,
+              {
+                paddingTop: Math.max(16, (insets.top ?? 0) + 16),
+                paddingBottom: Math.max(16, (insets.bottom ?? 0) + 16),
+              },
+            ]}
+            keyboardShouldPersistTaps="handled"
+          >
             <View style={styles.profileCard} accessibilityViewIsModal onAccessibilityEscape={closeProfile}>
               <Image source={avatar} style={styles.profileAvatar} accessible={false} />
               {activeModal === 'rename' ? (
                 <>
+                  <Text accessibilityRole="header" style={[styles.emptyText, styles.profileName]}>Edit display name</Text>
                   <Text style={styles.emptySubtext}>Only you will see this name.</Text>
                   <TextInput
                     keyboardAppearance={mode}
@@ -854,7 +943,10 @@ export default function ChatView({
                     editable={!saving}
                     maxLength={60}
                     value={alias}
-                    onChangeText={setAlias}
+                    onChangeText={(next) => {
+                      setAlias(next);
+                      if (renameError) setRenameError('');
+                    }}
                     onSubmitEditing={() => void saveName()}
                     style={styles.renameInput}
                   />
@@ -873,7 +965,7 @@ export default function ChatView({
                     }}
                     style={styles.editName}
                   >
-                    <Ionicons name="pencil-outline" size={22} color={LucidColors.onSurfaceVariant} />
+                    <Ionicons name="pencil-outline" size={22} color={LucidColors.onSurfaceVariant} {...DECORATIVE_ICON_PROPS} />
                   </TouchableOpacity>
                 </View>
               )}
@@ -911,10 +1003,28 @@ export default function ChatView({
               )}
               {activeModal === 'rename' ? (
                 <View style={styles.renameActions}>
-                  <TouchableOpacity accessibilityRole="button" disabled={saving} onPress={closeProfile} style={styles.profileAction}>
+                  <TouchableOpacity
+                    accessible
+                    accessibilityRole="button"
+                    accessibilityLabel="Cancel"
+                    accessibilityState={{ disabled: saving, busy: saving }}
+                    aria-busy={saving}
+                    disabled={saving}
+                    onPress={closeProfile}
+                    style={styles.profileAction}
+                  >
                     <Text style={styles.emptySubtext}>Cancel</Text>
                   </TouchableOpacity>
-                  <TouchableOpacity accessibilityRole="button" disabled={saving || !alias.trim()} onPress={() => void saveName()} style={styles.profileAction}>
+                  <TouchableOpacity
+                    accessible
+                    accessibilityRole="button"
+                    accessibilityLabel="Save"
+                    accessibilityState={{ disabled: saving || !alias.trim(), busy: saving }}
+                    aria-busy={saving}
+                    disabled={saving || !alias.trim()}
+                    onPress={() => void saveName()}
+                    style={styles.profileAction}
+                  >
                     <Text style={[styles.modalAction, !alias.trim() && { opacity: 0.5 }]}>{saving ? 'Saving...' : 'Save'}</Text>
                   </TouchableOpacity>
                 </View>
@@ -943,50 +1053,70 @@ export default function ChatView({
           <Pressable
             accessible
             accessibilityRole="button"
+            tabIndex={-1}
+            focusable={false}
             style={styles.actionBackdrop}
             accessibilityLabel="Close actions"
             onPress={() => setActionMessage(null)}
           />
           {actionMessage && (
             <View style={styles.actionSheet}>
-              {!actionMessage.photo && (
-                <>
-                  <TouchableOpacity
-                    accessibilityRole="button"
-                    style={styles.actionItem}
-                    onPress={() => void handleCopy(actionMessage)}
-                  >
-                    <Ionicons name="copy-outline" size={20} color={LucidColors.onSurface} />
-                    <Text style={styles.actionText}>Copy text</Text>
-                  </TouchableOpacity>
-                  <View style={styles.actionDivider} />
-                </>
-              )}
-              <TouchableOpacity
-                accessibilityRole="button"
-                style={styles.actionItem}
-                onPress={() => handleReply(actionMessage)}
-              >
-                <Ionicons name="arrow-undo-outline" size={20} color={LucidColors.onSurface} />
-                <Text style={styles.actionText}>Reply</Text>
-              </TouchableOpacity>
-              <View style={styles.actionDivider} />
-              <TouchableOpacity
-                accessibilityRole="button"
-                style={styles.actionItem}
-                onPress={() => void handleDelete(actionMessage)}
-              >
-                <Ionicons name="trash-outline" size={20} color={LucidColors.errorText} />
-                <Text style={[styles.actionText, styles.actionDestructive]}>Delete locally</Text>
-              </TouchableOpacity>
-              <View style={styles.actionDivider} />
-              <TouchableOpacity
-                accessibilityRole="button"
-                style={styles.actionCancelItem}
-                onPress={() => setActionMessage(null)}
-              >
-                <Text style={styles.actionCancelText}>Cancel</Text>
-              </TouchableOpacity>
+              <ScrollView bounces={false}>
+                {!actionMessage.photo && (
+                  <>
+                    <TouchableOpacity
+                      accessible
+                      accessibilityRole="button"
+                      accessibilityLabel="Copy text"
+                      style={styles.actionItem}
+                      onPress={() => void handleCopy(actionMessage)}
+                    >
+                      <Ionicons name="copy-outline" size={20} color={LucidColors.onSurface} {...DECORATIVE_ICON_PROPS} />
+                      <Text style={styles.actionText}>Copy text</Text>
+                    </TouchableOpacity>
+                    <View style={styles.actionDivider} />
+                  </>
+                )}
+                {!heldDraft && (
+                  <>
+                    <TouchableOpacity
+                      accessible
+                      accessibilityRole="button"
+                      accessibilityLabel="Reply"
+                      style={styles.actionItem}
+                      onPress={() => handleReply(actionMessage)}
+                    >
+                      <Ionicons name="arrow-undo-outline" size={20} color={LucidColors.onSurface} {...DECORATIVE_ICON_PROPS} />
+                      <Text style={styles.actionText}>Reply</Text>
+                    </TouchableOpacity>
+                    <View style={styles.actionDivider} />
+                  </>
+                )}
+                {onDeleteMessage && (
+                  <>
+                    <TouchableOpacity
+                      accessible
+                      accessibilityRole="button"
+                      accessibilityLabel="Delete locally"
+                      style={styles.actionItem}
+                      onPress={() => void handleDelete(actionMessage)}
+                    >
+                      <Ionicons name="trash-outline" size={20} color={LucidColors.errorText} {...DECORATIVE_ICON_PROPS} />
+                      <Text style={[styles.actionText, styles.actionDestructive]}>Delete locally</Text>
+                    </TouchableOpacity>
+                    <View style={styles.actionDivider} />
+                  </>
+                )}
+                <TouchableOpacity
+                  accessible
+                  accessibilityRole="button"
+                  accessibilityLabel="Cancel"
+                  style={styles.actionCancelItem}
+                  onPress={() => setActionMessage(null)}
+                >
+                  <Text style={styles.actionCancelText}>Cancel</Text>
+                </TouchableOpacity>
+              </ScrollView>
             </View>
           )}
         </View>
@@ -1012,7 +1142,7 @@ export default function ChatView({
         {replyingTo && (
           <View style={styles.replyPreviewBar}>
             <View style={styles.replyPreviewContent}>
-              <Text numberOfLines={1} style={styles.replyPreviewAuthor}>
+              <Text numberOfLines={1} accessibilityLiveRegion="polite" style={styles.replyPreviewAuthor}>
                 Replying to {replyingTo.author}
               </Text>
               <Text numberOfLines={1} style={styles.replyPreviewSnippet}>
@@ -1027,7 +1157,7 @@ export default function ChatView({
               onPress={() => setReplyingTo(null)}
               style={styles.replyPreviewClose}
             >
-              <Ionicons name="close" size={20} color={LucidColors.onSurfaceVariant} />
+              <Ionicons name="close" size={20} color={LucidColors.onSurfaceVariant} {...DECORATIVE_ICON_PROPS} />
             </TouchableOpacity>
           </View>
         )}
@@ -1036,21 +1166,25 @@ export default function ChatView({
             <PhotoAction
               label="Choose a photo"
               busyColor={LucidColors.primary}
-              disabled={!!connectionNotice || !!loadError || loadingMessages}
-              onPress={onChoosePhoto}
+              disabled={photoDisabled}
+              onPress={handleChoosePhoto}
               onError={(error) => error instanceof PhotoAccessError
                 ? 'Access to the selected photo was denied. Choose a photo you can open.'
                 : 'Could not send this photo. Try again or choose another still image.'}
             >
-              <Icon
-                name="image"
-                size={24}
-                color={connectionNotice || loadError || loadingMessages ? LucidColors.outline : LucidColors.primary}
-              />
+              <View {...DECORATIVE_ICON_PROPS}>
+                <Icon
+                  name="image"
+                  size={24}
+                  color={photoDisabled ? LucidColors.outline : LucidColors.primary}
+                />
+              </View>
             </PhotoAction>
           </View>
           <TextInput
+            ref={inputRef}
             keyboardAppearance={mode}
+            accessibilityLabel="Message"
             style={styles.input}
             placeholder="Type a message..."
             placeholderTextColor={LucidColors.onSurfaceVariant}
@@ -1079,7 +1213,7 @@ export default function ChatView({
               end={{ x: 1, y: 1 }}
               style={styles.sendButton}
             >
-              <Ionicons name="send" size={18} color={!canSend && mode === 'light' ? LucidColors.onSurfaceVariant : LucidColors.onAction} />
+              <Ionicons name="send" size={18} color={!canSend ? LucidColors.onSurfaceVariant : LucidColors.onAction} {...DECORATIVE_ICON_PROPS} />
             </LinearGradient>
           </TouchableOpacity>
         </View>
@@ -1126,6 +1260,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   actionSheet: {
     width: '100%',
     maxWidth: 440,
+    maxHeight: '85%',
     alignSelf: 'center',
     borderRadius: 20,
     backgroundColor: LucidColors.surfaceContainerLow,
@@ -1137,8 +1272,10 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     gap: 12,
     minHeight: 52,
     paddingHorizontal: 20,
+    paddingVertical: 12,
   },
   actionText: {
+    flexShrink: 1,
     fontSize: 16,
     fontFamily: LucidFonts.interMedium,
     color: LucidColors.onSurface,
@@ -1155,6 +1292,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 20,
+    paddingVertical: 12,
   },
   actionCancelText: {
     fontSize: 16,
@@ -1206,10 +1344,12 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     borderLeftColor: LucidColors.primary,
     borderRadius: 8,
     backgroundColor: LucidColors.surfaceContainerHigh,
-    height: REPLY_PREVIEW_HEIGHT - 8,
+    minHeight: REPLY_PREVIEW_HEIGHT - 8,
   },
   replyPreviewContent: {
     flex: 1,
+    minWidth: 0,
+    marginEnd: 8,
     justifyContent: 'center',
   },
   replyPreviewAuthor: {
@@ -1223,8 +1363,11 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     color: LucidColors.onSurfaceVariant,
   },
   replyPreviewClose: {
-    width: 36,
-    height: 36,
+    width: 44,
+    height: 44,
+    minWidth: 44,
+    minHeight: 44,
+    flexShrink: 0,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1295,6 +1438,12 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     position: 'absolute',
     left: 0,
     right: 0,
+    maxHeight: '45%',
+    overflow: 'hidden',
+  },
+  reviewScroll: {
+    flexGrow: 0,
+    flexShrink: 1,
   },
   messagesArea: {
     flex: 1,
@@ -1419,7 +1568,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     maxHeight: 120,
     minHeight: 44,
     borderWidth: 1,
-    borderColor: 'rgba(72, 69, 92, 0.15)',
+    borderColor: LucidColors.outline,
   },
   sendButton: {
     width: 44,

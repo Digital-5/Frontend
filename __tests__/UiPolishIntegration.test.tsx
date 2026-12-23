@@ -1,6 +1,7 @@
 import '../test/chatHost';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import { Alert, AppState, type AppStateStatus } from 'react-native';
+import { Alert, AppState, BackHandler, type AppStateStatus } from 'react-native';
+import * as Expo from 'expo';
 import * as Messenger from '../src/service/Messenger';
 import { pickChatPhoto } from '../src/views/photoPicker';
 import { ApiError, setRelayAccess, type AccountAccess } from '../src/service/api';
@@ -9,6 +10,7 @@ import {
   loadVerboseDeliveryLabels,
   saveVerboseDeliveryLabels,
 } from '../src/service/config';
+import { LucidTypeScale } from '../src/theme/lucidFonts';
 import { formatMessageTime } from '../src/views/messageMeta';
 
 jest.mock('react-native-qrcode-svg', () => 'QRCode');
@@ -529,4 +531,230 @@ test('showPushError after prior registration clears pushEnabled, falls back on e
 
   await act(async () => { resolveRetry({ permission: 'enabled', registered: true }); });
   expect(await screen.findByText('Enabled on this device')).toBeTruthy();
+});
+
+test('cold-start GRACE resolution does not hijack active newChat or profile subviews, and ActivationView surfaces Check again errors without bouncing', async () => {
+  const grace: AccountAccess = { status: 0, mode: 'GRACE', canUseApp: true, canInvite: false, canClaimInvite: true };
+  let resolveGraceNewChat!: (access: AccountAccess) => void;
+  jest.mocked(Messenger.refreshAccess).mockReturnValueOnce(new Promise((resolve) => { resolveGraceNewChat = resolve; }));
+
+  const first = render(<AppShell />);
+  await tap(await screen.findByLabelText('New chat'));
+  expect(screen.getByTestId('add-chat-username')).toBeTruthy();
+
+  await act(async () => { resolveGraceNewChat(grace); });
+  expect(screen.getByTestId('add-chat-username')).toBeTruthy();
+  expect(screen.queryByText('Activate your account')).toBeNull();
+  first.unmount();
+
+  let resolveGraceProfile!: (access: AccountAccess) => void;
+  jest.mocked(Messenger.refreshAccess)
+    .mockReturnValueOnce(new Promise((resolve) => { resolveGraceProfile = resolve; }))
+    .mockRejectedValueOnce(new ApiError(429, 'too many'));
+
+  render(<AppShell />);
+  await tap(await screen.findByLabelText('My profile'));
+  expect(await screen.findByText('Move to a new phone')).toBeTruthy();
+
+  await act(async () => { resolveGraceProfile(grace); });
+  expect(screen.getByText('Move to a new phone')).toBeTruthy();
+  expect(screen.queryByText('Activate your account')).toBeNull();
+
+  // Returning to chats shows ActivationView; tapping Check again on 429 stays mounted with draft and inline feedback.
+  await tap(screen.getByLabelText('Back'));
+  expect(await screen.findByText('Activate your account')).toBeTruthy();
+  fireEvent.changeText(screen.getByLabelText('Invite code'), 'A'.repeat(43));
+  await tap(screen.getByText('Check again'));
+  expect(screen.getByText('Activate your account')).toBeTruthy();
+  expect(screen.getByLabelText('Invite code')).toHaveDisplayValue('A'.repeat(43));
+  expect(screen.getByRole('alert')).toHaveTextContent('Too many attempts. Wait a moment and try again.');
+  expect(screen.queryByText('Could not check access')).toBeNull();
+});
+
+test('onAddChat forwards relay errors so offline shows Offline · Retry and 401 transitions to Access denied', async () => {
+  jest.mocked(Messenger.startChat)
+    .mockRejectedValueOnce(new ApiError(0, 'offline'))
+    .mockRejectedValueOnce(new ApiError(401, 'unauthorized'));
+
+  render(<AppShell />);
+  await tap(await screen.findByLabelText('New chat'));
+  fireEvent.changeText(screen.getByTestId('add-chat-username'), 'alice');
+  await tap(screen.getByTestId('add-chat-submit'));
+
+  // Dismiss modal and verify offline relay error transitioned AppShell to Offline · Retry.
+  await tap(screen.getByLabelText('Close'));
+  expect(await screen.findByText('Offline · Retry')).toBeTruthy();
+
+  // Reconnect and test 401 during startChat -> Access denied.
+  await tap(screen.getByText('Offline · Retry'));
+  expect(screen.queryByText('Offline · Retry')).toBeNull();
+
+  await tap(screen.getByLabelText('New chat'));
+  fireEvent.changeText(screen.getByTestId('add-chat-username'), 'alice');
+  await tap(screen.getByTestId('add-chat-submit'));
+  expect(await screen.findByText('Access denied')).toBeTruthy();
+});
+
+test('ChatOverview hides Code changed for already-verified contacts and shows it whenever trustRequired is true regardless of age', async () => {
+  const now = Date.now();
+  jest.mocked(Messenger.getContacts).mockResolvedValue([
+    {
+      userId: 'p-verified',
+      username: 'verifiedpeer',
+      name: 'VerifiedPeer',
+      lastMessage: '',
+      updatedAt: 0,
+      unread: 0,
+      fingerprint: '11111',
+      verifiedFingerprint: '11111',
+      trustRequired: false,
+      identityChangedAt: now - 1000,
+    },
+    {
+      userId: 'p-old-trust',
+      username: 'oldtrust',
+      name: 'OldTrustPeer',
+      lastMessage: '',
+      updatedAt: 0,
+      unread: 0,
+      fingerprint: '22222',
+      trustRequired: true,
+      identityChangedAt: now - 10 * 24 * 60 * 60 * 1000,
+    },
+    {
+      userId: 'p-no-ts-trust',
+      username: 'notstrust',
+      name: 'NoTsTrustPeer',
+      lastMessage: '',
+      updatedAt: 0,
+      unread: 0,
+      fingerprint: '33333',
+      trustRequired: true,
+    },
+    {
+      userId: 'p-recent-unverified',
+      username: 'recentunv',
+      name: 'RecentUnverifiedPeer',
+      lastMessage: '',
+      updatedAt: 0,
+      unread: 0,
+      fingerprint: '44444',
+      trustRequired: false,
+      identityChangedAt: now - 1000,
+    },
+  ]);
+
+  render(<AppShell />);
+  expect(await screen.findByText('VerifiedPeer')).toBeTruthy();
+  expect(screen.getByLabelText('VerifiedPeer')).toBeTruthy();
+  expect(screen.queryByLabelText('VerifiedPeer, Security code changed')).toBeNull();
+  expect(screen.getByLabelText('OldTrustPeer, Security code changed')).toBeTruthy();
+  expect(screen.getByLabelText('NoTsTrustPeer, Security code changed')).toBeTruthy();
+  expect(screen.getByLabelText('RecentUnverifiedPeer, Security code changed')).toBeTruthy();
+  expect(screen.getAllByText('Code changed')).toHaveLength(3);
+});
+
+test('Android hardware Back from TransferSendView returns to ProfileView, matching header Back', async () => {
+  const listeners: Array<() => boolean | null | undefined> = [];
+  jest.spyOn(BackHandler, 'addEventListener').mockImplementation((event, handler) => {
+    if (event === 'hardwareBackPress') listeners.push(handler);
+    return {
+      remove: () => {
+        const idx = listeners.lastIndexOf(handler);
+        if (idx >= 0) listeners.splice(idx, 1);
+      },
+    };
+  });
+  const pressHardwareBack = () => act(async () => {
+    for (let i = listeners.length - 1; i >= 0; i--) {
+      if (listeners[i]()) break;
+    }
+  });
+
+  render(<AppShell />);
+  await tap(await screen.findByLabelText('My profile'));
+  await tap(await screen.findByText('Move to a new phone'));
+  expect(await screen.findByText('Scan code on new phone')).toBeTruthy();
+
+  await pressHardwareBack();
+  expect(await screen.findByText('Move to a new phone')).toBeTruthy();
+  expect(screen.queryByText('Friend')).toBeNull();
+
+  await pressHardwareBack();
+  expect(await screen.findByText('Friend')).toBeTruthy();
+});
+
+test('fallback screens wrap in ScrollView with safe-area padding, use bodyMd on startup error, and swallow SystemUI errors', async () => {
+  const safeArea = jest.requireMock<{ useSafeAreaInsets: () => { top: number; bottom: number } }>('react-native-safe-area-context');
+  jest.spyOn(safeArea, 'useSafeAreaInsets').mockReturnValue({ top: 44, bottom: 34 });
+  const systemUi = jest.requireMock<{ setBackgroundColorAsync: (color: string) => Promise<void> }>('expo-system-ui');
+  const setBg = jest.spyOn(systemUi, 'setBackgroundColorAsync').mockRejectedValueOnce(new Error('unsupported'));
+  const flattenStyle = (style: unknown) =>
+    Object.assign({}, ...[style].flat(Infinity).filter(Boolean)) as Record<string, unknown>;
+
+  // 1. Security fallback screen
+  jest.spyOn(Expo, 'requireNativeModule').mockReturnValue({
+    setProtectedAsync: jest.fn().mockRejectedValue(new Error('native failure')),
+  });
+  const secView = render(<AppShell />);
+  const secAlert = await screen.findByRole('alert');
+  expect(secAlert.parent?.props.contentContainerStyle).toMatchObject({
+    paddingTop: 68,
+    paddingBottom: 58,
+  });
+  expect(setBg).toHaveBeenCalled();
+  secView.unmount();
+
+  // 2. Startup failure fallback screen (cleanupFailed)
+  jest.spyOn(Expo, 'requireNativeModule').mockReturnValue({
+    setProtectedAsync: jest.fn().mockResolvedValue(undefined),
+  });
+  jest.mocked(Messenger.resumeAccountErasure).mockRejectedValueOnce(new Error('disk'));
+  const startupView = render(<AppShell />);
+  const startupAlert = await screen.findByRole('alert');
+  expect(startupAlert.parent?.props.contentContainerStyle).toMatchObject({
+    paddingTop: 68,
+    paddingBottom: 58,
+  });
+  expect(flattenStyle(startupAlert.props.style)).toMatchObject({
+    fontSize: LucidTypeScale.bodyMd.fontSize,
+    lineHeight: LucidTypeScale.bodyMd.lineHeight,
+  });
+  startupView.unmount();
+
+  // 3. Access fallback screen (denied)
+  jest.mocked(Messenger.refreshAccess).mockRejectedValueOnce(new ApiError(401, 'unauthorized'));
+  const accessView = render(<AppShell />);
+  const accessHeading = await screen.findByText('Access denied');
+  expect(accessHeading.parent?.props.contentContainerStyle).toMatchObject({
+    paddingTop: 68,
+    paddingBottom: 58,
+  });
+  accessView.unmount();
+});
+
+test('opening a chat whose history fails shows inline Retry without popping a redundant Alert', async () => {
+  const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  jest.mocked(Messenger.getMessages).mockRejectedValueOnce(new Error('vault read error'));
+
+  render(<AppShell />);
+  await tap(await screen.findByText('Friend'));
+  expect(await screen.findByText('Could not load chat history.')).toBeTruthy();
+  expect(screen.getByLabelText('Retry')).toBeTruthy();
+  expect(alert).not.toHaveBeenCalled();
+});
+
+test('notification onEnable does not duplicate blocked-in-settings error when status.permission is blocked', async () => {
+  const notifications = jest.requireMock('../src/service/Notifications');
+  notifications.syncPushStatus
+    .mockResolvedValueOnce({ permission: 'undetermined', registered: false })
+    .mockResolvedValueOnce({ permission: 'blocked', registered: false });
+
+  render(<AppShell />);
+  await tap(await screen.findByLabelText('Settings'));
+  await tap(await screen.findByText('Enable notifications'));
+
+  expect(await screen.findByText('Notifications are blocked in device settings.')).toBeTruthy();
+  expect(screen.getByText('Open settings')).toBeTruthy();
+  expect(screen.queryByText('Allow notifications for D5 in Android settings and try again.')).toBeNull();
 });

@@ -1,5 +1,7 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import { Linking, Platform, Share, StyleSheet, ToastAndroid } from 'react-native';
+import { Alert, KeyboardAvoidingView, Linking, Platform, Share, StyleSheet, Switch, ToastAndroid, type ViewStyle } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
 import * as ExpoNotifications from 'expo-notifications';
 import InboxProtection from '../src/components/InboxProtection';
@@ -17,6 +19,7 @@ jest.mock('react-native', () => ({
   Text: 'Text',
   TextInput: 'TextInput',
   Switch: 'Switch',
+  KeyboardAvoidingView: 'KeyboardAvoidingView',
   ScrollView: 'ScrollView',
   Pressable: 'Pressable',
   Platform: { OS: 'android', Version: 33 },
@@ -44,7 +47,7 @@ jest.mock('react-native', () => ({
   useWindowDimensions: () => ({ width: 320, height: 640, scale: 2, fontScale: 2 }),
 }));
 jest.mock('react-native-safe-area-context', () => ({
-  useSafeAreaInsets: () => ({ top: 24, bottom: 24, left: 0, right: 0 }),
+  useSafeAreaInsets: jest.fn(() => ({ top: 24, bottom: 24, left: 0, right: 0 })),
 }));
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
 jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
@@ -846,6 +849,197 @@ describe('SettingsView account access', () => {
     await press('Clear crash report');
     expect(screen.queryByText('Clear crash report')).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('omits focusable, accessible, and accessibilityRole on RN Web Switches, sets aria-busy, and dims disabled switchFace', async () => {
+    const platformMock = jest.replaceProperty(Platform, 'OS', 'web');
+    try {
+      const { props } = invitationSettings();
+      let resolveSec!: () => void;
+      let resolveVerbose!: () => void;
+      const onChangeSec = jest.fn(() => new Promise<void>(resolve => { resolveSec = resolve; }));
+      const onChangeVerbose = jest.fn(() => new Promise<void>(resolve => { resolveVerbose = resolve; }));
+
+      const { rerender } = render(
+        <SettingsView
+          {...props}
+          screenSecurity={{ enabled: false, busy: false, onChange: onChangeSec }}
+          onChangeVerboseDeliveryLabels={onChangeVerbose}
+        />,
+      );
+      await screen.findByText('Reachable');
+
+      const switches = screen.UNSAFE_getAllByType(Switch);
+      expect(switches).toHaveLength(2);
+      for (const sw of switches) {
+        expect(sw.props.focusable).toBeUndefined();
+        expect(sw.props.accessible).toBeUndefined();
+        expect(sw.props.accessibilityRole).toBeUndefined();
+        expect(sw.props.accessibilityLabel).toBeTruthy();
+        expect(sw.props.accessibilityState).toBeDefined();
+        expect(sw.props['aria-busy']).toBe(false);
+      }
+
+      // Trigger saving on both switches: aria-busy becomes true and switchFace dims to opacity 0.5.
+      act(() => {
+        fireEvent(switches[0], 'valueChange', true);
+        fireEvent(switches[1], 'valueChange', true);
+      });
+      const busySwitches = screen.UNSAFE_getAllByType(Switch);
+      for (const sw of busySwitches) {
+        expect(sw.props['aria-busy']).toBe(true);
+        const face = sw.parent?.children[1];
+        const faceStyle = StyleSheet.flatten((face as { props: { style: ViewStyle } }).props.style);
+        expect(faceStyle.opacity).toBe(0.5);
+      }
+
+      await act(async () => {
+        resolveSec();
+        resolveVerbose();
+      });
+
+      // Externally disabled verbose switch (no onChange) also dims switchFace.
+      rerender(
+        <SettingsView
+          {...props}
+          screenSecurity={{ enabled: false, busy: true, onChange: onChangeSec }}
+        />,
+      );
+      for (const sw of screen.UNSAFE_getAllByType(Switch)) {
+        const face = sw.parent?.children[1];
+        const faceStyle = StyleSheet.flatten((face as { props: { style: ViewStyle } }).props.style);
+        expect(faceStyle.opacity).toBe(0.5);
+      }
+    } finally {
+      platformMock.restore();
+    }
+  });
+
+  it('prevents same-tick rapid double-taps on enableNotifications, changeTheme, and clearCrash via synchronous ref guards', async () => {
+    const { props } = invitationSettings();
+    let resolveEnable!: () => void;
+    let resolveTheme!: () => void;
+    let resolveCrash!: () => void;
+    const onEnable = jest.fn(() => new Promise<void>(resolve => { resolveEnable = resolve; }));
+    const onChangeTheme = jest.fn(() => new Promise<void>(resolve => { resolveTheme = resolve; }));
+    jest.mocked(loadCrashReport).mockResolvedValueOnce('Fatal uncaught error: 1');
+    jest.mocked(clearCrashReport).mockImplementationOnce(() => new Promise<void>(resolve => { resolveCrash = resolve; }));
+
+    render(
+      <SettingsView
+        {...props}
+        notifications={{ enabled: false, error: '', onEnable }}
+        onChangeTheme={onChangeTheme}
+      />,
+    );
+    await screen.findByText('Clear crash report');
+
+    const notifBtn = screen.getByLabelText('Enable notifications');
+    const lightBtn = screen.getByText('Light');
+    const systemBtn = screen.getByText('System');
+    const crashBtn = screen.getByLabelText('Clear crash report');
+
+    act(() => {
+      fireEvent.press(notifBtn);
+      fireEvent.press(notifBtn);
+      fireEvent.press(lightBtn);
+      fireEvent.press(systemBtn);
+      fireEvent.press(crashBtn);
+      fireEvent.press(crashBtn);
+    });
+
+    expect(onEnable).toHaveBeenCalledTimes(1);
+    expect(onChangeTheme).toHaveBeenCalledTimes(1);
+    expect(onChangeTheme).toHaveBeenCalledWith('light');
+    expect(clearCrashReport).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveEnable();
+      resolveTheme();
+      resolveCrash();
+    });
+  });
+
+  it.each([
+    ['ios', 'padding'],
+    ['android', undefined],
+  ] as const)('wraps SettingsView in KeyboardAvoidingView on %s and applies horizontal safe-area insets', async (os, expectedBehavior) => {
+    const platformMock = jest.replaceProperty(Platform, 'OS', os);
+    jest.mocked(useSafeAreaInsets).mockReturnValue({ top: 24, bottom: 24, left: 16, right: 20 });
+    try {
+      const { props } = invitationSettings();
+      render(<SettingsView {...props} />);
+      await screen.findByText('Reachable');
+
+      const kav = screen.UNSAFE_getByType(KeyboardAvoidingView);
+      expect(kav.props.behavior).toBe(expectedBehavior);
+      const kavStyle = StyleSheet.flatten(kav.props.style);
+      expect(kavStyle.paddingLeft).toBe(16);
+      expect(kavStyle.paddingRight).toBe(20);
+    } finally {
+      jest.mocked(useSafeAreaInsets).mockReturnValue({ top: 24, bottom: 24, left: 0, right: 0 });
+      platformMock.restore();
+    }
+  });
+
+  it('aligns VerboseDeliveryCard typography with ScreenSecurityCard, reserves switch status height, and shows inline theme error instead of Alert.alert', async () => {
+    const { props } = invitationSettings();
+    const onChangeTheme = jest.fn<Promise<void>, [ThemePreference]>()
+      .mockRejectedValueOnce(new Error('Disk full'))
+      .mockResolvedValueOnce(undefined);
+
+    render(
+      <SettingsView
+        {...props}
+        screenSecurity={{ enabled: true, busy: false, onChange: jest.fn() }}
+        onChangeVerboseDeliveryLabels={jest.fn()}
+        onChangeTheme={onChangeTheme}
+      />,
+    );
+    await screen.findByText('Reachable');
+
+    // Consistent label typography and card gap between ScreenSecurityCard and VerboseDeliveryCard.
+    const secLabel = StyleSheet.flatten(screen.getByText('Screen security').props.style);
+    const verboseLabel = StyleSheet.flatten(screen.getByText('Show verbose delivery status labels').props.style);
+    expect(verboseLabel.fontSize).toBe(secLabel.fontSize);
+    expect(verboseLabel.fontFamily).toBe(secLabel.fontFamily);
+
+    const secCard = StyleSheet.flatten(screen.getByTestId('screen-security-status').parent?.props.style);
+    const verboseCard = StyleSheet.flatten(screen.getByTestId('verbose-delivery-status').parent?.props.style);
+    expect(verboseCard.gap).toBe(secCard.gap);
+    expect(verboseCard.gap).toBe(8);
+
+    // Reserved status slot height prevents 20px 0ms layout shift when toggling switches.
+    expect(StyleSheet.flatten(screen.getByTestId('screen-security-status').props.style).minHeight).toBeGreaterThanOrEqual(20);
+    expect(StyleSheet.flatten(screen.getByTestId('verbose-delivery-status').props.style).minHeight).toBeGreaterThanOrEqual(20);
+
+    // Theme save rejection shows inline alert feedback instead of Web-no-op Alert.alert.
+    await act(async () => { fireEvent.press(screen.getByText('Light')); });
+    expect(Alert.alert).not.toHaveBeenCalled();
+    expect(props.onError).toHaveBeenCalledWith('Save appearance', expect.any(Error));
+    const themeAlert = screen.getByRole('alert');
+    expect(themeAlert).toHaveTextContent(/Could not save appearance/i);
+    expect(themeAlert.props.accessibilityLiveRegion).toBe('polite');
+
+    // Subsequent successful theme save clears the inline alert.
+    await act(async () => { fireEvent.press(screen.getByText('Light')); });
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('hides the decorative Verified account shield icon from accessibility', async () => {
+    const { props } = invitationSettings();
+    render(<SettingsView {...props} />);
+    await screen.findByText('Verified account');
+
+    const shield = screen.UNSAFE_getAllByType(Ionicons).find(n => n.props.name === 'shield-checkmark-outline');
+    expect(shield).toBeDefined();
+    expect(shield?.props.accessible).toBe(false);
+    expect(shield?.props.accessibilityElementsHidden).toBe(true);
+    expect(shield?.props.importantForAccessibility).toBe('no-hide-descendants');
+    expect(shield?.props['aria-hidden']).toBe(true);
+    expect(shield?.parent?.parent?.props['aria-hidden']).toBe(true);
+    expect(shield?.parent?.parent?.props.accessibilityElementsHidden).toBe(true);
+    expect(shield?.parent?.parent?.props.importantForAccessibility).toBe('no-hide-descendants');
   });
 });
 

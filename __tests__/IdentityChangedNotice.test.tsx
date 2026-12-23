@@ -79,3 +79,76 @@ it.each<ThemeMode>(['light', 'dark'])('uses the %s palette for its text', (mode)
   expect(colorOf('Ada’s security code changed')).toBe(palettes[mode].onSurface);
   expect(colorOf('Viewing this number does not verify the contact')).toBe(palettes[mode].tertiaryText);
 });
+
+const hexToRgb = (hex: string) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+const luminance = (rgb: number[]) => rgb.reduce((sum, c, i) => {
+  const s = c / 255;
+  return sum + [0.2126, 0.7152, 0.0722][i] * (s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4);
+}, 0);
+const contrastRatio = (fg: string, bg: string) => {
+  const [dark, light] = [luminance(hexToRgb(fg)), luminance(hexToRgb(bg))].sort((a, b) => a - b);
+  return (light + 0.05) / (dark + 0.05);
+};
+
+it('renders expanded safety number outside the disclosure Pressable with aria-expanded so selecting hex groups never collapses it', () => {
+  render(notice);
+  const disclosure = screen.getByRole('button', { name: /Show safety number/, expanded: false });
+  expect(disclosure.props['aria-expanded']).toBe(false);
+
+  fireEvent.press(disclosure);
+  const openDisclosure = screen.getByRole('button', { name: /Hide safety number/, expanded: true });
+  expect(openDisclosure.props['aria-expanded']).toBe(true);
+
+  const safetyNumber = screen.getByLabelText('Safety number 1234, 5678');
+  let cursor = safetyNumber.parent;
+  while (cursor) {
+    expect(cursor).not.toBe(openDisclosure);
+    expect(cursor.props.accessibilityRole).not.toBe('button');
+    cursor = cursor.parent;
+  }
+
+  // Pressing the safety number or a hex group must leave the notice expanded.
+  fireEvent.press(screen.getByText('1234'));
+  expect(screen.getByLabelText('Safety number 1234, 5678')).toBeVisible();
+  expect(screen.getByRole('button', { name: /Hide safety number/, expanded: true })).toBeTruthy();
+});
+
+it.each<ThemeMode>(['light', 'dark'])('uses high-contrast action gradient stops with onAction icon color in %s mode', (mode) => {
+  render(
+    <ThemeContext.Provider value={mode}>
+      <IdentityChangedNotice name="Ada" fingerprint="1234 5678" timestamp={0} />
+    </ThemeContext.Provider>,
+  );
+  const colors = palettes[mode];
+  const phoneIcon = screen.UNSAFE_getByProps({ name: 'phone-portrait-outline' });
+  const gradient = phoneIcon.parent!;
+  expect(gradient.props.colors).toEqual([colors.actionGradientStart, colors.primaryDim]);
+  expect(phoneIcon.props.color).toBe(colors.onAction);
+  for (const stop of gradient.props.colors as string[]) {
+    expect(contrastRatio(phoneIcon.props.color, stop)).toBeGreaterThanOrEqual(4.5);
+  }
+});
+
+it('hides decorative icons from the accessibility tree and does not clip long titles with numberOfLines', () => {
+  const { Ionicons } = jest.requireMock<typeof import('@expo/vector-icons')>('@expo/vector-icons');
+  render(
+    <IdentityChangedNotice
+      name="Maximilian-Alexander Schmidt de la Cruz"
+      fingerprint="1234 5678"
+      timestamp={0}
+    />,
+  );
+  fireEvent.press(screen.getByRole('button', { name: /Show safety number/ }));
+
+  const title = screen.getByText('Maximilian-Alexander Schmidt de la Cruz’s security code changed');
+  expect(title.props.numberOfLines).toBeUndefined();
+
+  const icons = screen.UNSAFE_getAllByType(Ionicons);
+  expect(icons).toHaveLength(4);
+  for (const icon of icons) {
+    expect(icon.props.accessible).toBe(false);
+    expect(icon.props.accessibilityElementsHidden).toBe(true);
+    expect(icon.props.importantForAccessibility).toBe('no-hide-descendants');
+    expect(icon.props['aria-hidden']).toBe(true);
+  }
+});

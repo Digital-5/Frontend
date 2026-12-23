@@ -2,7 +2,9 @@ import '../test/chatHost';
 import { View } from 'react-native';
 import { renderAsync, screen } from '@testing-library/react-native';
 import { Ionicons } from '@expo/vector-icons';
+import ChatHeader from '../src/components/ChatHeader';
 import { PhotoBubble } from '../src/components/PhotoBubble';
+import { SwipeToReplyRow } from '../src/components/SwipeToReplyRow';
 import { DELIVERY_DENIED_HINT } from '../src/service/DeliveryDenied';
 import type { ChatMessage } from '../src/service/Messenger';
 import { palettes, type ThemeMode } from '../src/theme/lucidColors';
@@ -61,12 +63,15 @@ function expectBubbleTextContrast(text: RenderedNode, { bubble, surface }: Await
   expectContrast(blend(textOn(text, background), surface, opacity), blend(background, surface, opacity), 4.5);
 }
 
-function quoteOn(quote: RenderedNode, bubbleBackground: number[]) {
-  const { backgroundColor } = style(quote);
-  const rgba = /^rgba\(([\d.]+),\s*([\d.]+),\s*([\d.]+),\s*([\d.]+)\)$/.exec(backgroundColor);
-  if (!rgba) return rgb(backgroundColor);
+function compositeColor(color: string, backdrop: number[]) {
+  const rgba = /^rgba\(([\d.]+),\s*([\d.]+),\s*([\d.]+),\s*([\d.]+)\)$/.exec(color);
+  if (!rgba) return rgb(color);
   const [red, green, blue, alpha] = rgba.slice(1).map(Number);
-  return blend([red, green, blue], bubbleBackground, alpha);
+  return blend([red, green, blue], backdrop, alpha);
+}
+
+function quoteOn(quote: RenderedNode, bubbleBackground: number[]) {
+  return compositeColor(style(quote).backgroundColor, bubbleBackground);
 }
 
 async function renderPhotoBubble(mode: ThemeMode, overrides: Partial<ChatMessage>, verboseStatus?: boolean) {
@@ -231,5 +236,78 @@ describe.each(['dark', 'light'] as const)('%s chat bubble contrast', mode => {
     expect(icon.props.accessibilityElementsHidden).toBe(true);
     expect(icon.props.importantForAccessibility).toBe('no-hide-descendants');
     expect(icon.props['aria-hidden']).toBe(true);
+  });
+
+  it('keeps ChatHeader @username, unverified shield, and required shield border readable over scrolled received bubbles', async () => {
+    const scrolledBackdrop = rgb(palettes[mode].receivedBubble);
+    await renderAsync(
+      <ThemeContext.Provider value={mode}>
+        <ChatHeader
+          profilePicture={1}
+          chatPartnerName="Alice"
+          username="alice"
+          onBack={jest.fn()}
+          onOpenProfile={jest.fn()}
+          identityStatus="unverified"
+          onPressIdentity={jest.fn()}
+        />
+      </ThemeContext.Provider>,
+    );
+    const usernameNode = screen.getByText('@alice');
+    let glassContainer = usernameNode.parent;
+    while (glassContainer && !style(glassContainer).backgroundColor) glassContainer = glassContainer.parent;
+    if (!glassContainer) throw new Error('ChatHeader has no glass background');
+    const glassOverBubble = compositeColor(style(glassContainer).backgroundColor, scrolledBackdrop);
+    expectContrast(textOn(usernameNode, glassOverBubble), glassOverBubble, 4.5);
+
+    const unverifiedIcon = screen.UNSAFE_getAllByType(Ionicons).find(node => node.props.name === 'shield-outline')!;
+    expect(unverifiedIcon).toBeDefined();
+    expectContrast(rgb(unverifiedIcon.props.color), glassOverBubble, 3);
+
+    await renderAsync(
+      <ThemeContext.Provider value={mode}>
+        <ChatHeader
+          profilePicture={1}
+          chatPartnerName="Alice"
+          username="alice"
+          onBack={jest.fn()}
+          onOpenProfile={jest.fn()}
+          identityStatus="required"
+          onPressIdentity={jest.fn()}
+        />
+      </ThemeContext.Provider>,
+    );
+    const requiredButton = screen.getByRole('button', { name: /required/i });
+    const requiredBorder = rgb(style(requiredButton).borderColor);
+    expectContrast(requiredBorder, glassOverBubble, 3);
+  });
+
+  it('keeps composer photo icon readable on glassSurface over scrolled received bubbles', async () => {
+    await renderBubble(mode, { isSent: false });
+    const photoButton = screen.getByLabelText('Choose a photo');
+    let composerGlass = photoButton.parent;
+    while (composerGlass && !style(composerGlass).backgroundColor) composerGlass = composerGlass.parent;
+    if (!composerGlass) throw new Error('Composer has no glass background');
+    const glassOverBubble = compositeColor(style(composerGlass).backgroundColor, rgb(palettes[mode].receivedBubble));
+    const photoIcon = screen.UNSAFE_getByProps({ name: 'image' });
+    expectContrast(rgb(photoIcon.props.color), glassOverBubble, 3);
+  });
+
+  it('keeps highlighted message border contrast >= WCAG 1.4.11 non-text threshold over chat surface', async () => {
+    await renderAsync(
+      <ThemeContext.Provider value={mode}>
+        <SwipeToReplyRow onReply={jest.fn()} highlighted>
+          <View />
+        </SwipeToReplyRow>
+      </ThemeContext.Provider>,
+    );
+    const surface = rgb(palettes[mode].surface);
+    const highlightedRow = screen.UNSAFE_getAllByType(View).find(node => {
+      const s = style(node);
+      return s.borderColor && s.borderColor !== 'transparent' && s.backgroundColor === palettes[mode].messageHighlight;
+    });
+    if (!highlightedRow) throw new Error('Highlighted SwipeToReplyRow not found');
+    const borderColor = compositeColor(style(highlightedRow).borderColor, surface);
+    expectContrast(borderColor, surface, mode === 'light' ? 3.5 : 3);
   });
 });

@@ -1,7 +1,8 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
-import { AccessibilityInfo, ActivityIndicator, Animated, AppState, StyleSheet } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, Animated, AppState, Platform, Share, StyleSheet } from 'react-native';
 import Invitations, { type InvitationActions } from '../src/components/Invitations';
+import { ApiError } from '../src/service/api';
 import { palettes } from '../src/theme/lucidColors';
 import { ThemeContext } from '../src/theme/useTheme';
 
@@ -23,12 +24,21 @@ jest.mock('react-native', () => ({
   },
   Easing: { out: jest.fn(), quad: jest.fn() },
   Platform: { OS: 'android' },
+  Share: { share: jest.fn(async () => ({ action: 'sharedAction' })) },
   AppState: { currentState: 'active', addEventListener: jest.fn(() => ({ remove: jest.fn() })) },
 }));
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
 jest.mock('expo-linear-gradient', () => ({ LinearGradient: 'View' }));
 jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(async () => true) }));
-jest.mock('../src/service/api', () => ({ ApiError: class extends Error {} }));
+jest.mock('../src/service/api', () => ({
+  ApiError: class extends Error {
+    status: number;
+    constructor(status = 500, message = '') {
+      super(message);
+      this.status = status;
+    }
+  },
+}));
 
 Object.assign(globalThis, { IS_REACT_NATIVE_TEST_ENVIRONMENT: true });
 const inviteCode = 'Aa_-'.padEnd(43, 'x');
@@ -294,4 +304,116 @@ it('dims Cancel and Create new code on external disabled, while deferring dim du
   update(true);
   expect(textColor('Keep current code')).toBe(colors.onSurfaceVariant);
   expect(textColor('Create new code')).toBe(colors.onSurfaceVariant);
+});
+
+it('sets aria-level=3 on the Invite someone heading on web so it never nests h1 inside Settings h2', async () => {
+  const platformMock = jest.replaceProperty(Platform, 'OS', 'web');
+  try {
+    await showInvitation('dark', 60_000);
+    const heading = screen.getByRole('header', { name: 'Invite someone' });
+    expect(heading.props['aria-level']).toBe(3);
+  } finally {
+    platformMock.restore();
+  }
+});
+
+it.each([
+  ['429 rate limit', new ApiError(429, 'rate limited'), 'Invitation limit reached. Try again later.'],
+  ['network error', new Error('Offline'), 'Could not create an invitation. Try again.'],
+] as const)(
+  'does not swallow in-flight onCreate %s with Invitation expired when the previous invite expires',
+  async (_label, failure, expectedMessage) => {
+    let failCreate!: (error: Error) => void;
+    const onCreate = jest.fn(() => new Promise<Awaited<ReturnType<InvitationActions['onCreate']>>>((_, reject) => {
+      failCreate = reject;
+    }));
+    await showInvitation('dark', 500, { onCreate });
+
+    fireEvent.press(screen.getByRole('button', { name: 'Create another' }));
+    fireEvent.press(screen.getByRole('button', { name: 'Create new code' }));
+    expect(onCreate).toHaveBeenCalledTimes(1);
+
+    // Previous invite expires while replacement create is still in flight.
+    act(() => { jest.advanceTimersByTime(500); });
+    expect(screen.queryByText(inviteCode)).toBeNull();
+    expect(screen.queryByText('Invitation expired.')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Create invite code', busy: true })).toBeDisabled();
+
+    // Rejection from onCreate surfaces its real error (not 'Invitation expired.') and unlocks Create invite code.
+    await act(async () => { failCreate(failure); });
+    expect(screen.getByText(expectedMessage)).toBeTruthy();
+    expect(screen.getByRole('alert')).toHaveTextContent(expectedMessage);
+    expect(screen.queryByText('Invitation expired.')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Create invite code', busy: false })).toBeEnabled();
+  },
+);
+
+it.each(['cancel', 'share'] as const)(
+  'clears pending and unlocks Create invite code when invite expires while %s is in flight',
+  async (op) => {
+    let finishPending!: () => void;
+    const onCancel = jest.fn(() => new Promise<void>(resolve => { finishPending = resolve; }));
+    if (op === 'share') {
+      jest.mocked(Share.share).mockImplementationOnce(
+        () => new Promise(resolve => { finishPending = () => resolve({ action: 'sharedAction' }); }),
+      );
+    }
+    await showInvitation('dark', 500, { onCancel });
+
+    fireEvent.press(screen.getByRole('button', { name: op === 'cancel' ? 'Cancel invitation' : 'Share code' }));
+    act(() => { jest.advanceTimersByTime(500); });
+
+    expect(screen.getByText('Invitation expired.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Create invite code', busy: false })).toBeEnabled();
+
+    // Stale completion of the expired operation must not overwrite the expiry notice or lock anything.
+    await act(async () => { finishPending(); });
+    expect(screen.getByText('Invitation expired.')).toBeTruthy();
+    expect(screen.queryByText('Invitation cancelled.')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Create invite code', busy: false })).toBeEnabled();
+  },
+);
+
+it('keeps notice live region always mounted without noisy Loading or Single-use code live announcements', async () => {
+  let resolveLoad!: (invite: Awaited<ReturnType<InvitationActions['onLoad']>>) => void;
+  const onLoad = jest.fn(() => new Promise<Awaited<ReturnType<InvitationActions['onLoad']>>>(resolve => {
+    resolveLoad = resolve;
+  }));
+  const onCancel = jest.fn().mockRejectedValueOnce(new Error('Offline'));
+
+  render(<Invitations actions={{ onLoad, onCreate: jest.fn(), onCancel }} />);
+
+  // Initial loading message is NOT a live region (no noisy mount speech).
+  const loading = screen.getByText('Loading invitation…');
+  expect(loading.props.accessibilityLiveRegion).toBeUndefined();
+
+  // Notice live region is already mounted on initial render with empty text and polite live region.
+  const noticeNode = screen.getByTestId('invitations-notice');
+  expect(noticeNode.props.accessibilityLiveRegion).toBe('polite');
+  expect(noticeNode.props.accessibilityRole).toBeUndefined();
+  expect(noticeNode).toHaveTextContent('');
+
+  await act(async () => { resolveLoad({ inviteCode, expiresAt: Date.now() + 60_000 }); });
+  expect(screen.getByTestId('invitations-notice')).toBe(noticeNode);
+
+  // 'Single-use code' is static text, NEVER a live region (so 3s after Copy cannot announce it).
+  const singleUse = screen.getByText('Single-use code');
+  expect(singleUse.props.accessibilityLiveRegion).toBeUndefined();
+
+  // Copy updates the always-mounted notice live region to 'Code copied.', then clears back to '' after 3s.
+  await copy();
+  expect(screen.getByText('Code copied.')).toBe(noticeNode);
+  expect(noticeNode.props.accessibilityLiveRegion).toBe('polite');
+  expect(noticeNode.props.accessibilityRole).toBeUndefined();
+
+  act(() => { jest.advanceTimersByTime(3000); });
+  expect(screen.getByTestId('invitations-notice')).toBe(noticeNode);
+  expect(noticeNode).toHaveTextContent('');
+  expect(screen.getByText('Single-use code').props.accessibilityLiveRegion).toBeUndefined();
+
+  // Error notice updates the SAME always-mounted node and sets role="alert".
+  await act(async () => { fireEvent.press(screen.getByRole('button', { name: 'Cancel invitation' })); });
+  expect(screen.getByText('Could not cancel the invitation. Try again.')).toBe(noticeNode);
+  expect(noticeNode.props.accessibilityRole).toBe('alert');
+  expect(noticeNode.props.accessibilityLiveRegion).toBe('polite');
 });

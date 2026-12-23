@@ -8,6 +8,8 @@ import { chatProps } from '../test/chatProps';
 const keyboardListeners: Record<string, Set<() => void>> = {};
 let lastFlatListProps: any = null;
 const mockScrollToOffset = jest.fn();
+const mockReduceMotionListeners = new Set<(enabled: boolean) => void>();
+const mockIsReduceMotionEnabled = jest.fn<Promise<boolean>, []>(() => new Promise(() => {}));
 
 // This project runs Jest in Node: replace native host views and capture keyboard listeners.
 jest.mock('react-native', () => {
@@ -32,6 +34,13 @@ jest.mock('react-native', () => {
       addListener: (event: string, listener: () => void) => {
         (keyboardListeners[event] ??= new Set()).add(listener);
         return { remove: () => keyboardListeners[event].delete(listener) };
+      },
+    },
+    AccessibilityInfo: {
+      isReduceMotionEnabled: () => mockIsReduceMotionEnabled(),
+      addEventListener: (event: string, listener: (enabled: boolean) => void) => {
+        if (event === 'reduceMotionChanged') mockReduceMotionListeners.add(listener);
+        return { remove: () => { mockReduceMotionListeners.delete(listener); } };
       },
     },
     useColorScheme: () => 'dark',
@@ -159,6 +168,17 @@ describe('ChatView input bar sizing and scroll behavior', () => {
     fireEvent(review, 'layout', { nativeEvent: { layout: { height: 64 } } });
     expect(lastFlatListProps.contentContainerStyle.paddingBottom).toBe(original.paddingBottom + 64);
     expect(lastFlatListProps.contentContainerStyle.paddingTop).toBe(original.paddingTop);
+  });
+
+  it('bounds reviewOverlay height to 45% inside a non-bouncing ScrollView so CTAs never slide behind inputBar', () => {
+    render(<ChatView {...chatProps} trust={{ ...chatProps.trust, isRequired: true, hasHeld: true }} />);
+    const overlay = screen.getByTestId('chat-review-overlay');
+    const overlayStyle = Object.assign({}, ...[overlay.props.style].flat(Infinity).filter(Boolean));
+    expect(overlayStyle.maxHeight).toBe('45%');
+    const scrollView = overlay.findByType('ScrollView' as any);
+    expect(scrollView.props.bounces).toBe(false);
+    expect(screen.getByText('Compare security codes')).toBeTruthy();
+    expect(screen.getByText('Cancel held messages')).toBeTruthy();
   });
 
   const older = { id: 'older', text: 'Older message', timestamp: 1000, isSent: false };
@@ -301,6 +321,11 @@ describe('ChatView input bar sizing and scroll behavior', () => {
       : (slop ?? { top: 0, bottom: 0, left: 0, right: 0 });
     expect((flat.width ?? 0) + (slopObj.left ?? 0) + (slopObj.right ?? 0)).toBeGreaterThanOrEqual(44);
     expect((flat.height ?? 0) + (slopObj.top ?? 0) + (slopObj.bottom ?? 0)).toBeGreaterThanOrEqual(44);
+    const chevron = scrollToBottom.findByType('Icon' as any);
+    expect(chevron.props.accessible).toBe(false);
+    expect(chevron.props.accessibilityElementsHidden).toBe(true);
+    expect(chevron.props.importantForAccessibility).toBe('no-hide-descendants');
+    expect(chevron.props['aria-hidden']).toBe(true);
 
     act(() => {
       lastFlatListProps.onScroll({ nativeEvent: { contentOffset: { y: 0 } } });
@@ -386,6 +411,13 @@ describe('ChatView input bar sizing and scroll behavior', () => {
 describe('PhotoAction disconnect lifecycle and single-picker lock', () => {
   beforeEach(() => {
     jest.mocked(Alert.alert).mockClear();
+    mockIsReduceMotionEnabled.mockImplementation(() => new Promise(() => {}));
+  });
+
+  afterEach(() => {
+    act(() => {
+      mockReduceMotionListeners.forEach((listener) => listener(false));
+    });
   });
 
   it('disables presses and renders muted opacity when PhotoAction is disabled', async () => {
@@ -487,5 +519,79 @@ describe('PhotoAction disconnect lifecycle and single-picker lock', () => {
 
     rerender(<ChatView {...chatProps} loadingMessages={false} loadError={undefined} onChoosePhoto={onChoosePhoto} />);
     expect(screen.getByRole('button', { name: 'Choose a photo' }).props.disabled).toBe(false);
+  });
+
+  it('exposes aria-busy and hides the decorative spinner from screen readers while busy', async () => {
+    let resolvePick!: () => void;
+    const onPress = jest.fn(() => new Promise<void>((resolve) => { resolvePick = resolve; }));
+    render(
+      <PhotoAction label="Choose a photo" busyColor="#fff" onPress={onPress} onError={() => 'err'}>
+        <Text>img</Text>
+      </PhotoAction>,
+    );
+
+    const button = () => screen.getByRole('button', { name: 'Choose a photo' });
+    expect(button().props['aria-busy']).toBe(false);
+
+    fireEvent.press(button());
+    expect(button().props['aria-busy']).toBe(true);
+    const spinner = screen.UNSAFE_getByType('ActivityIndicator' as any);
+    expect(spinner.props['aria-hidden']).toBe(true);
+    expect(spinner.props.accessible).toBe(false);
+    expect(spinner.props.accessibilityElementsHidden).toBe(true);
+    expect(spinner.props.importantForAccessibility).toBe('no-hide-descendants');
+    expect(spinner.parent?.props['aria-hidden']).toBe(true);
+
+    await act(async () => { resolvePick(); });
+    expect(button().props['aria-busy']).toBe(false);
+  });
+
+  it('renders a static aria-hidden fallback icon instead of ActivityIndicator when reduced motion is enabled', async () => {
+    mockIsReduceMotionEnabled.mockResolvedValue(true);
+    let resolvePick!: () => void;
+    const onPress = jest.fn(() => new Promise<void>((resolve) => { resolvePick = resolve; }));
+    render(
+      <PhotoAction label="Choose a photo" busyColor="#abc" onPress={onPress} onError={() => 'err'}>
+        <Text>img</Text>
+      </PhotoAction>,
+    );
+    await act(async () => { await Promise.resolve(); });
+
+    fireEvent.press(screen.getByRole('button', { name: 'Choose a photo' }));
+    expect(screen.UNSAFE_queryByType('ActivityIndicator' as any)).toBeNull();
+    const fallbackIcon = screen.UNSAFE_getByProps({ name: 'time-outline' });
+    expect(fallbackIcon.props.color).toBe('#abc');
+    expect(fallbackIcon.props['aria-hidden']).toBe(true);
+    expect(fallbackIcon.props.accessible).toBe(false);
+    expect(fallbackIcon.props.accessibilityElementsHidden).toBe(true);
+    expect(fallbackIcon.props.importantForAccessibility).toBe('no-hide-descendants');
+
+    await act(async () => { resolvePick(); });
+  });
+
+  it('disables PhotoAction while heldDraft or trust.isRequired is active', async () => {
+    const onChoosePhoto = jest.fn(async () => {});
+    const held = { id: 'h1', text: 'Held text', isSent: true, timestamp: 1000, held: true };
+
+    const { rerender } = render(
+      <ChatView {...chatProps} messages={[held]} onChoosePhoto={onChoosePhoto} />,
+    );
+    const heldBtn = screen.getByRole('button', { name: 'Choose a photo' });
+    expect(heldBtn.props.disabled).toBe(true);
+    await act(async () => { fireEvent.press(heldBtn); });
+    expect(onChoosePhoto).not.toHaveBeenCalled();
+
+    rerender(
+      <ChatView
+        {...chatProps}
+        messages={[]}
+        trust={{ ...chatProps.trust, isRequired: true }}
+        onChoosePhoto={onChoosePhoto}
+      />,
+    );
+    const trustBtn = screen.getByRole('button', { name: 'Choose a photo' });
+    expect(trustBtn.props.disabled).toBe(true);
+    await act(async () => { fireEvent.press(trustBtn); });
+    expect(onChoosePhoto).not.toHaveBeenCalled();
   });
 });

@@ -477,7 +477,9 @@ test('inline fallback error card renders a Dismiss button when banner disappears
     />,
   );
   await tap('Cancel held messages');
-  expect(screen.getByRole('alert')).toHaveTextContent(/Could not complete the check/i);
+  const bannerAlert = screen.getByRole('alert');
+  expect(bannerAlert).toHaveTextContent('Could not cancel held messages. Try again.');
+  expect(bannerAlert.props.accessibilityLiveRegion).toBe('polite');
 
   rerender(
     <IdentityReview
@@ -489,11 +491,214 @@ test('inline fallback error card renders a Dismiss button when banner disappears
     />,
   );
 
-  expect(screen.getByRole('alert')).toHaveTextContent(/Could not complete the check/i);
+  const fallbackAlert = screen.getByRole('alert');
+  expect(fallbackAlert).toHaveTextContent('Could not cancel held messages. Try again.');
+  expect(fallbackAlert.props.accessibilityLiveRegion).toBe('polite');
   expect(screen.queryByRole('button', { name: 'Compare security codes' })).toBeNull();
   await tap('Dismiss');
   expect(screen.queryByRole('alert')).toBeNull();
   expect(toJSON()).toBeNull();
+});
+
+test('opening the modal while onCancelHeld is pending preserves the cancelHeld error when deferred compare runs', async () => {
+  let rejectCancelHeld!: (error: Error) => void;
+  let resolveCompare!: (result: IdentityComparison) => void;
+  const onCancelHeld = jest.fn(() => new Promise<void>((_, reject) => { rejectCancelHeld = reject; }));
+  props.onCompare.mockImplementationOnce(
+    () => new Promise<IdentityComparison>((resolve) => { resolveCompare = resolve; }),
+  );
+
+  const { rerender } = render(
+    <IdentityReview
+      {...props}
+      contactName="Alice"
+      open={false}
+      onOpenChange={jest.fn()}
+      onCancelHeld={onCancelHeld}
+    />,
+  );
+
+  act(() => { fireEvent.press(screen.getByRole('button', { name: 'Cancel held messages' })); });
+  act(() => {
+    rerender(
+      <IdentityReview
+        {...props}
+        contactName="Alice"
+        open={true}
+        onOpenChange={jest.fn()}
+        onCancelHeld={onCancelHeld}
+      />,
+    );
+  });
+
+  // Cancel held fails while modal is open; deferred compare starts but must not wipe the cancelHeld alert.
+  await act(async () => { rejectCancelHeld(new Error('offline')); });
+  expect(props.onCompare).toHaveBeenCalledTimes(1);
+  const loadingAlert = screen.getByRole('alert');
+  expect(loadingAlert).toHaveTextContent('Could not cancel held messages. Try again.');
+  expect(loadingAlert.props.accessibilityLiveRegion).toBe('polite');
+
+  await act(async () => { resolveCompare(comparison); });
+  expect(screen.getByText('Your safety number')).toBeTruthy();
+  expect(screen.getByRole('alert')).toHaveTextContent('Could not cancel held messages. Try again.');
+});
+
+test('dismissing the modal while onCancelHeld is pending still shows the cancelHeld error on the banner', async () => {
+  let rejectCancelHeld!: (error: Error) => void;
+  const onCancelHeld = jest.fn(() => new Promise<void>((_, reject) => { rejectCancelHeld = reject; }));
+  const onOpenChange = jest.fn();
+
+  const { rerender } = render(
+    <IdentityReview
+      {...props}
+      contactName="Alice"
+      open={false}
+      onOpenChange={onOpenChange}
+      onCancelHeld={onCancelHeld}
+    />,
+  );
+
+  act(() => { fireEvent.press(screen.getByRole('button', { name: 'Cancel held messages' })); });
+  act(() => {
+    rerender(
+      <IdentityReview
+        {...props}
+        contactName="Alice"
+        open={true}
+        onOpenChange={onOpenChange}
+        onCancelHeld={onCancelHeld}
+      />,
+    );
+  });
+
+  // User dismisses modal while cancelHeld is still in flight.
+  await tap('Not now');
+  act(() => {
+    rerender(
+      <IdentityReview
+        {...props}
+        contactName="Alice"
+        open={false}
+        onOpenChange={onOpenChange}
+        onCancelHeld={onCancelHeld}
+      />,
+    );
+  });
+
+  await act(async () => { rejectCancelHeld(new Error('offline')); });
+  const bannerAlert = screen.getByRole('alert');
+  expect(bannerAlert).toHaveTextContent('Could not cancel held messages. Try again.');
+  expect(bannerAlert.props.accessibilityLiveRegion).toBe('polite');
+});
+
+test('late onMatch rejection after modal session closes stays suppressed', async () => {
+  let rejectMatch!: (error: Error) => void;
+  props.onCompare.mockResolvedValueOnce({ ...comparison, heldIds: [] });
+  props.onMatch.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectMatch = reject; }));
+
+  const { rerender } = render(
+    <IdentityReview
+      {...props}
+      isRequired={false}
+      hasHeld={false}
+      contactName="Alice"
+      open={true}
+      onOpenChange={jest.fn()}
+    />,
+  );
+  await screen.findByLabelText('Your safety number: m y - c o d e');
+  act(() => { fireEvent.press(screen.getByRole('button', { name: 'Codes match — verify' })); });
+
+  act(() => {
+    rerender(
+      <IdentityReview
+        {...props}
+        isRequired={false}
+        hasHeld={false}
+        contactName="Alice"
+        open={false}
+        onOpenChange={jest.fn()}
+      />,
+    );
+  });
+
+  await act(async () => { rejectMatch(new Error('stale')); });
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+test('comparison modal shows vertical scroll indicator, applies horizontal safe-area insets, and labels the modal card', async () => {
+  const safeArea = jest.requireMock<typeof import('react-native-safe-area-context')>('react-native-safe-area-context');
+  jest.spyOn(safeArea, 'useSafeAreaInsets').mockReturnValue({ top: 20, bottom: 12, left: 32, right: 24 });
+
+  render(
+    <IdentityReview
+      {...props}
+      contactName="Alice"
+      open={true}
+      onOpenChange={jest.fn()}
+    />,
+  );
+  await screen.findByLabelText('Your safety number: m y - c o d e');
+
+  const modalCard = screen.UNSAFE_getByProps({ 'aria-label': 'Compare security codes' });
+  expect(modalCard).toBeTruthy();
+
+  const scrollView = modalCard.parent!;
+  expect(scrollView.props.showsVerticalScrollIndicator).toBe(true);
+  const contentStyle = flatStyle(scrollView.props.contentContainerStyle);
+  expect(contentStyle.paddingLeft).toBe(48);
+  expect(contentStyle.paddingRight).toBe(40);
+});
+
+test('comparison modal loading indicator respects reduced motion and hides decorative spinner from assistive tech', async () => {
+  const host = jest.requireMock<Record<string, unknown>>('react-native');
+  const originalAccessibilityInfo = host.AccessibilityInfo;
+  const isReduceMotionEnabled = jest.fn(async () => false);
+  const addEventListener = jest.fn(() => ({ remove: jest.fn() }));
+  host.AccessibilityInfo = { isReduceMotionEnabled, addEventListener };
+
+  try {
+    props.onCompare.mockImplementation(() => new Promise<IdentityComparison>(() => {}));
+
+    const normal = render(
+      <IdentityReview
+        {...props}
+        isRequired={false}
+        hasHeld={false}
+        contactName="Alice"
+        open={true}
+        onOpenChange={jest.fn()}
+      />,
+    );
+    await act(async () => {});
+    const spinner = screen.UNSAFE_getByType(RN.ActivityIndicator);
+    expect(spinner.props['aria-hidden']).toBe(true);
+    expect(spinner.props.accessible).toBe(false);
+    normal.unmount();
+
+    isReduceMotionEnabled.mockResolvedValue(true);
+    render(
+      <IdentityReview
+        {...props}
+        isRequired={false}
+        hasHeld={false}
+        contactName="Alice"
+        open={true}
+        onOpenChange={jest.fn()}
+      />,
+    );
+    await act(async () => {});
+    expect(screen.UNSAFE_queryByType(RN.ActivityIndicator)).toBeNull();
+    const staticIndicator = screen.UNSAFE_getByProps({ name: 'time-outline' });
+    expect(staticIndicator.props['aria-hidden']).toBe(true);
+    expect(staticIndicator.props.accessible).toBe(false);
+  } finally {
+    if (originalAccessibilityInfo === undefined) {
+      delete host.AccessibilityInfo;
+    } else {
+      host.AccessibilityInfo = originalAccessibilityInfo;
+    }
+  }
 });
 
 test.each<ThemeMode>(['light', 'dark'])('IdentityReview banner and modal respect Lucid %s palette', async (mode) => {
@@ -686,5 +891,90 @@ describe('ChatHeader identity shield', () => {
       </ThemeContext.Provider>,
     );
     expect(screen.UNSAFE_getByProps({ name: 'shield' }).props.color).toBe(colors.errorText);
+  });
+
+  test('uses minHeight with vertical padding and horizontal safe-area insets instead of a fixed height', () => {
+    const safeArea = jest.requireMock<typeof import('react-native-safe-area-context')>('react-native-safe-area-context');
+    jest.spyOn(safeArea, 'useSafeAreaInsets').mockReturnValue({ top: 20, bottom: 0, left: 24, right: 16 });
+    const { toJSON } = render(
+      <ChatHeader
+        {...baseHeaderProps}
+        topInset={20}
+        identityStatus="verified"
+        onPressIdentity={jest.fn()}
+      />,
+    );
+    const root = toJSON() as { props: { style: unknown }; children: Array<{ props: { style: unknown } }> };
+    const containerStyle = flatStyle(root.props.style);
+    expect(containerStyle.height).toBeUndefined();
+    expect(containerStyle.minHeight).toBe(80);
+    expect(containerStyle.paddingTop).toBe(20);
+    expect(containerStyle.paddingLeft).toBe(24);
+    expect(containerStyle.paddingRight).toBe(16);
+
+    const innerStyle = flatStyle(root.children[0].props.style);
+    expect(innerStyle.paddingVertical).toBe(8);
+  });
+
+  test('ellipsizes both display name and @username on a single line and meets 44pt hit targets on back and profile buttons', () => {
+    render(
+      <ChatHeader
+        {...baseHeaderProps}
+        chatPartnerName="Very Long Display Name That Scales At 2x"
+        username="verylongusernamethatscalesat2x"
+        identityStatus="unverified"
+        onPressIdentity={jest.fn()}
+      />,
+    );
+
+    const nameNode = screen.getByText('Very Long Display Name That Scales At 2x');
+    expect(nameNode.props.numberOfLines).toBe(1);
+    expect(nameNode.props.ellipsizeMode).toBe('tail');
+
+    const usernameNode = screen.getByText('@verylongusernamethatscalesat2x');
+    expect(usernameNode.props.numberOfLines).toBe(1);
+    expect(usernameNode.props.ellipsizeMode).toBe('tail');
+
+    const backButton = screen.getByRole('button', { name: 'Back to chats' });
+    const backStyle = flatStyle(backButton.props.style);
+    expect(Number(backStyle.minWidth)).toBeGreaterThanOrEqual(44);
+    expect(Number(backStyle.minHeight)).toBeGreaterThanOrEqual(44);
+
+    const profileButton = screen.getByRole('button', { name: /View profile for/i });
+    const profileStyle = flatStyle(profileButton.props.style);
+    expect(Number(profileStyle.minHeight)).toBeGreaterThanOrEqual(44);
+  });
+
+  test('hides all decorative Ionicons in ChatHeader from the accessibility tree', () => {
+    const { Ionicons } = jest.requireMock<typeof import('@expo/vector-icons')>('@expo/vector-icons');
+    render(
+      <ChatHeader
+        {...baseHeaderProps}
+        identityStatus="required"
+        onPressIdentity={jest.fn()}
+      />,
+    );
+    const icons = screen.UNSAFE_getAllByType(Ionicons);
+    expect(icons.length).toBeGreaterThanOrEqual(2);
+    for (const icon of icons) {
+      expect(icon.props.accessible).toBe(false);
+      expect(icon.props.accessibilityElementsHidden).toBe(true);
+      expect(icon.props.importantForAccessibility).toBe('no-hide-descendants');
+      expect(icon.props['aria-hidden']).toBe(true);
+    }
+  });
+
+  test('gives required identity status a distinct non-color alert indicator alongside the shield', () => {
+    const { rerender } = render(
+      <ChatHeader {...baseHeaderProps} identityStatus="verified" onPressIdentity={jest.fn()} />,
+    );
+    expect(screen.UNSAFE_queryAllByProps({ name: 'alert-circle' })).toHaveLength(0);
+
+    rerender(<ChatHeader {...baseHeaderProps} identityStatus="unverified" onPressIdentity={jest.fn()} />);
+    expect(screen.UNSAFE_queryAllByProps({ name: 'alert-circle' })).toHaveLength(0);
+
+    rerender(<ChatHeader {...baseHeaderProps} identityStatus="required" onPressIdentity={jest.fn()} />);
+    expect(screen.UNSAFE_queryAllByProps({ name: 'shield' }).length).toBeGreaterThan(0);
+    expect(screen.UNSAFE_queryAllByProps({ name: 'alert-circle' }).length).toBeGreaterThan(0);
   });
 });

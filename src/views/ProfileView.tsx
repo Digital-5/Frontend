@@ -131,11 +131,9 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
   const colors = palettes[useTheme()];
   const styles = useStyles();
   const { bottom, left = 0, right = 0 } = useSafeAreaInsets();
-  const { width, fontScale = 1 } = useWindowDimensions();
+  const { width } = useWindowDimensions();
   const [editing, setEditing] = useState(false);
   const cardWidth = Math.min(width - left - right, maxContentWidth) - 2 * (gutter + cardPadding);
-  // SafetyNumber uses four five-digit groups per row for side-by-side comparison.
-  const safetyWidth = 252 * fontScale;
   const tileSize = Math.min(maxQrTileSize, Math.max(6, cardWidth));
   // Keep a white margin around the code, including at the rounded corners.
   const quietZone = Math.ceil(tileSize / 6);
@@ -220,13 +218,7 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
 
         <Text accessibilityRole="header" style={styles.sectionLabel}>Your safety number</Text>
         <View style={styles.card}>
-          {safetyNumber && safetyWidth > cardWidth ? (
-            <ScrollView horizontal>
-              <View style={{ minWidth: safetyWidth }}>
-                <SafetyNumber value={safetyNumber} />
-              </View>
-            </ScrollView>
-          ) : <SafetyNumber value={safetyNumber} />}
+          <SafetyNumber value={safetyNumber} />
           <Text style={styles.hint}>
             Your contacts see this number for you, for example when you move to a new phone. Compare it with
             what their phone shows to be sure your messages reach only you.

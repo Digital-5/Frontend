@@ -1,5 +1,6 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AccessibilityInfo,
   Animated,
   PanResponder,
   Platform,
@@ -7,10 +8,18 @@ import {
   View,
   type GestureResponderEvent,
   type PanResponderGestureState,
+  type ViewStyle,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { palettes } from '../theme/lucidColors';
+import { useReducedMotion } from '../theme/reducedMotion';
 import { themedStyles, useTheme } from '../theme/useTheme';
+
+const useFallbackReducedMotion = () => false;
+const useSafeReducedMotion =
+  typeof AccessibilityInfo?.isReduceMotionEnabled === 'function'
+    ? useReducedMotion
+    : useFallbackReducedMotion;
 
 export const SWIPE_REPLY_THRESHOLD = 56;
 export const SWIPE_REPLY_MAX_DRAG = 80;
@@ -81,9 +90,11 @@ export function SwipeToReplyRow({
   const mode = useTheme();
   const LucidColors = palettes[mode];
   const styles = useStyles();
+  const reducedMotion = useSafeReducedMotion();
   const translateX = useRef(new Animated.Value(0)).current;
   const onReplyRef = useRef(onReply);
   const enabledRef = useRef(enabled);
+  const reducedMotionRef = useRef(reducedMotion);
   const isDraggingRef = useRef(false);
   const reachedThresholdRef = useRef(false);
   const touchStartXRef = useRef<number | undefined>(undefined);
@@ -91,6 +102,7 @@ export function SwipeToReplyRow({
 
   onReplyRef.current = onReply;
   enabledRef.current = enabled;
+  reducedMotionRef.current = reducedMotion;
 
   useEffect(() => {
     if (enabled) return;
@@ -116,12 +128,17 @@ export function SwipeToReplyRow({
         reachedThresholdRef.current = false;
         setThresholdReached(false);
       }
-      Animated.spring(translateX, {
-        toValue: 0,
-        tension: 120,
-        friction: 14,
-        useNativeDriver: Platform?.OS !== 'web',
-      }).start();
+      if (reducedMotionRef.current) {
+        translateX.stopAnimation?.();
+        translateX.setValue(0);
+      } else {
+        Animated.spring(translateX, {
+          toValue: 0,
+          tension: 120,
+          friction: 14,
+          useNativeDriver: Platform?.OS !== 'web',
+        }).start();
+      }
     };
 
     return PanResponder.create({
@@ -135,6 +152,12 @@ export function SwipeToReplyRow({
       onMoveShouldSetPanResponderCapture: () => false,
       onMoveShouldSetPanResponder: (evt, gestureState) => {
         if (!enabledRef.current) return false;
+        if (
+          typeof gestureState.numberActiveTouches === 'number' &&
+          gestureState.numberActiveTouches !== 1
+        ) {
+          return false;
+        }
         const startX = resolveTouchStartX(evt, gestureState, touchStartXRef.current);
         return shouldStartSwipeReply(gestureState.dx, gestureState.dy, startX);
       },
@@ -183,19 +206,24 @@ export function SwipeToReplyRow({
     extrapolate: 'clamp',
   });
 
+  const webRowStyle = Platform?.OS === 'web' ? ({ userSelect: 'none' } as ViewStyle) : undefined;
+
   return (
-    <View testID={testID} style={[styles.row, highlighted && styles.highlightedRow]}>
+    <View testID={testID} style={[styles.row, highlighted && styles.highlightedRow, webRowStyle]}>
       <Animated.View
         pointerEvents="none"
         accessible={false}
         accessibilityElementsHidden
         importantForAccessibility="no-hide-descendants"
+        aria-hidden
         style={[
           styles.indicator,
           thresholdReached && styles.indicatorActive,
           {
             opacity: indicatorOpacity,
-            transform: [{ translateX: indicatorTranslateX }, { scale: indicatorScale }],
+            transform: reducedMotion
+              ? [{ translateX: indicatorTranslateX }]
+              : [{ translateX: indicatorTranslateX }, { scale: indicatorScale }],
           },
         ]}
       >
@@ -203,6 +231,10 @@ export function SwipeToReplyRow({
           name="arrow-undo-outline"
           size={18}
           color={thresholdReached ? LucidColors.onAction : LucidColors.primary}
+          accessible={false}
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          aria-hidden
         />
       </Animated.View>
       <Animated.View

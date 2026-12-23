@@ -1,7 +1,8 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import { Platform, StyleSheet } from 'react-native';
+import { KeyboardAvoidingView, Platform, ScrollView, StyleSheet, useWindowDimensions } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import AddChatView from '../src/views/AddChatView';
+import { palettes } from '../src/theme/lucidColors';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 
 jest.mock('react-native', () => ({
@@ -9,6 +10,8 @@ jest.mock('react-native', () => ({
   Text: 'Text',
   TextInput: 'TextInput',
   TouchableOpacity: 'TouchableOpacity',
+  KeyboardAvoidingView: 'KeyboardAvoidingView',
+  ScrollView: 'ScrollView',
   Platform: { OS: 'android' },
   StyleSheet: {
     create: (s: unknown) => s,
@@ -17,6 +20,7 @@ jest.mock('react-native', () => ({
     absoluteFill: {},
   },
   useColorScheme: () => 'dark',
+  useWindowDimensions: jest.fn(() => ({ width: 384, height: 832, scale: 2, fontScale: 1 })),
 }));
 
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
@@ -62,6 +66,7 @@ describe('AddChatView QR scanning', () => {
     (CameraView as any).isModernBarcodeScannerAvailable = false;
     (Platform as { OS: string }).OS = 'android';
     jest.mocked(useSafeAreaInsets).mockReturnValue({ top: 0, bottom: 0, left: 0, right: 0 });
+    jest.mocked(useWindowDimensions).mockReturnValue({ width: 384, height: 832, scale: 2, fontScale: 1 });
     requestPermission.mockResolvedValue({ granted: true });
     jest.mocked(useCameraPermissions).mockReturnValue([
       { granted: true, canAskAgain: true, expires: 'never', status: 'granted' as any },
@@ -356,5 +361,215 @@ describe('AddChatView QR scanning', () => {
       resolveManual();
     });
     expect(onBusyChange.mock.calls).toEqual([[true], [false]]);
+  });
+
+  test('wraps content in KeyboardAvoidingView and ScrollView with safe-area bottom padding so scanner Cancel stays reachable in 640x360 landscape', async () => {
+    jest.mocked(useSafeAreaInsets).mockReturnValue({ top: 12, bottom: 28, left: 0, right: 0 });
+    jest.mocked(useWindowDimensions).mockReturnValue({ width: 640, height: 360, scale: 2, fontScale: 1 });
+
+    (Platform as { OS: string }).OS = 'ios';
+    const { rerender } = render(<AddChatView onClose={jest.fn()} onAdd={jest.fn()} />);
+    const iosKav = screen.UNSAFE_getByType(KeyboardAvoidingView);
+    expect(iosKav.props.behavior).toBe('padding');
+
+    (Platform as { OS: string }).OS = 'android';
+    rerender(<AddChatView onClose={jest.fn()} onAdd={jest.fn()} />);
+    const androidKav = screen.UNSAFE_getByType(KeyboardAvoidingView);
+    expect(androidKav.props.behavior).toBeUndefined();
+
+    // Enter scanner mode and verify ScrollView wraps Cancel with bottom safe-area inset padding.
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-scan-qr'));
+    });
+    const scroll = screen.UNSAFE_getByType(ScrollView);
+    expect(scroll.props.keyboardShouldPersistTaps).toBe('handled');
+    const contentStyle = StyleSheet.flatten(scroll.props.contentContainerStyle);
+    expect(contentStyle.paddingBottom).toBeGreaterThanOrEqual(28);
+    expect(scroll.findByProps({ testID: 'add-chat-scan-cancel' })).toBeTruthy();
+  });
+
+  test('manual submit rejects ownUsername and shows explicit validation error for invalid usernames instead of failing silently', async () => {
+    const onAdd = jest.fn(async () => {});
+    render(<AddChatView onClose={jest.fn()} onAdd={onAdd} ownUsername="MyName" />);
+
+    // Invalid username with leading @ via Start chat tap.
+    fireEvent.changeText(screen.getByTestId('add-chat-username'), '@alice99');
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-submit'));
+    });
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toBeTruthy();
+
+    // Too short username via keyboard Return (submitEditing).
+    fireEvent.changeText(screen.getByTestId('add-chat-username'), 'ab');
+    await act(async () => {
+      fireEvent(screen.getByTestId('add-chat-username'), 'submitEditing');
+    });
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toBeTruthy();
+
+    // Own username (case-insensitive) shows exact self-chat error matching QR scan.
+    fireEvent.changeText(screen.getByTestId('add-chat-username'), '  myname  ');
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-submit'));
+    });
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(screen.getByText('You cannot start a chat with yourself.')).toBeTruthy();
+  });
+
+  test('startScan guards double-taps, catches requestPermission rejection, and never falls through to CameraView when launchScanner rejects', async () => {
+    let rejectPermission!: (err: Error) => void;
+    requestPermission.mockImplementationOnce(
+      () => new Promise((_res, rej) => { rejectPermission = rej; }),
+    );
+    jest.mocked(useCameraPermissions).mockReturnValue([
+      { granted: false, canAskAgain: true, expires: 'never', status: 'denied' as any },
+      requestPermission,
+      jest.fn(),
+    ]);
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const { unmount } = render(<AddChatView onClose={jest.fn()} onAdd={jest.fn()} />);
+
+      // Same-tick double-tap while requestPermission is pending must only invoke requestPermission once.
+      act(() => {
+        const btn = screen.getByTestId('add-chat-scan-qr');
+        fireEvent.press(btn);
+        fireEvent.press(btn);
+      });
+      expect(requestPermission).toHaveBeenCalledTimes(1);
+
+      await act(async () => { rejectPermission(new Error('permission dialog failed')); });
+      await act(async () => { await Promise.resolve(); });
+      expect(unhandled).toEqual([]);
+      expect(screen.getByRole('alert')).toBeTruthy();
+      expect(screen.queryByTestId('add-chat-scan-cancel')).toBeNull();
+      unmount();
+
+      // Modern scanner failure/cancel must clean up nativeScan and NOT fall through to requestPermission or CameraView.
+      requestPermission.mockClear();
+      (CameraView as any).isModernBarcodeScannerAvailable = true;
+      const removeListener = jest.fn();
+      jest.mocked(CameraView.onModernBarcodeScanned).mockReturnValueOnce({ remove: removeListener } as any);
+      jest.mocked(CameraView.launchScanner).mockRejectedValueOnce(new Error('scanner cancelled'));
+
+      render(<AddChatView onClose={jest.fn()} onAdd={jest.fn()} />);
+      await act(async () => {
+        fireEvent.press(screen.getByTestId('add-chat-scan-qr'));
+      });
+      expect(removeListener).toHaveBeenCalledTimes(1);
+      expect(requestPermission).not.toHaveBeenCalled();
+      expect(screen.queryByTestId('add-chat-scan-cancel')).toBeNull();
+      expect(latestOnBarcodeScanned).toBeUndefined();
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  test('preserves scanned username in input when QR onAdd fails so user can retry without re-scanning', async () => {
+    const onAdd = jest.fn()
+      .mockRejectedValueOnce(new Error('Server offline'))
+      .mockResolvedValueOnce(undefined);
+    render(<AddChatView onClose={jest.fn()} onAdd={onAdd} ownUsername="myname" />);
+
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-scan-qr'));
+    });
+    await act(async () => {
+      latestOnBarcodeScanned?.({ data: 'd5:contact:v1?u=alice99' });
+    });
+
+    expect(screen.getByText('Server offline')).toBeTruthy();
+    expect(screen.getByTestId('add-chat-username')).toHaveProp('value', 'alice99');
+
+    // Retrying directly via Start chat works without re-scanning.
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-submit'));
+    });
+    expect(onAdd).toHaveBeenCalledTimes(2);
+    expect(onAdd).toHaveBeenLastCalledWith('alice99');
+  });
+
+  test('onAccessibilityEscape closes QR scanner back to manual entry first before calling onClose', async () => {
+    const onClose = jest.fn();
+    render(<AddChatView onClose={onClose} onAdd={jest.fn()} />);
+
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-scan-qr'));
+    });
+    expect(screen.getByTestId('add-chat-scan-cancel')).toBeTruthy();
+
+    // First escape exits scanner mode back to manual entry without closing modal.
+    act(() => {
+      fireEvent(screen.getByTestId('add-chat-container'), 'accessibilityEscape');
+    });
+    expect(screen.queryByTestId('add-chat-scan-cancel')).toBeNull();
+    expect(screen.getByTestId('add-chat-username')).toBeTruthy();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Second escape closes the modal.
+    act(() => {
+      fireEvent(screen.getByTestId('add-chat-container'), 'accessibilityEscape');
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test('exposes modal/header/button/input a11y semantics, >=44px targets, outline border, primary Start chat without 0.4 busy opacity, and hidden decorative icons', async () => {
+    let resolveAdd!: () => void;
+    const onAdd = jest.fn(() => new Promise<void>((resolve) => { resolveAdd = resolve; }));
+    render(<AddChatView onClose={jest.fn()} onAdd={onAdd} />);
+
+    const container = screen.getByTestId('add-chat-container');
+    expect(container).toHaveProp('accessibilityViewIsModal', true);
+    expect(typeof container.props.onAccessibilityEscape).toBe('function');
+
+    expect(screen.getByRole('header', { name: 'New Chat' })).toBeTruthy();
+    const closeBtn = screen.getByRole('button', { name: 'Close' });
+    const closeStyle = StyleSheet.flatten(closeBtn.props.style);
+    expect(Math.max(closeStyle.width ?? 0, closeStyle.minWidth ?? 0)).toBeGreaterThanOrEqual(44);
+    expect(Math.max(closeStyle.height ?? 0, closeStyle.minHeight ?? 0)).toBeGreaterThanOrEqual(44);
+
+    const input = screen.getByLabelText('Username');
+    expect(input.props.testID).toBe('add-chat-username');
+    const inputStyle = StyleSheet.flatten(input.props.style);
+    expect(inputStyle.minHeight).toBeGreaterThanOrEqual(44);
+    const inputContainerStyle = StyleSheet.flatten(input.parent!.props.style);
+    expect(inputContainerStyle.borderColor).toBe(palettes.dark.outline);
+
+    const submitBtn = screen.getByRole('button', { name: 'Start chat' });
+    const submitStyle = StyleSheet.flatten(submitBtn.props.style);
+    expect(submitStyle.minHeight).toBeGreaterThanOrEqual(44);
+    expect(submitStyle.minWidth).toBeGreaterThanOrEqual(44);
+    expect(submitStyle.backgroundColor).toBe(palettes.dark.actionGradientStart);
+    expect(submitStyle.opacity).not.toBe(0.4);
+
+    const scanBtn = screen.getByRole('button', { name: 'Scan QR code' });
+    const scanStyle = StyleSheet.flatten(scanBtn.props.style);
+    expect(scanStyle.minHeight).toBeGreaterThanOrEqual(44);
+    expect(scanStyle.minWidth).toBeGreaterThanOrEqual(44);
+    expect(scanStyle.backgroundColor).toBe(palettes.dark.surfaceContainerHigh);
+    expect(submitStyle.backgroundColor).not.toBe(scanStyle.backgroundColor);
+
+    // Decorative icons must be hidden on both web and native.
+    const icons = screen.UNSAFE_getAllByType('Icon' as any);
+    expect(icons.length).toBeGreaterThanOrEqual(2);
+    for (const icon of icons) {
+      expect(icon).toHaveProp('aria-hidden', true);
+      expect(icon).toHaveProp('accessible', false);
+      expect(icon).toHaveProp('accessibilityElementsHidden', true);
+      expect(icon).toHaveProp('importantForAccessibility', 'no-hide-descendants');
+    }
+
+    // Enter busy state: no opacity: 0.4 on busy submit or scan buttons.
+    fireEvent.changeText(input, 'alice99');
+    act(() => { fireEvent.press(submitBtn); });
+    const busySubmitStyle = StyleSheet.flatten(screen.getByTestId('add-chat-submit').props.style);
+    const busyScanStyle = StyleSheet.flatten(screen.getByTestId('add-chat-scan-qr').props.style);
+    expect(busySubmitStyle.opacity).toBeUndefined();
+    expect(busyScanStyle.opacity).toBeUndefined();
+    await act(async () => { resolveAdd(); });
   });
 });

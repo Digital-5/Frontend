@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Text, useWindowDimensions, View } from 'react-native';
+import { BackHandler, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import QRCode from 'react-native-qrcode-svg';
 import ActionButton, { ActionRow } from '../components/ActionButton';
@@ -32,9 +32,18 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
   const [prolongedWait, setProlongedWait] = useState(false);
+  const [retryingPoll, setRetryingPoll] = useState(false);
   const [cancelState, setCancelState] = useState<'idle' | 'pending' | 'failed'>('idle');
   const cancelling = useRef(false);
+  const settled = useRef(false);
+  const mounted = useRef(true);
+  const checkNowRef = useRef<((manual?: boolean) => Promise<void>) | null>(null);
   const isCancelling = cancelState === 'pending';
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   useEffect(() => {
     if (cancelState !== 'idle') return;
@@ -50,53 +59,107 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
   useEffect(() => {
     if (!offer) {
       setProlongedWait(false);
+      setRetryingPoll(false);
+      checkNowRef.current = null;
       return;
     }
     let active = true;
-    let running = false;
+    let inFlight: Promise<void> | null = null;
+    let manualWaiters = 0;
     setProlongedWait(false);
+    setRetryingPoll(false);
     const waitTimer = setTimeout(() => {
-      if (active && !cancelling.current) setProlongedWait(true);
+      if (active && !cancelling.current && !settled.current) setProlongedWait(true);
     }, PROLONGED_WAIT_MS);
-    const check = async () => {
-      if (!active || running || cancelling.current) return;
-      running = true;
-      try {
-        const account = await Messenger.completeReceivingTransfer();
-        if (!active) return;
-        if (account) {
-          active = false;
-          clearInterval(timer);
-          clearTimeout(waitTimer);
-          onDone(account);
-        } else {
-          setError('');
+    const check = async (manual = false) => {
+      if (!active || cancelling.current || settled.current) return;
+      if (inFlight) {
+        if (!manual) return inFlight;
+        manualWaiters++;
+        setRetryingPoll(true);
+        try {
+          await inFlight;
+        } finally {
+          manualWaiters--;
+          if (active && manualWaiters === 0) setRetryingPoll(false);
         }
-      } catch {
-        if (active) setError('Could not check for approval. Check your connection. D5 will keep trying.');
+        return;
+      }
+      if (manual) {
+        manualWaiters++;
+        setRetryingPoll(true);
+      }
+      const execute = async () => {
+        try {
+          const account = await Messenger.completeReceivingTransfer();
+          if (!active || settled.current) return;
+          if (account) {
+            settled.current = true;
+            active = false;
+            clearInterval(timer);
+            clearTimeout(waitTimer);
+            onDone(account);
+          } else if (!cancelling.current) {
+            setError('');
+          }
+        } catch {
+          if (active && !cancelling.current && !settled.current) {
+            setError('Could not check for approval. Check your connection. D5 will keep trying.');
+          }
+        }
+      };
+      const run = execute();
+      inFlight = run;
+      try {
+        await run;
       } finally {
-        running = false;
+        if (inFlight === run) inFlight = null;
+        if (manual) {
+          manualWaiters--;
+          if (active && manualWaiters === 0) setRetryingPoll(false);
+        }
       }
     };
+    checkNowRef.current = check;
     const timer = setInterval(() => void check(), POLL_MS);
     return () => {
       active = false;
+      checkNowRef.current = null;
       clearInterval(timer);
       clearTimeout(waitTimer);
     };
   }, [offer, onDone]);
 
   const cancel = () => {
-    if (cancelling.current) return;
+    if (cancelling.current || settled.current) return;
     cancelling.current = true;
     setCancelState('pending');
-    void Messenger.cancelReceivingTransfer().then(onBack, () => {
-      cancelling.current = false;
-      setOffer(null);
-      setError('');
-      setCancelState('failed');
-    });
+    void Messenger.cancelReceivingTransfer().then(
+      () => {
+        if (!mounted.current || settled.current) return;
+        settled.current = true;
+        onBack();
+      },
+      () => {
+        cancelling.current = false;
+        if (!mounted.current || settled.current) return;
+        setOffer(null);
+        setError('');
+        setCancelState('failed');
+      },
+    );
   };
+
+  const cancelRef = useRef(cancel);
+  cancelRef.current = cancel;
+
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      cancelRef.current();
+      return true;
+    });
+    return () => sub.remove();
+  }, []);
 
   return (
     <TransferScreen title="Move your account" onBack={cancel} disabled={isCancelling}>
@@ -155,8 +218,20 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
       <ActionRow>
         <ActionButton variant="secondary" label="Cancel" busy={isCancelling} onPress={cancel} />
         {!!error && (
-          <ActionButton icon="refresh" label="Try again" disabled={isCancelling}
-            onPress={() => { setOffer(null); setAttempt((n) => n + 1); }} />
+          <ActionButton
+            icon="refresh"
+            label="Try again"
+            busy={retryingPoll}
+            disabled={isCancelling}
+            onPress={() => {
+              if (isCancelling || cancelling.current || settled.current) return;
+              if (offer) {
+                void checkNowRef.current?.(true);
+              } else {
+                setAttempt((n) => n + 1);
+              }
+            }}
+          />
         )}
       </ActionRow>
     </TransferScreen>

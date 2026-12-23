@@ -13,6 +13,7 @@ export default function ScreenHeader({ title, onBack, disabled = false }: Screen
   return (
     <View style={[styles.header, { paddingTop: top + 8 }]}>
       <TouchableOpacity
+        accessible
         accessibilityLabel="Back"
         accessibilityRole="button"
         accessibilityState={{ disabled }}
@@ -21,7 +22,9 @@ export default function ScreenHeader({ title, onBack, disabled = false }: Screen
         style={[styles.back, disabled && styles.disabled]}
         activeOpacity={0.7}
       >
-        <Icon name="arrow-left" size={24} color={colors.onSurface} />
+        <View accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" aria-hidden>
+          <Icon name="arrow-left" size={24} color={colors.onSurface} />
+        </View>
       </TouchableOpacity>
       <Text accessibilityRole="header" style={[styles.title, { color: colors.onSurface }]}>{title}</Text>
     </View>

@@ -1,5 +1,6 @@
 import '../test/chatHost';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import * as RN from 'react-native';
 import QRCode from 'react-native-qrcode-svg';
 import { encodeContactQr } from '../src/service/contactQr';
 import { PROFILE_LIMITS } from '../src/service/Messenger';
@@ -123,4 +124,30 @@ test('keeps manual sharing instructions when a contact QR cannot be generated', 
   expect(screen.queryByRole('image', { name: /contact qr code/i })).toBeNull();
   expect(screen.getByText('@legacy_user')).toHaveProp('selectable', true);
   expect(screen.getByText(/enter your username in New Chat/i)).toBeOnTheScreen();
+});
+
+test('renders responsive SafetyNumber directly inside the card at 320x568 @ 2x without horizontal ScrollView or oversized minWidth', () => {
+  const host = jest.requireMock<typeof import('react-native')>('react-native');
+  const metrics = { width: 320, height: 568, fontScale: 2, scale: 2 };
+  jest.spyOn(host, 'useWindowDimensions').mockReturnValue(metrics);
+  jest.spyOn(RN, 'useWindowDimensions').mockReturnValue(metrics);
+  const safeArea = jest.requireMock<typeof import('react-native-safe-area-context')>('react-native-safe-area-context');
+  jest.spyOn(safeArea, 'useSafeAreaInsets').mockReturnValue({ top: 0, bottom: 0, left: 0, right: 0 });
+  const safetyNumber = '1a2b3 4c5d6 7e8f9 0a1b2 3c4d5 6e7f8 9a0b1 2c3d4 5e6f7 8a9b0 c1d2e f3a4b';
+
+  render(<ProfileView {...props} safetyNumber={safetyNumber} />);
+
+  const safetyCard = screen.getByLabelText(`Safety number ${safetyNumber.split(' ').join(', ')}`);
+  let ancestor = safetyCard.parent;
+  while (ancestor) {
+    expect(ancestor.props.horizontal).not.toBe(true);
+    const mergedStyle = Object.assign({}, ...[ancestor.props.style].flat(Infinity).filter(Boolean));
+    expect(mergedStyle.minWidth).toBeUndefined();
+    ancestor = ancestor.parent;
+  }
+
+  const firstGroup = screen.getByText('1a2b3');
+  expect(firstGroup.parent?.props.children).toHaveLength(2);
+  const rowStyle = Object.assign({}, ...[firstGroup.parent?.props.style].flat(Infinity).filter(Boolean));
+  expect(rowStyle.flexWrap).toBe('wrap');
 });

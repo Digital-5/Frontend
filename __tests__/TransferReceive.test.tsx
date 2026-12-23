@@ -1,4 +1,5 @@
 import '../test/chatHost';
+import { BackHandler } from 'react-native';
 import { act, fireEvent, render, renderAsync, screen } from '@testing-library/react-native';
 import QRCode, { type QRCodeProps } from 'react-native-qrcode-svg';
 import * as Messenger from '../src/service/Messenger';
@@ -173,4 +174,147 @@ test('preserves transient-error recovery after 60 seconds and restores prolonged
   await poll();
   expect(onDone).toHaveBeenCalledTimes(1);
   expect(onDone).toHaveBeenCalledWith(account);
+});
+
+test('poll-error Try again checks in place without tearing down QR, re-running setup, or dropping in-flight completion', async () => {
+  let finishInFlight!: (value: typeof account | null) => void;
+  jest.mocked(Messenger.completeReceivingTransfer)
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce(null)
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockReturnValueOnce(new Promise((resolve) => { finishInFlight = resolve; }));
+
+  await receive();
+  // First poll fails -> error and Try again appear, QR remains shown.
+  await poll();
+  expect(screen.getByRole('image', { name: 'QR code for your old phone' })).toBeTruthy();
+  expect(screen.getByLabelText('Try again')).toBeTruthy();
+
+  // Tapping Try again runs an immediate in-place completeReceivingTransfer check without calling startReceivingTransfer again.
+  await tap('Try again');
+  expect(Messenger.startReceivingTransfer).toHaveBeenCalledTimes(1);
+  expect(Messenger.completeReceivingTransfer).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole('image', { name: 'QR code for your old phone' })).toBeTruthy();
+  expect(screen.queryByLabelText('Try again')).toBeNull();
+  expect(screen.getByText(/Waiting for your old phone/)).toBeTruthy();
+
+  // Another poll fails -> Try again reappears; next background poll starts and stays in-flight.
+  await poll();
+  expect(screen.getByLabelText('Try again')).toBeTruthy();
+  await act(async () => { jest.advanceTimersByTime(3000); });
+  expect(Messenger.completeReceivingTransfer).toHaveBeenCalledTimes(4);
+
+  // Tapping Try again while poll #4 is already in flight joins it instead of tearing down QR or dropping onDone(account).
+  act(() => { fireEvent.press(screen.getByLabelText('Try again')); });
+  expect(Messenger.startReceivingTransfer).toHaveBeenCalledTimes(1);
+  expect(Messenger.completeReceivingTransfer).toHaveBeenCalledTimes(4);
+  expect(screen.getByRole('image', { name: 'QR code for your old phone' })).toBeTruthy();
+
+  await act(async () => { finishInFlight(account); });
+  expect(onDone).toHaveBeenCalledTimes(1);
+  expect(onDone).toHaveBeenCalledWith(account);
+  expect(screen.queryByText(/already has an account/i)).toBeNull();
+});
+
+test('cancel racing with in-flight completion never invokes both onDone and onBack (completion wins first)', async () => {
+  let finishPoll!: (value: typeof account | null) => void;
+  let finishCancel!: () => void;
+  jest.mocked(Messenger.completeReceivingTransfer).mockReturnValueOnce(
+    new Promise((resolve) => { finishPoll = resolve; }),
+  );
+  jest.mocked(Messenger.cancelReceivingTransfer).mockReturnValueOnce(
+    new Promise<void>((resolve) => { finishCancel = resolve; }),
+  );
+
+  await receive();
+  // Start poll #1 (in-flight), then user taps Cancel.
+  await act(async () => { jest.advanceTimersByTime(3000); });
+  await tap('Cancel');
+
+  // Completion settles first with account -> onDone runs; subsequent cancel settlement must NOT call onBack.
+  await act(async () => { finishPoll(account); });
+  await act(async () => { finishCancel(); });
+  expect(onDone).toHaveBeenCalledTimes(1);
+  expect(onDone).toHaveBeenCalledWith(account);
+  expect(onBack).not.toHaveBeenCalled();
+});
+
+test('cancel racing with in-flight completion never invokes both onDone and onBack (cancel wins first)', async () => {
+  let finishPoll!: (value: typeof account | null) => void;
+  let finishCancel!: () => void;
+  jest.mocked(Messenger.completeReceivingTransfer).mockReturnValueOnce(
+    new Promise((resolve) => { finishPoll = resolve; }),
+  );
+  jest.mocked(Messenger.cancelReceivingTransfer).mockReturnValueOnce(
+    new Promise<void>((resolve) => { finishCancel = resolve; }),
+  );
+
+  await receive();
+  await act(async () => { jest.advanceTimersByTime(3000); });
+  await tap('Cancel');
+
+  // Cancel settles first -> onBack runs; subsequent poll settlement must NOT call onDone.
+  await act(async () => { finishCancel(); });
+  await act(async () => { finishPoll(account); });
+  expect(onBack).toHaveBeenCalledTimes(1);
+  expect(onDone).not.toHaveBeenCalled();
+});
+
+test('cancel pressed after onDone does not run cancelReceivingTransfer or onBack', async () => {
+  jest.mocked(Messenger.completeReceivingTransfer).mockResolvedValueOnce(account);
+  await receive();
+  await poll();
+  expect(onDone).toHaveBeenCalledTimes(1);
+
+  await tap('Cancel');
+  expect(Messenger.cancelReceivingTransfer).not.toHaveBeenCalled();
+  expect(onBack).not.toHaveBeenCalled();
+});
+
+test('Android hardwareBackPress routes through cancel, blocks while pending, and cleans up on unmount', async () => {
+  const remove = jest.fn();
+  const backSpy = jest.spyOn(BackHandler, 'addEventListener').mockReturnValue({ remove });
+  let finishFirstCancel!: () => void;
+  let rejectFirstCancel!: (err: Error) => void;
+  let finishRetryCancel!: () => void;
+  jest.mocked(Messenger.cancelReceivingTransfer)
+    .mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+      finishFirstCancel = resolve;
+      rejectFirstCancel = reject;
+    }))
+    .mockReturnValueOnce(new Promise<void>((resolve) => { finishRetryCancel = resolve; }));
+
+  const view = await receive();
+  expect(backSpy).toHaveBeenCalledWith('hardwareBackPress', expect.any(Function));
+  const hardwareBack = backSpy.mock.calls[backSpy.mock.calls.length - 1]![1];
+
+  // First hardware Back initiates cancelReceivingTransfer and consumes the event (returns true).
+  let handled = false;
+  act(() => { handled = Boolean(hardwareBack()); });
+  expect(handled).toBe(true);
+  expect(Messenger.cancelReceivingTransfer).toHaveBeenCalledTimes(1);
+  expect(onBack).not.toHaveBeenCalled();
+
+  // Pressing hardware Back again while cancelState === 'pending' is blocked (returns true, no duplicate call).
+  act(() => { handled = Boolean(hardwareBack()); });
+  expect(handled).toBe(true);
+  expect(Messenger.cancelReceivingTransfer).toHaveBeenCalledTimes(1);
+  expect(onBack).not.toHaveBeenCalled();
+
+  // If cancel fails, hardware Back retries cancelReceivingTransfer rather than leaking pendingTransfer.
+  await act(async () => { rejectFirstCancel(new Error('disk busy')); });
+  expect(screen.getByText(/Could not cancel/)).toBeTruthy();
+  expect(onBack).not.toHaveBeenCalled();
+
+  act(() => { handled = Boolean(hardwareBack()); });
+  expect(handled).toBe(true);
+  expect(Messenger.cancelReceivingTransfer).toHaveBeenCalledTimes(2);
+  expect(onBack).not.toHaveBeenCalled();
+
+  await act(async () => { finishRetryCancel(); });
+  expect(onBack).toHaveBeenCalledTimes(1);
+  void finishFirstCancel;
+
+  await view.unmountAsync();
+  expect(remove).toHaveBeenCalled();
 });
