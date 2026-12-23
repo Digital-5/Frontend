@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, KeyboardAvoidingView, Linking, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { palettes, type ThemePreference } from '../theme/lucidColors';
@@ -10,6 +10,7 @@ import { DEFAULT_API_URL, getApiUrl, setApiUrl } from '../service/config';
 import { errorText } from '../service/errorDetails';
 import { clearCrashReport, loadCrashReport } from '../service/crashLog';
 import ActionButton, { ActionRow } from '../components/ActionButton';
+import BlockedContacts, { type BlockedContactsActions } from '../components/BlockedContacts';
 import ErrorDetails from '../components/ErrorDetails';
 import Icon from '../components/Icon';
 import InboxProtection, { type InboxActions } from '../components/InboxProtection';
@@ -22,6 +23,7 @@ import type { ScreenSecuritySetting } from './useScreenSecurity';
 type Props = {
   account: Account | null;
   inboxActions: InboxActions;
+  blockedActions?: BlockedContactsActions;
   lastError: string;
   onClearError: () => void;
   onError: (operation: string, error: unknown) => void;
@@ -295,7 +297,7 @@ function VerboseDeliveryCard({
 }
 
 export default function SettingsView({
-  account, inboxActions, lastError, onClearError, onError, themePreference, onChangeTheme, onBack,
+  account, inboxActions, blockedActions, lastError, onClearError, onError, themePreference, onChangeTheme, onBack,
   screenSecurity, notifications, invitationActions, onActivateAccount, isRestricted, onServerChange,
   verboseDeliveryLabels = false, onChangeVerboseDeliveryLabels,
 }: Props) {
@@ -328,9 +330,17 @@ export default function SettingsView({
   const [clearingCrash, setClearingCrash] = useState(false);
   const clearingCrashRef = useRef(false);
   const [crashClearError, setCrashClearError] = useState('');
+  const [blockedRefreshSignal, setBlockedRefreshSignal] = useState(0);
   const { appVersion, appBuildNumber, appId } = getAppStats();
   const hasServerAccess = !!account && !isRestricted;
   const invitations = hasServerAccess && !onActivateAccount ? invitationActions : undefined;
+  const syncedInboxActions = useMemo<InboxActions>(() => ({
+    ...inboxActions,
+    onBlock: async (id: string) => {
+      await inboxActions.onBlock(id);
+      setBlockedRefreshSignal((n) => n + 1);
+    },
+  }), [inboxActions]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -476,8 +486,20 @@ export default function SettingsView({
           <>
             <SectionHeading>Inbox protection</SectionHeading>
             <View style={styles.card}>
-              <InboxProtection key={`${baseUrl}:${account.userId}`} actions={inboxActions} />
+              <InboxProtection key={`${baseUrl}:${account.userId}`} actions={syncedInboxActions} />
             </View>
+            {blockedActions && (
+              <>
+                <SectionHeading>Blocked contacts</SectionHeading>
+                <View style={styles.card}>
+                  <BlockedContacts
+                    key={`${baseUrl}:${account.userId}`}
+                    actions={blockedActions}
+                    refreshSignal={blockedRefreshSignal}
+                  />
+                </View>
+              </>
+            )}
           </>
         )}
 

@@ -40,6 +40,7 @@ export type IconName =
   | 'chevron-right'
   | 'download'
   | 'search'
+  | 'block'
   
   // Common
   | 'heart'
@@ -105,6 +106,7 @@ const iconMap: Record<IconName, IconConfig> = {
   'chevron-right': { library: 'Ionicons', name: 'chevron-forward' },
   'download': { library: 'Ionicons', name: 'download-outline' },
   'search': { library: 'Ionicons', name: 'search' },
+  'block': { library: 'Ionicons', name: 'ban-outline' },
   
   // Common
   'heart': { library: 'Ionicons', name: 'heart' },

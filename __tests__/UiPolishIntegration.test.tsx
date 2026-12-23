@@ -83,6 +83,8 @@ jest.mock('../src/service/Messenger', () => ({
   acceptDeliveryRequest: jest.fn(),
   declineDeliveryRequest: jest.fn(),
   blockDeliveryRequest: jest.fn(),
+  getBlockedContacts: jest.fn(),
+  unblockContact: jest.fn(),
   getDeliveryGrant: jest.fn(),
   setDeliveryGrant: jest.fn(),
   startReceivingTransfer: jest.fn(),
@@ -145,6 +147,8 @@ beforeEach(() => {
   jest.mocked(Messenger.loadInvitation).mockResolvedValue(null);
   jest.mocked(Messenger.getInboxProtection).mockResolvedValue(false);
   jest.mocked(Messenger.getDeliveryRequests).mockResolvedValue([]);
+  jest.mocked(Messenger.getBlockedContacts).mockResolvedValue([]);
+  jest.mocked(Messenger.unblockContact).mockResolvedValue(undefined);
   jest.mocked(Messenger.getDeliveryGrant).mockResolvedValue(false);
   jest.mocked(Messenger.compareIdentity).mockResolvedValue({
     peer: 'peer',

@@ -242,6 +242,7 @@ export const setDeliveryGrant = (token: string, senderId: string, allowed: boole
 const settingsPath = '/delivery-grants/settings';
 const requestPath = (id: string) => `/delivery-requests/${encodeURIComponent(id)}`;
 export type DeliveryRequest = { senderId: string; username: string; requestId: string };
+export type BlockedContact = { senderId: string; username: string };
 
 export async function getInboxProtection(token: string): Promise<boolean> {
   const value = await request<{ protectedInbox?: unknown }>('GET', settingsPath, token);
@@ -272,6 +273,16 @@ export const declineDeliveryRequest = (token: string, senderId: string) =>
   request<void>('DELETE', requestPath(senderId), token, undefined, 204);
 export const blockDeliveryRequest = (token: string, senderId: string) =>
   request<void>('PUT', `${requestPath(senderId)}/block`, token, undefined, 204);
+
+export async function getBlockedContacts(token: string): Promise<BlockedContact[]> {
+  const rows = await request<unknown>('GET', '/delivery-requests/blocked', token);
+  if (!Array.isArray(rows) || !rows.every(row => typeof row?.senderId === 'string' && uuid.test(row.senderId)
+    && typeof row.username === 'string' && row.username.trim().length > 0)) throw new Error('Invalid blocked contacts.');
+  return rows.map(({ senderId, username }) => ({ senderId, username }));
+}
+
+export const unblockContact = (token: string, senderId: string) =>
+  request<void>('DELETE', `${requestPath(senderId)}/block`, token, undefined, 204);
 
 export const unsupportedDeliveryControls = (e: unknown) =>
   e instanceof ApiError && [404, 405, 501].includes(e.status);

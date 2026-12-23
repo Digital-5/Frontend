@@ -28,6 +28,7 @@ jest.mock('../src/service/Messenger', () => ({
   pollMessages: async () => 0, replenishPreKeys: async () => {},
   getInboxProtection: jest.fn(), enableInboxProtection: jest.fn(), getDeliveryRequests: jest.fn(), requestDelivery: jest.fn(),
   acceptDeliveryRequest: jest.fn(), declineDeliveryRequest: jest.fn(), blockDeliveryRequest: jest.fn(),
+  getBlockedContacts: jest.fn(), unblockContact: jest.fn(),
   startChat: jest.fn(), getDeliveryGrant: jest.fn(), setDeliveryGrant: jest.fn(),
 }));
 const tap = (node: ReturnType<typeof screen.getByText>) => act(async () => { fireEvent.press(node); });
@@ -50,6 +51,8 @@ beforeEach(() => {
   jest.mocked(Messenger.loadInvitation).mockResolvedValue(null);
   jest.mocked(Messenger.getInboxProtection).mockResolvedValue(true);
   jest.mocked(Messenger.getDeliveryRequests).mockResolvedValue([]);
+  jest.mocked(Messenger.getBlockedContacts).mockResolvedValue([]);
+  jest.mocked(Messenger.unblockContact).mockResolvedValue(undefined);
   read.mockResolvedValue(false); save.mockResolvedValue(undefined);
 });
 afterEach(() => { jest.restoreAllMocks(); });
@@ -64,14 +67,17 @@ test('offline chat list keeps settings and local profiles accessible without che
   await tap(screen.getByLabelText('Settings'));
   expect(Messenger.loadInvitation).not.toHaveBeenCalled();
   expect(Messenger.getInboxProtection).not.toHaveBeenCalled();
+  expect(Messenger.getBlockedContacts).not.toHaveBeenCalled();
   await tap(screen.getByLabelText('Back'));
   await tap(screen.getByText('alice'));
   await tap(screen.getByLabelText('View profile for alice'));
   expect(read).not.toHaveBeenCalled();
+  expect(Messenger.getBlockedContacts).not.toHaveBeenCalled();
   await tap(screen.getByText('Close'));
   await tap(screen.getByText('Offline · Retry'));
   await tap(screen.getByLabelText('View profile for alice'));
   expect(read).toHaveBeenCalledWith('alice-id');
+  expect(Messenger.getBlockedContacts).toHaveBeenCalled();
 });
 
 test('new contact entry waits for protection, then the chat and profile remain protected through a background edit', async () => {
@@ -325,6 +331,117 @@ test('without opt-in, a missing explicit grant is not described as a closed inbo
   render(<AppShell />); await openProfile('alice');
   expect(screen.getByText(/inbox protection is off\. stopping messages here/i)).toBeTruthy();
   expect(screen.queryByText('Cannot message you')).toBeNull();
+});
+
+test('blocking from Contact Info flips to Unblock, shows subtle in-chat banner, and unblocking from banner or Settings never auto-grants delivery', async () => {
+  const blocked: { senderId: string; username: string }[] = [];
+  jest.mocked(Messenger.getBlockedContacts).mockImplementation(async () => [...blocked]);
+  jest.mocked(Messenger.blockDeliveryRequest).mockImplementation(async (id: string) => {
+    blocked.push({ senderId: id, username: 'alice' });
+  });
+  jest.mocked(Messenger.unblockContact).mockImplementation(async (id: string) => {
+    const idx = blocked.findIndex((entry) => entry.senderId === id);
+    if (idx >= 0) blocked.splice(idx, 1);
+  });
+
+  render(<AppShell />);
+  await openProfile('alice');
+  expect(screen.getByText('Allow messages from alice')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Block alice' })).toBeTruthy();
+
+  await tap(screen.getByRole('button', { name: 'Block alice' }));
+  expect(screen.getByRole('header', { name: 'Block alice?' })).toBeTruthy();
+  expect(screen.getByText(/future contact requests/i)).toBeTruthy();
+  expect(screen.getByText(/stays on this device/i)).toBeTruthy();
+  expect(screen.getByText(/Settings → Blocked contacts/i)).toBeTruthy();
+  expect(Messenger.blockDeliveryRequest).not.toHaveBeenCalled();
+
+  await tap(screen.getByRole('button', { name: 'Block' }));
+  expect(Messenger.blockDeliveryRequest).toHaveBeenCalledWith('alice-id');
+  expect(screen.getByText('Blocked — unblock to manage messaging permissions.')).toBeTruthy();
+  expect(screen.queryByText('Allow messages from alice')).toBeNull();
+  expect(screen.queryByText('Stop allowing messages')).toBeNull();
+  expect(screen.queryByText('Request to message')).toBeNull();
+  expect(screen.queryByText('Can message you')).toBeNull();
+  expect(screen.queryByText('Cannot message you')).toBeNull();
+  expect(screen.queryByText('Blocked')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Unblock alice' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Block alice' })).toBeNull();
+
+  // Closing Contact Info reveals the subtle in-chat blocked banner.
+  await tap(screen.getByText('Close'));
+  expect(screen.getByTestId('chat-blocked-banner')).toBeTruthy();
+  expect(screen.getByText(/You blocked alice/i)).toBeTruthy();
+
+  // Unblocking from the in-chat banner requires confirmation and does not auto-grant delivery.
+  await tap(screen.getByTestId('chat-blocked-banner-unblock'));
+  expect(screen.getByRole('header', { name: 'Unblock alice?' })).toBeTruthy();
+  expect(screen.getByText(/still needs your permission to message a protected inbox/i)).toBeTruthy();
+  await tap(screen.getByRole('button', { name: 'Unblock' }));
+  expect(Messenger.unblockContact).toHaveBeenCalledWith('alice-id');
+  expect(save).not.toHaveBeenCalled();
+  expect(screen.queryByTestId('chat-blocked-banner')).toBeNull();
+
+  // Block again and unblock from Settings -> Blocked contacts.
+  await tap(screen.getByLabelText('View profile for alice'));
+  expect(screen.queryByText('Blocked — unblock to manage messaging permissions.')).toBeNull();
+  expect(screen.getByText('Allow messages from alice')).toBeTruthy();
+  await tap(screen.getByRole('button', { name: 'Block alice' }));
+  await tap(screen.getByRole('button', { name: 'Block' }));
+  await tap(screen.getByText('Close'));
+  await tap(screen.getByLabelText('Back to chats'));
+  await tap(screen.getByLabelText('Settings'));
+  expect(await screen.findByText('@alice')).toBeTruthy();
+  await tap(screen.getByRole('button', { name: 'Unblock @alice' }));
+  expect(screen.getByRole('header', { name: 'Unblock @alice?' })).toBeTruthy();
+  await tap(screen.getByRole('button', { name: 'Unblock' }));
+  expect(Messenger.unblockContact).toHaveBeenLastCalledWith('alice-id');
+  expect(save).not.toHaveBeenCalled();
+  expect(screen.queryByText('@alice')).toBeNull();
+  expect(screen.getByText('No blocked contacts')).toBeTruthy();
+});
+
+test('opening Contact Info for an already blocked contact hides delivery permission controls until unblocked', async () => {
+  const blocked: { senderId: string; username: string }[] = [{ senderId: 'alice-id', username: 'alice' }];
+  jest.mocked(Messenger.getBlockedContacts).mockImplementation(async () => [...blocked]);
+  jest.mocked(Messenger.unblockContact).mockImplementation(async (id: string) => {
+    const idx = blocked.findIndex((entry) => entry.senderId === id);
+    if (idx >= 0) blocked.splice(idx, 1);
+  });
+
+  render(<AppShell />);
+  await openProfile('alice');
+  expect(screen.getByText('Blocked — unblock to manage messaging permissions.')).toBeTruthy();
+  expect(screen.queryByText('Allow messages from alice')).toBeNull();
+  expect(screen.queryByText('Stop allowing messages')).toBeNull();
+  expect(screen.queryByText('Request to message')).toBeNull();
+  expect(screen.queryByText('Can message you')).toBeNull();
+  expect(screen.queryByText('Cannot message you')).toBeNull();
+  expect(screen.queryByText('Blocked')).toBeNull();
+  expect(read).not.toHaveBeenCalled();
+
+  await tap(screen.getByRole('button', { name: 'Unblock alice' }));
+  await tap(screen.getByRole('button', { name: 'Unblock' }));
+  expect(Messenger.unblockContact).toHaveBeenCalledWith('alice-id');
+  expect(save).not.toHaveBeenCalled();
+  expect(screen.queryByText('Blocked — unblock to manage messaging permissions.')).toBeNull();
+  expect(screen.getByText('Allow messages from alice')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Block alice' })).toBeTruthy();
+  expect(read).toHaveBeenCalledWith('alice-id');
+});
+
+test.each([404, 405, 501])('older relays returning HTTP %i degrade blocking controls gracefully in ChatView and SettingsView', async (status) => {
+  jest.mocked(Messenger.getBlockedContacts).mockRejectedValue(new ApiError(status, 'Unsupported'));
+  render(<AppShell />);
+  await openProfile('alice');
+  expect(screen.getByText('Blocking is not available on this relay.')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Block alice' })).toBeNull();
+  expect(screen.queryByTestId('chat-blocked-banner')).toBeNull();
+
+  await tap(screen.getByText('Close'));
+  await tap(screen.getByLabelText('Back to chats'));
+  await tap(screen.getByLabelText('Settings'));
+  expect(await screen.findByText('Blocked contacts are not available on this relay.')).toBeTruthy();
 });
 
 const flatStyle = (s: unknown): Record<string, unknown> =>

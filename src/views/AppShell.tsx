@@ -41,6 +41,11 @@ const invitationActions = {
   onCancel: Messenger.cancelInvitation,
 };
 
+const blockedActions = {
+  onReadBlocked: Messenger.getBlockedContacts,
+  onUnblock: Messenger.unblockContact,
+};
+
 // How long the chat list highlights a changed identity.
 const MOVED_CHIP_MS = 3 * 24 * 60 * 60 * 1000;
 const REQUESTS_INITIAL_DELAY_MS = 150;
@@ -391,6 +396,15 @@ function AppContent({
       onBlock: (senderId) => resolveDecision(() => Messenger.blockDeliveryRequest(senderId)),
     };
   }, [readInboxRequests]);
+  const blockContact = useCallback(async (senderId: string) => {
+    requestsOpRef.current = null;
+    requestsInFlightRef.current = null;
+    requestsCacheRef.current = null;
+    await Messenger.blockDeliveryRequest(senderId);
+    requestsOpRef.current = null;
+    requestsInFlightRef.current = null;
+    requestsCacheRef.current = null;
+  }, []);
   const chatSession = useRef(0);
   const addChatSession = useRef(0);
   const isAddingChatRef = useRef(false);
@@ -726,6 +740,7 @@ function AppContent({
       <SettingsView
         screenSecurity={security.setting}
         inboxActions={inboxActions}
+        blockedActions={blockedActions}
         account={account}
         isRestricted={!accountUserId}
         invitationActions={access?.canInvite ? invitationActions : undefined}
@@ -941,6 +956,9 @@ function AppContent({
           onRequestDelivery={Messenger.requestDelivery}
           onReadGrant={Messenger.getDeliveryGrant}
           onSetGrant={Messenger.setDeliveryGrant}
+          onReadBlocked={Messenger.getBlockedContacts}
+          onBlockContact={blockContact}
+          onUnblockContact={Messenger.unblockContact}
           onLoadPhoto={Messenger.getPhotoData}
           onRetry={async (peer, id) => {
             requireRelayAccess();
