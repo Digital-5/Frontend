@@ -23,9 +23,11 @@ import Svg, { Path } from 'react-native-svg';
 import { palettes } from '../theme/lucidColors';
 import { useReducedMotion } from '../theme/reducedMotion';
 import { themedStyles, useTheme } from '../theme/useTheme';
-import LucidFonts from '../theme/lucidFonts';
+import LucidFonts, { LucidTypeScale } from '../theme/lucidFonts';
 import { ChatHeader, Icon, IdentityChangedNotice, SafetyNumber } from '../components';
+import ActionButton, { ActionRow } from '../components/ActionButton';
 import { IdentityReview, type IdentityReviewProps } from '../components/IdentityReview';
+import { type BlockedContact, unsupportedDeliveryControls } from '../service/api';
 import { DELIVERY_DENIED_HINT, DeliveryDeniedError } from '../service/DeliveryDenied';
 import { DeliveryGrantControl, type DeliveryGrantProps } from '../components/DeliveryGrantControl';
 import { PhotoAction } from '../components/PhotoAction';
@@ -86,11 +88,16 @@ type ChatViewProps = DeliveryGrantProps & {
   onRetry: (_peer: string, _id: string) => Promise<unknown>;
   onDeleteMessage?: (_peer: string, _id: string) => Promise<void>;
   onRename: (_name: string) => Promise<void>;
+  onReadBlocked?: () => Promise<BlockedContact[]>;
+  onBlockContact?: (_senderId: string) => Promise<void>;
+  onUnblockContact?: (_senderId: string) => Promise<void>;
   /** The contact's safety number as last seen in this chat. */
   safetyNumber?: string;
   /** Developer diagnostics flag to show verbose delivery captions in bubbles. */
   verboseDeliveryLabels?: boolean;
 };
+
+type BlockState = 'idle' | 'loading' | 'blocked' | 'notBlocked' | 'unsupported' | 'unknown';
 
 export default function ChatView({
   chatPartnerName = 'Chat',
@@ -114,6 +121,9 @@ export default function ChatView({
   onRetry,
   onDeleteMessage,
   onRename,
+  onReadBlocked,
+  onBlockContact,
+  onUnblockContact,
   safetyNumber,
   verboseDeliveryLabels = false,
 }: ChatViewProps) {
@@ -144,7 +154,24 @@ export default function ChatView({
   const minBarHeight = keyboardVisible ? INPUT_BAR_CONTENT_HEIGHT : INPUT_BAR_HEIGHT;
   const topClearance = resolvedHeaderHeight + reviewHeight + 12;
   const bottomClearance = (measuredBarHeight > 0 ? measuredBarHeight : minBarHeight) + 12;
-  const [activeModal, setActiveModal] = useState<'profile' | 'rename' | null>(null);
+  const [activeModal, setActiveModal] = useState<'profile' | 'rename' | 'confirmBlock' | 'confirmUnblock' | null>(null);
+  const confirmOriginRef = useRef<'profile' | 'banner'>('profile');
+  const hasBlockControls = Boolean(onReadBlocked && onBlockContact && onUnblockContact);
+  const isOffline = Boolean(connectionNotice);
+  const [blockState, setBlockState] = useState<BlockState>('idle');
+  const [blockMutating, setBlockMutating] = useState(false);
+  const blockMutatingRef = useRef(false);
+  const [blockError, setBlockError] = useState('');
+  const [grantRefreshKey, setGrantRefreshKey] = useState(0);
+  const blockOpRef = useRef<symbol | null>(null);
+  const peerRef = useRef(peer);
+  peerRef.current = peer;
+  const onReadBlockedRef = useRef(onReadBlocked);
+  const onBlockContactRef = useRef(onBlockContact);
+  const onUnblockContactRef = useRef(onUnblockContact);
+  onReadBlockedRef.current = onReadBlocked;
+  onBlockContactRef.current = onBlockContact;
+  onUnblockContactRef.current = onUnblockContact;
   const [identityModalOpen, setIdentityModalOpen] = useState(false);
   const pendingIdentityOpenRef = useRef(false);
   const [actionMessage, setActionMessage] = useState<ChatMessage | null>(null);
@@ -340,11 +367,93 @@ export default function ChatView({
     }
   };
 
-  const closeProfile = () => {
-    if (!savingRef.current) {
-      if (activeModal !== 'rename') pendingIdentityOpenRef.current = false;
-      setActiveModal(activeModal === 'rename' ? 'profile' : null);
+  const loadBlockState = useCallback(async () => {
+    const readBlocked = onReadBlockedRef.current;
+    if (!readBlocked || isOffline || blockOpRef.current !== null || blockMutatingRef.current) return;
+    const op = Symbol();
+    blockOpRef.current = op;
+    setBlockState('loading');
+    try {
+      const blocked = await readBlocked();
+      if (blockOpRef.current !== op || !mountedRef.current) return;
+      setBlockState(Array.isArray(blocked) && blocked.some((entry) => entry.senderId === peer) ? 'blocked' : 'notBlocked');
+    } catch (e) {
+      if (blockOpRef.current !== op || !mountedRef.current) return;
+      setBlockState(unsupportedDeliveryControls(e) ? 'unsupported' : 'unknown');
+    } finally {
+      if (blockOpRef.current === op) blockOpRef.current = null;
     }
+  }, [peer, isOffline]);
+
+  useEffect(() => {
+    blockOpRef.current = null;
+    blockMutatingRef.current = false;
+    setBlockMutating(false);
+    setBlockError('');
+    setBlockState('idle');
+    setActiveModal((current) => (current === 'confirmBlock' || current === 'confirmUnblock' ? null : current));
+    if (hasBlockControls && !isOffline) {
+      void loadBlockState();
+    }
+    return () => {
+      blockOpRef.current = null;
+    };
+  }, [peer, hasBlockControls, isOffline, loadBlockState]);
+
+  const openBlockConfirm = (modal: 'confirmBlock' | 'confirmUnblock', origin: 'profile' | 'banner') => {
+    if (savingRef.current || blockMutatingRef.current) return;
+    confirmOriginRef.current = origin;
+    setBlockError('');
+    setActiveModal(modal);
+  };
+
+  const runBlockMutation = async (action: 'block' | 'unblock') => {
+    if (blockMutatingRef.current) return;
+    const mutate = action === 'block' ? onBlockContactRef.current : onUnblockContactRef.current;
+    if (!mutate) return;
+    // Cancel any in-flight read so a late read cannot overwrite this mutation's result.
+    blockOpRef.current = null;
+    blockMutatingRef.current = true;
+    setBlockMutating(true);
+    setBlockError('');
+    const opPeer = peer;
+    try {
+      await mutate(opPeer);
+      if (!mountedRef.current || opPeer !== peerRef.current) return;
+      setBlockState(action === 'block' ? 'blocked' : 'notBlocked');
+      setGrantRefreshKey((k) => k + 1);
+      setActiveModal(confirmOriginRef.current === 'profile' ? 'profile' : null);
+    } catch (e) {
+      if (!mountedRef.current || opPeer !== peerRef.current) return;
+      if (unsupportedDeliveryControls(e)) {
+        setBlockState('unsupported');
+        setActiveModal(confirmOriginRef.current === 'profile' ? 'profile' : null);
+      } else if (confirmOriginRef.current === 'banner') {
+        setBlockState('unknown');
+        setBlockError(`Could not confirm unblocking ${chatPartnerName}. Try again or check Settings → Blocked contacts.`);
+      } else {
+        setBlockState('unknown');
+        setActiveModal('profile');
+      }
+    } finally {
+      blockMutatingRef.current = false;
+      if (mountedRef.current) setBlockMutating(false);
+    }
+  };
+
+  const closeProfile = () => {
+    if (savingRef.current || blockMutatingRef.current) return;
+    if (activeModal === 'rename') {
+      setActiveModal('profile');
+      return;
+    }
+    if (activeModal === 'confirmBlock' || activeModal === 'confirmUnblock') {
+      setBlockError('');
+      setActiveModal(confirmOriginRef.current === 'profile' ? 'profile' : null);
+      return;
+    }
+    pendingIdentityOpenRef.current = false;
+    setActiveModal(null);
   };
 
   // The durable chat row, not transient input state, owns a held draft. Keep it visible
@@ -896,6 +1005,35 @@ export default function ChatView({
             open={identityModalOpen}
             onOpenChange={setIdentityModalOpen}
           />
+          {blockState === 'blocked' && (
+            <View
+              testID="chat-blocked-banner"
+              accessibilityElementsHidden={activeModal !== null}
+              importantForAccessibility={activeModal !== null ? 'no-hide-descendants' : 'auto'}
+              aria-hidden={activeModal !== null}
+              style={styles.blockedBanner}
+            >
+              <View style={styles.blockedBannerTextRow}>
+                <Ionicons name="ban-outline" size={16} color={LucidColors.onSurfaceVariant} {...DECORATIVE_ICON_PROPS} />
+                <Text accessibilityLiveRegion="polite" style={styles.blockedBannerText}>
+                  You blocked {chatPartnerName}. They can’t message you.
+                </Text>
+              </View>
+              {!isOffline && onUnblockContact && (
+                <TouchableOpacity
+                  testID="chat-blocked-banner-unblock"
+                  accessible
+                  accessibilityRole="button"
+                  accessibilityLabel={`Unblock ${chatPartnerName}`}
+                  activeOpacity={0.85}
+                  onPress={() => openBlockConfirm('confirmUnblock', 'banner')}
+                  style={styles.blockedBannerButton}
+                >
+                  <Text style={styles.blockedBannerAction}>Unblock</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          )}
         </ScrollView>
       </View>
       <ChatHeader
@@ -905,7 +1043,11 @@ export default function ChatView({
         onBack={onBack}
         onOpenProfile={() => {
           pendingIdentityOpenRef.current = false;
+          setBlockError('');
           setActiveModal('profile');
+          if (hasBlockControls && !isOffline && (blockState === 'idle' || blockState === 'unknown')) {
+            void loadBlockState();
+          }
         }}
         identityStatus={trust.isRequired || trust.hasHeld ? 'required' : trust.isVerified ? 'verified' : 'unverified'}
         onPressIdentity={() => setIdentityModalOpen(true)}
@@ -935,110 +1077,189 @@ export default function ChatView({
             ]}
             keyboardShouldPersistTaps="handled"
           >
-            <View style={styles.profileCard} accessibilityViewIsModal onAccessibilityEscape={closeProfile}>
-              <Image source={avatar} style={styles.profileAvatar} accessible={false} />
-              {activeModal === 'rename' ? (
-                <>
-                  <Text accessibilityRole="header" style={[styles.emptyText, styles.profileName]}>Edit display name</Text>
-                  <Text style={styles.emptySubtext}>Only you will see this name.</Text>
-                  <TextInput
-                    keyboardAppearance={mode}
-                    accessibilityLabel="Contact name"
-                    autoFocus
-                    editable={!saving}
-                    maxLength={60}
-                    value={alias}
-                    onChangeText={(next) => {
-                      setAlias(next);
-                      if (renameError) setRenameError('');
-                    }}
-                    onSubmitEditing={() => void saveName()}
-                    style={styles.renameInput}
-                  />
-                  {!!renameError && <Text accessibilityRole="alert" style={styles.renameError}>{renameError}</Text>}
-                </>
-              ) : (
-                <View style={styles.profileNameRow}>
-                  <Text accessibilityRole="header" style={[styles.emptyText, styles.profileName]}>{chatPartnerName}</Text>
-                  <TouchableOpacity
-                    accessibilityLabel="Edit display name"
-                    accessibilityRole="button"
-                    onPress={() => {
-                      setAlias(chatPartnerName);
-                      setRenameError('');
-                      setActiveModal('rename');
-                    }}
-                    style={styles.editName}
-                  >
-                    <Ionicons name="pencil-outline" size={22} color={LucidColors.onSurfaceVariant} {...DECORATIVE_ICON_PROPS} />
-                  </TouchableOpacity>
-                </View>
-              )}
-              {activeModal === 'profile' && (connectionNotice ?? (
-                <DeliveryGrantControl key={peer} peer={peer} onReadGrant={onReadGrant} onSetGrant={onSetGrant}
-                  onReadProtection={onReadProtection} onRequestDelivery={onRequestDelivery} />
-              ))}
-              {!!username && <Text style={styles.emptySubtext}>@{username}</Text>}
-              {activeModal === 'profile' && (
-                <View style={styles.safetyBlock}>
-                  <Text style={styles.safetyLabel}>Safety number</Text>
-                  {trust.isRequired && !safetyNumber ? (
-                    <Text style={styles.safetyHint}>The current safety number is unavailable. Use Compare security codes to check again.</Text>
-                  ) : <SafetyNumber value={safetyNumber} label={`${chatPartnerName}’s safety number`} />}
-                  {!!safetyNumber && <Text style={styles.safetyHint}>
-                    Compare both safety numbers with {chatPartnerName} to verify this chat.
-                  </Text>}
-                  <TouchableOpacity
-                    accessibilityRole="button"
-                    accessibilityLabel="Compare security codes"
-                    onPress={() => {
-                      if (Platform.OS === 'ios') {
-                        pendingIdentityOpenRef.current = true;
-                        setActiveModal(null);
-                      } else {
-                        setActiveModal(null);
-                        setIdentityModalOpen(true);
-                      }
-                    }}
-                    style={[styles.profileAction, styles.safetyAction]}
-                  >
-                    <Text style={styles.modalAction}>Compare security codes</Text>
-                  </TouchableOpacity>
-                </View>
-              )}
-              {activeModal === 'rename' ? (
-                <View style={styles.renameActions}>
-                  <TouchableOpacity
-                    accessible
-                    accessibilityRole="button"
-                    accessibilityLabel="Cancel"
-                    accessibilityState={{ disabled: saving, busy: saving }}
-                    aria-busy={saving}
-                    disabled={saving}
+            {activeModal === 'confirmBlock' || activeModal === 'confirmUnblock' ? (
+              <View style={styles.confirmCard} accessibilityViewIsModal onAccessibilityEscape={closeProfile}>
+                <Text accessibilityRole="header" style={styles.confirmTitle}>
+                  {activeModal === 'confirmBlock' ? `Block ${chatPartnerName}?` : `Unblock ${chatPartnerName}?`}
+                </Text>
+                <Text style={styles.confirmBody}>
+                  {activeModal === 'confirmBlock'
+                    ? `${chatPartnerName} won’t be able to send you messages or future contact requests. Your existing chat stays on this device. They won’t be notified, and you can unblock them anytime in Settings → Blocked contacts.`
+                    : `Messages sent while blocked won’t be delivered. ${chatPartnerName} will be able to send a new delivery request, and still needs your permission to message a protected inbox.`}
+                </Text>
+                {!!blockError && (
+                  <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.confirmError}>
+                    {blockError}
+                  </Text>
+                )}
+                <ActionRow>
+                  <ActionButton
+                    variant="secondary"
+                    label="Cancel"
+                    disabled={blockMutating}
                     onPress={closeProfile}
-                    style={styles.profileAction}
-                  >
-                    <Text style={styles.emptySubtext}>Cancel</Text>
+                  />
+                  <ActionButton
+                    variant={activeModal === 'confirmBlock' ? 'danger' : 'primary'}
+                    label={activeModal === 'confirmBlock' ? 'Block' : 'Unblock'}
+                    disabled={isOffline}
+                    busy={blockMutating}
+                    onPress={() => void runBlockMutation(activeModal === 'confirmBlock' ? 'block' : 'unblock')}
+                  />
+                </ActionRow>
+              </View>
+            ) : (
+              <View style={styles.profileCard} accessibilityViewIsModal onAccessibilityEscape={closeProfile}>
+                <Image source={avatar} style={styles.profileAvatar} accessible={false} />
+                {activeModal === 'rename' ? (
+                  <>
+                    <Text accessibilityRole="header" style={[styles.emptyText, styles.profileName]}>Edit display name</Text>
+                    <Text style={styles.emptySubtext}>Only you will see this name.</Text>
+                    <TextInput
+                      keyboardAppearance={mode}
+                      accessibilityLabel="Contact name"
+                      autoFocus
+                      editable={!saving}
+                      maxLength={60}
+                      value={alias}
+                      onChangeText={(next) => {
+                        setAlias(next);
+                        if (renameError) setRenameError('');
+                      }}
+                      onSubmitEditing={() => void saveName()}
+                      style={styles.renameInput}
+                    />
+                    {!!renameError && <Text accessibilityRole="alert" style={styles.renameError}>{renameError}</Text>}
+                  </>
+                ) : (
+                  <View style={styles.profileNameRow}>
+                    <Text accessibilityRole="header" style={[styles.emptyText, styles.profileName]}>{chatPartnerName}</Text>
+                    <TouchableOpacity
+                      accessibilityLabel="Edit display name"
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setAlias(chatPartnerName);
+                        setRenameError('');
+                        setActiveModal('rename');
+                      }}
+                      style={styles.editName}
+                    >
+                      <Ionicons name="pencil-outline" size={22} color={LucidColors.onSurfaceVariant} {...DECORATIVE_ICON_PROPS} />
+                    </TouchableOpacity>
+                  </View>
+                )}
+                {activeModal === 'profile' && (connectionNotice ?? (
+                  <DeliveryGrantControl key={`${peer}:${grantRefreshKey}`} peer={peer} onReadGrant={onReadGrant} onSetGrant={onSetGrant}
+                    onReadProtection={onReadProtection} onRequestDelivery={onRequestDelivery} />
+                ))}
+                {!!username && <Text style={styles.emptySubtext}>@{username}</Text>}
+                {activeModal === 'profile' && (
+                  <View style={styles.safetyBlock}>
+                    <Text style={styles.safetyLabel}>Safety number</Text>
+                    {trust.isRequired && !safetyNumber ? (
+                      <Text style={styles.safetyHint}>The current safety number is unavailable. Use Compare security codes to check again.</Text>
+                    ) : <SafetyNumber value={safetyNumber} label={`${chatPartnerName}’s safety number`} />}
+                    {!!safetyNumber && <Text style={styles.safetyHint}>
+                      Compare both safety numbers with {chatPartnerName} to verify this chat.
+                    </Text>}
+                    <TouchableOpacity
+                      accessibilityRole="button"
+                      accessibilityLabel="Compare security codes"
+                      onPress={() => {
+                        if (Platform.OS === 'ios') {
+                          pendingIdentityOpenRef.current = true;
+                          setActiveModal(null);
+                        } else {
+                          setActiveModal(null);
+                          setIdentityModalOpen(true);
+                        }
+                      }}
+                      style={[styles.profileAction, styles.safetyAction]}
+                    >
+                      <Text style={styles.modalAction}>Compare security codes</Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
+                {activeModal === 'profile' && !connectionNotice && hasBlockControls && (
+                  <View testID="contact-danger-zone" style={styles.dangerZone}>
+                    {blockState === 'idle' || blockState === 'loading' ? (
+                      <Text accessibilityLiveRegion="polite" style={styles.dangerStatus}>
+                        Checking block status…
+                      </Text>
+                    ) : blockState === 'unsupported' ? (
+                      <Text accessibilityLiveRegion="polite" style={styles.dangerStatus}>
+                        Blocking is not available on this relay.
+                      </Text>
+                    ) : blockState === 'unknown' ? (
+                      <>
+                        <Text
+                          accessibilityRole="alert"
+                          accessibilityLiveRegion="polite"
+                          style={[styles.dangerStatus, styles.dangerError]}
+                        >
+                          Could not confirm block status.
+                        </Text>
+                        <ActionButton
+                          variant="secondary"
+                          label="Check block status again"
+                          onPress={() => void loadBlockState()}
+                        />
+                      </>
+                    ) : blockState === 'blocked' ? (
+                      <>
+                        <Text accessibilityLiveRegion="polite" style={styles.dangerBlockedNote}>
+                          Blocked
+                        </Text>
+                        <ActionButton
+                          variant="secondary"
+                          label={`Unblock ${chatPartnerName}`}
+                          onPress={() => openBlockConfirm('confirmUnblock', 'profile')}
+                        />
+                      </>
+                    ) : (
+                      <ActionButton
+                        variant="danger"
+                        icon="block"
+                        label={`Block ${chatPartnerName}`}
+                        onPress={() => openBlockConfirm('confirmBlock', 'profile')}
+                      />
+                    )}
+                  </View>
+                )}
+                {activeModal === 'rename' ? (
+                  <View style={styles.renameActions}>
+                    <TouchableOpacity
+                      accessible
+                      accessibilityRole="button"
+                      accessibilityLabel="Cancel"
+                      accessibilityState={{ disabled: saving, busy: saving }}
+                      aria-busy={saving}
+                      disabled={saving}
+                      onPress={closeProfile}
+                      style={styles.profileAction}
+                    >
+                      <Text style={styles.emptySubtext}>Cancel</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      accessible
+                      accessibilityRole="button"
+                      accessibilityLabel="Save"
+                      accessibilityState={{ disabled: saving || !alias.trim(), busy: saving }}
+                      aria-busy={saving}
+                      disabled={saving || !alias.trim()}
+                      onPress={() => void saveName()}
+                      style={styles.profileAction}
+                    >
+                      <Text style={[styles.modalAction, !alias.trim() && { opacity: 0.5 }]}>{saving ? 'Saving...' : 'Save'}</Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : (
+                  <TouchableOpacity accessibilityRole="button" onPress={closeProfile} style={styles.profileAction}>
+                    <Text style={styles.modalAction}>Close</Text>
                   </TouchableOpacity>
-                  <TouchableOpacity
-                    accessible
-                    accessibilityRole="button"
-                    accessibilityLabel="Save"
-                    accessibilityState={{ disabled: saving || !alias.trim(), busy: saving }}
-                    aria-busy={saving}
-                    disabled={saving || !alias.trim()}
-                    onPress={() => void saveName()}
-                    style={styles.profileAction}
-                  >
-                    <Text style={[styles.modalAction, !alias.trim() && { opacity: 0.5 }]}>{saving ? 'Saving...' : 'Save'}</Text>
-                  </TouchableOpacity>
-                </View>
-              ) : (
-                <TouchableOpacity accessibilityRole="button" onPress={closeProfile} style={styles.profileAction}>
-                  <Text style={styles.modalAction}>Close</Text>
-                </TouchableOpacity>
-              )}
-            </View>
+                )}
+              </View>
+            )}
           </ScrollView>
         </KeyboardAvoidingView>
       </PrivacyModal>
@@ -1270,6 +1491,87 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   },
   renameActions: { flexDirection: 'row', gap: 8 },
   renameError: { color: LucidColors.errorText },
+
+  blockedBanner: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    backgroundColor: LucidColors.surfaceContainerLow,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: LucidColors.outlineVariant,
+  },
+  blockedBannerTextRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexShrink: 1,
+    flexGrow: 1,
+    minWidth: 0,
+  },
+  blockedBannerText: {
+    flexShrink: 1,
+    ...LucidTypeScale.bodyMd,
+    color: LucidColors.onSurfaceVariant,
+  },
+  blockedBannerButton: {
+    minHeight: 44,
+    paddingHorizontal: 12,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  blockedBannerAction: {
+    color: LucidColors.primary,
+    fontFamily: LucidFonts.interSemiBold,
+    fontSize: 14,
+  },
+  dangerZone: {
+    alignSelf: 'stretch',
+    marginTop: 8,
+    paddingTop: 16,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: LucidColors.outlineVariant,
+    gap: 8,
+  },
+  dangerStatus: {
+    ...LucidTypeScale.bodyMd,
+    color: LucidColors.onSurfaceVariant,
+    textAlign: 'center',
+  },
+  dangerBlockedNote: {
+    ...LucidTypeScale.bodyMdMedium,
+    color: LucidColors.onSurfaceVariant,
+    textAlign: 'center',
+  },
+  dangerError: {
+    color: LucidColors.errorText,
+  },
+  confirmCard: {
+    width: '100%',
+    maxWidth: 420,
+    alignSelf: 'center',
+    padding: 24,
+    gap: 16,
+    borderRadius: 20,
+    backgroundColor: LucidColors.surfaceContainerLow,
+  },
+  confirmTitle: {
+    fontSize: 20,
+    lineHeight: 26,
+    fontFamily: LucidFonts.manropeBold,
+    color: LucidColors.onSurface,
+  },
+  confirmBody: {
+    ...LucidTypeScale.bodyMd,
+    color: LucidColors.onSurfaceVariant,
+  },
+  confirmError: {
+    ...LucidTypeScale.bodyMd,
+    color: LucidColors.errorText,
+  },
 
   actionOverlay: {
     flex: 1,

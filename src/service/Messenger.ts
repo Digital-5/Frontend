@@ -458,10 +458,18 @@ export const blockDeliveryRequest = (senderId: string) =>
   orderGrantWrite(senderId, async () => api.blockDeliveryRequest(await authToken(), senderId));
 export const declineDeliveryRequest = (senderId: string) =>
   orderGrantWrite(senderId, async () => api.declineDeliveryRequest(await authToken(), senderId));
+export const unblockContact = (senderId: string) =>
+  orderGrantWrite(senderId, async () => api.unblockContact(await authToken(), senderId));
 export const requestDelivery = async (recipientId: string) => api.requestDelivery(await authToken(), recipientId);
 export const getDeliveryRequests = async () => {
   await Promise.allSettled([...grantWrites.values()]); // Reopening Settings during a decision must not show the old list.
   return api.getDeliveryRequests(await authToken());
+};
+export const getBlockedContacts = async () => {
+  const generation = accountGeneration;
+  await Promise.allSettled([...grantWrites.values()]); // Reopening Settings or a chat during a block/unblock must not show stale state.
+  checkAccount(generation);
+  return api.getBlockedContacts(await authToken());
 };
 
 let enablingProtection: Promise<void> | undefined;

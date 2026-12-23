@@ -49,6 +49,11 @@ const inboxActions = {
   onBlock: Messenger.blockDeliveryRequest,
 };
 
+const blockedActions = {
+  onReadBlocked: Messenger.getBlockedContacts,
+  onUnblock: Messenger.unblockContact,
+};
+
 // How long the chat list highlights a changed identity.
 const MOVED_CHIP_MS = 3 * 24 * 60 * 60 * 1000;
 
@@ -457,6 +462,7 @@ function AppContent({
       <SettingsView
         screenSecurity={security.setting}
         inboxActions={inboxActions}
+        blockedActions={blockedActions}
         account={account}
         isRestricted={!accountUserId}
         invitationActions={access?.canInvite ? invitationActions : undefined}
@@ -667,6 +673,9 @@ function AppContent({
           onRequestDelivery={Messenger.requestDelivery}
           onReadGrant={Messenger.getDeliveryGrant}
           onSetGrant={Messenger.setDeliveryGrant}
+          onReadBlocked={Messenger.getBlockedContacts}
+          onBlockContact={Messenger.blockDeliveryRequest}
+          onUnblockContact={Messenger.unblockContact}
           onLoadPhoto={Messenger.getPhotoData}
           onRetry={async (peer, id) => {
             requireRelayAccess();

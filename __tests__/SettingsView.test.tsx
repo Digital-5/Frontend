@@ -5,7 +5,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
 import * as ExpoNotifications from 'expo-notifications';
 import InboxProtection from '../src/components/InboxProtection';
-import { ApiError, checkServer, type ServerCheck } from '../src/service/api';
+import { ApiError, checkServer, type BlockedContact, type DeliveryRequest, type ServerCheck } from '../src/service/api';
 import { setApiUrl } from '../src/service/config';
 import { clearCrashReport, loadCrashReport } from '../src/service/crashLog';
 import { registerPushToken } from '../src/service/Messenger';
@@ -22,6 +22,7 @@ jest.mock('react-native', () => ({
   KeyboardAvoidingView: 'KeyboardAvoidingView',
   ScrollView: 'ScrollView',
   Pressable: 'Pressable',
+  Modal: ({ visible, children }: { visible: boolean; children: React.ReactNode }) => (visible ? children : null),
   Platform: { OS: 'android', Version: 33 },
   ToastAndroid: { show: jest.fn(), SHORT: 0 },
   TouchableOpacity: 'TouchableOpacity',
@@ -42,6 +43,8 @@ jest.mock('react-native', () => ({
       }
       return style;
     },
+    absoluteFillObject: {},
+    hairlineWidth: 1,
   },
   useColorScheme: () => 'dark',
   useWindowDimensions: () => ({ width: 320, height: 640, scale: 2, fontScale: 2 }),
@@ -140,8 +143,13 @@ describe('SettingsView account access', () => {
     const props = {
       account: { userId: 'test-account', username: 'reader' },
       inboxActions: {
-        onReadProtection: jest.fn(async () => true), onReadRequests: jest.fn(async () => []),
+        onReadProtection: jest.fn(async () => true),
+        onReadRequests: jest.fn<Promise<DeliveryRequest[]>, []>(async () => []),
         onEnableProtection: jest.fn(), onAccept: jest.fn(), onDecline: jest.fn(), onBlock: jest.fn(),
+      },
+      blockedActions: {
+        onReadBlocked: jest.fn<Promise<BlockedContact[]>, []>(async () => []),
+        onUnblock: jest.fn<Promise<void>, [string]>(async () => {}),
       },
       lastError: '', onClearError: jest.fn(), onError: jest.fn(), onBack: jest.fn(),
       themePreference: 'dark' as const, onChangeTheme: jest.fn(),
@@ -160,7 +168,7 @@ describe('SettingsView account access', () => {
       render(<SettingsView {...props} screenSecurity={{ enabled: true, busy: false, onChange: jest.fn() }} />);
       await screen.findByText('Reachable');
       const sections = ['Appearance', 'Privacy', 'Server', 'Account', 'Invitations', 'Inbox protection',
-        'Notifications', 'Developer diagnostics'];
+        'Blocked contacts', 'Notifications', 'Developer diagnostics'];
       for (const name of sections) {
         const heading = screen.getByRole('header', { name });
         if (platform === 'web') expect(heading.props['aria-level']).toBe(2);
@@ -224,7 +232,7 @@ describe('SettingsView account access', () => {
     );
     await screen.findByText('Reachable');
     expect(screen.getByText('Alerts never show the sender or message text.')).toBeTruthy();
-    expect(screen.getByText(/blocked/i)).toBeTruthy();
+    expect(screen.getByText(/notifications are blocked/i)).toBeTruthy();
     expect(screen.queryByLabelText('Enable notifications')).toBeNull();
     expect(screen.queryByLabelText('Retry registration')).toBeNull();
 
@@ -364,6 +372,41 @@ describe('SettingsView account access', () => {
     expect(inboxActions.onReadRequests).toHaveBeenCalledTimes(1);
   });
 
+  it('refreshes Blocked contacts after blocking a delivery request and confirms unblock inside Settings', async () => {
+    const { props } = invitationSettings();
+    const senderId = 'aaaaaaaa-0000-4400-8000-aaaaaaaaaaaa';
+    const request = { senderId, username: 'spammer', requestId: 'request-1' };
+    const blocked: { senderId: string; username: string }[] = [];
+    props.inboxActions.onReadRequests
+      .mockResolvedValueOnce([request])
+      .mockResolvedValue([]);
+    props.inboxActions.onBlock.mockImplementation(async () => {
+      blocked.push({ senderId, username: 'spammer' });
+    });
+    props.blockedActions.onReadBlocked.mockImplementation(async () => [...blocked]);
+    props.blockedActions.onUnblock.mockImplementation(async (id: string) => {
+      const idx = blocked.findIndex((entry) => entry.senderId === id);
+      if (idx >= 0) blocked.splice(idx, 1);
+    });
+
+    render(<SettingsView {...props} />);
+    await screen.findByText('No blocked contacts');
+    expect(screen.getByText('@spammer')).toBeTruthy();
+
+    await press('Block request from spammer');
+    expect(props.inboxActions.onBlock).toHaveBeenCalledWith(senderId);
+    expect(screen.getByText('1 blocked contact')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Unblock @spammer' })).toBeTruthy();
+
+    await press('Unblock @spammer');
+    expect(screen.getByRole('header', { name: 'Unblock @spammer?' })).toBeTruthy();
+    expect(screen.getByText(/still needs your permission to message a protected inbox/i)).toBeTruthy();
+    await press('Unblock');
+    expect(props.blockedActions.onUnblock).toHaveBeenCalledWith(senderId);
+    expect(screen.getByText('No blocked contacts')).toBeTruthy();
+    expect(screen.queryByText('@spammer')).toBeNull();
+  });
+
   it('checks status quietly in the background and joins an in-flight check on demand', async () => {
     jest.useFakeTimers();
     const { props } = invitationSettings();
@@ -396,6 +439,7 @@ describe('SettingsView account access', () => {
     expect(screen.getByText(invite.inviteCode)).toBe(code);
     expect(screen.getByLabelText('Copy code')).toBeDisabled();
     expect(screen.getByLabelText('Refresh requests')).toBeDisabled();
+    expect(screen.getByLabelText('Refresh blocked contacts')).toBeDisabled();
     expect(screen.getByLabelText('Reset')).toBeDisabled();
     expect(screen.queryByText('Server URL saved.')).toBeNull();
     await act(async () => {
@@ -405,6 +449,7 @@ describe('SettingsView account access', () => {
     expect(screen.getByText('Server URL saved.').props.accessibilityLiveRegion).toBe('polite');
     expect(screen.getByDisplayValue('https://example.test')).toBe(editor);
     expect(screen.queryByText(invite.inviteCode)).toBeNull();
+    expect(screen.queryByRole('header', { name: 'Blocked contacts' })).toBeNull();
     await press('Reset');
     expect(screen.getByDisplayValue('https://example.com')).toBe(editor);
     expect(screen.getByText('Default URL restored.')).toBeTruthy();
