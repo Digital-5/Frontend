@@ -34,7 +34,8 @@ import { PhotoBubble } from '../components/PhotoBubble';
 import { PhotoViewerModal } from '../components/PhotoViewerModal';
 import { SwipeToReplyRow } from '../components/SwipeToReplyRow';
 import { PhotoAccessError } from './photoPicker';
-import type { ChatMessage, ReplyRef } from '../service/Messenger';
+import type { ChatMessage, ReplyOwner, ReplyRef } from '../service/Messenger';
+import { formatReplyFallbackAuthor, resolveReplyAuthor } from '../service/ReplyProtocol';
 import { canRetry, failureHint, formatMessageTime, messageAccessibilityLabel, sendStatus, textStatusLabel } from './messageMeta';
 import { MessageMeta } from '../components/MessageMeta';
 
@@ -46,6 +47,9 @@ export const JUMP_HIGHLIGHT_DURATION_MS = 1600;
 export const SCROLL_RETRY_DELAY_MS = 150;
 export const FALLBACK_ITEM_HEIGHT = 72;
 const MAX_SCROLL_RETRIES = 3;
+
+const matchesMessageTarget = (message: ChatMessage, targetId: string) =>
+  message.id === targetId || (message.wireId !== undefined && message.wireId === targetId);
 
 const showAlert = (title: string, text: string) => {
   if (Platform.OS === 'web') window.alert(text);
@@ -62,6 +66,7 @@ type ChatViewProps = DeliveryGrantProps & {
   profilePicture?: ImageSourcePropType;
   onBack: () => void;
   username?: string;
+  ownUsername?: string;
   trust: IdentityReviewProps;
   messages: ChatMessage[];
   loadingMessages: boolean;
@@ -81,6 +86,7 @@ export default function ChatView({
   profilePicture,
   onBack,
   username,
+  ownUsername,
   trust,
   messages,
   loadingMessages,
@@ -199,8 +205,12 @@ export default function ChatView({
     const reply = replyingTo;
     setMessage('');
     setReplyingTo(null);
-    if (reply) onSend(text, reply);
-    else onSend(text);
+    if (reply) {
+      const resolvedId = reply.id
+        ? (messages.find((m) => m.id === reply.id)?.wireId ?? reply.id)
+        : undefined;
+      onSend(text, resolvedId && resolvedId !== reply.id ? { ...reply, id: resolvedId } : reply);
+    } else onSend(text);
   };
 
   const handleCopy = async (item: ChatMessage) => {
@@ -223,16 +233,18 @@ export default function ChatView({
 
   const handleReply = (item: ChatMessage) => {
     setActionMessage(null);
+    const owner: ReplyOwner = item.isSent ? 'self' : 'peer';
     setReplyingTo({
-      id: item.id,
-      author: item.isSent ? 'You' : chatPartnerName,
+      id: item.wireId ?? item.id,
+      owner,
+      author: formatReplyFallbackAuthor(item.isSent ? ownUsername : username),
       snippet: item.photo ? 'Photo' : item.text.replace(/\s+/g, ' ').trim().slice(0, 140),
     });
   };
 
   const handleDelete = async (item: ChatMessage) => {
     setActionMessage(null);
-    if (replyingTo?.id === item.id) setReplyingTo(null);
+    if (replyingTo?.id && matchesMessageTarget(item, replyingTo.id)) setReplyingTo(null);
     try {
       await onDeleteMessage?.(peer, item.id);
     } catch {
@@ -242,17 +254,18 @@ export default function ChatView({
 
   const jumpToMessage = (targetId?: string) => {
     if (!targetId) return;
-    const index = reversedMessages.findIndex((m) => m.id === targetId);
+    const index = reversedMessages.findIndex((m) => matchesMessageTarget(m, targetId));
     if (index === -1) return;
+    const targetRowId = reversedMessages[index].id;
 
     clearJumpTimers();
-    pendingScrollTargetIdRef.current = targetId;
+    pendingScrollTargetIdRef.current = targetRowId;
     flatListRef.current?.scrollToIndex?.({ index, animated: true, viewPosition: 0.5 });
 
-    setHighlightedMessageId(targetId);
+    setHighlightedMessageId(targetRowId);
     highlightTimerRef.current = setTimeout(() => {
       highlightTimerRef.current = null;
-      setHighlightedMessageId((current) => (current === targetId ? null : current));
+      setHighlightedMessageId((current) => (current === targetRowId ? null : current));
     }, JUMP_HIGHLIGHT_DURATION_MS);
   };
 
@@ -271,7 +284,7 @@ export default function ChatView({
       return;
     }
 
-    const targetIndex = reversedMessagesRef.current.findIndex((m) => m.id === pendingId);
+    const targetIndex = reversedMessagesRef.current.findIndex((m) => matchesMessageTarget(m, pendingId));
     if (targetIndex === -1) {
       if (scrollRetryTimerRef.current !== null) {
         clearTimeout(scrollRetryTimerRef.current);
@@ -299,7 +312,7 @@ export default function ChatView({
       scrollRetryTimerRef.current = null;
       const currentPendingId = pendingScrollTargetIdRef.current;
       if (currentPendingId === null) return;
-      const retryIndex = reversedMessagesRef.current.findIndex((m) => m.id === currentPendingId);
+      const retryIndex = reversedMessagesRef.current.findIndex((m) => matchesMessageTarget(m, currentPendingId));
       if (retryIndex === -1) {
         pendingScrollTargetIdRef.current = null;
         return;
@@ -381,6 +394,7 @@ export default function ChatView({
             const retryable = canRetry(item);
             const bubbleColor = isFailed ? LucidColors.outline : isSent ? LucidColors.sentBubble : LucidColors.receivedBubble;
             const textColor = isSent ? LucidColors.onAction : LucidColors.onReceivedBubble;
+            const replyAuthor = item.replyTo ? resolveReplyAuthor(item.replyTo, isSent, chatPartnerName) : '';
             const time = formatMessageTime(item.timestamp);
             const meta = (
               <MessageMeta timestamp={item.timestamp} status={status} color={textColor}
@@ -440,15 +454,21 @@ export default function ChatView({
                       }}
                       accessible
                       accessibilityRole="button"
-                      accessibilityLabel={`Jump to original message from ${item.replyTo.author}`}
+                      accessibilityLabel={
+                        replyAuthor
+                          ? `Jump to original message from ${replyAuthor}`
+                          : 'Jump to original message'
+                      }
                       style={[styles.replyQuote, isSent ? styles.sentReplyQuote : styles.receivedReplyQuote]}
                     >
-                      <Text
-                        numberOfLines={1}
-                        style={[styles.replyQuoteAuthor, isSent ? styles.sentReplyAuthor : styles.receivedReplyAuthor]}
-                      >
-                        {item.replyTo.author}
-                      </Text>
+                      {!!replyAuthor && (
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.replyQuoteAuthor, isSent ? styles.sentReplyAuthor : styles.receivedReplyAuthor]}
+                        >
+                          {replyAuthor}
+                        </Text>
+                      )}
                       <Text
                         numberOfLines={1}
                         style={[styles.replyQuoteSnippet, { color: textColor }]}
@@ -685,7 +705,7 @@ export default function ChatView({
           <View style={styles.replyPreviewBar}>
             <View style={styles.replyPreviewContent}>
               <Text numberOfLines={1} style={styles.replyPreviewAuthor}>
-                Replying to {replyingTo.author}
+                Replying to {resolveReplyAuthor(replyingTo, true, chatPartnerName)}
               </Text>
               <Text numberOfLines={1} style={styles.replyPreviewSnippet}>
                 {replyingTo.snippet}

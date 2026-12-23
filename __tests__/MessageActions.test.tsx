@@ -163,7 +163,8 @@ describe('ChatView message actions', () => {
 
     expect(onSend).toHaveBeenCalledWith('My reply', {
       id: 'orig-1',
-      author: 'Alice',
+      owner: 'peer',
+      author: '',
       snippet: 'First message here',
     });
     expect(screen.queryByText('Replying to Alice')).toBeNull();
@@ -216,7 +217,8 @@ describe('ChatView message actions', () => {
     await tap(screen.getByLabelText('Send message'));
     expect(onSend).toHaveBeenCalledWith('Nice shot', {
       id: 'p1',
-      author: 'You',
+      owner: 'self',
+      author: '',
       snippet: 'Photo',
     });
 

@@ -2,9 +2,9 @@ import * as api from '../src/service/api';
 import * as Messenger from '../src/service/Messenger';
 import * as Store from '../src/service/StoreKeys';
 import * as Local from '../src/service/LocalStore';
-import { writeMedia } from '../src/service/ChatFiles';
+import { updateFile, writeMedia } from '../src/service/ChatFiles';
 import { editJobs, mediaKey, scope, uploadKey } from '../src/service/PhotoJobs';
-import { encodeReply, REPLY_PREFIX } from '../src/service/ReplyProtocol';
+import { encodeReply, decodeReply, REPLY_PREFIX, resolveReplyAuthor } from '../src/service/ReplyProtocol';
 import { call } from '../src/crypto/engine';
 
 jest.mock('../src/service/PhotoApi', () => ({ enablePhotos: jest.fn() }));
@@ -267,4 +267,278 @@ test('deleteChat removes contact and messages while preserving Signal sessions',
   expect(storeValues.get('session_peer')).toBe('session-main');
   expect(storeValues.get('sessionold_peer_0')).toBe('session-old-0');
   expect(storeValues.get('crossed_peer')).toBe('session-crossed');
+});
+
+test('sendText and pollMessages persist matching wireId (String(envelope.id)) on both sender and recipient', async () => {
+  await resetChatsAndJobs('peer');
+  await Messenger.startChat('bob123');
+
+  const sentEnvelopeId = nextEnvelopeId++;
+  jest.mocked(api.sendEnvelope).mockResolvedValueOnce({
+    id: sentEnvelopeId,
+    senderUserId: 'self',
+    senderDeviceId: 1,
+    recipientUserId: 'peer',
+    recipientDeviceId: 1,
+    type: 'RATCHET',
+    content: 'ct',
+  });
+  await Messenger.sendText('peer', 'Hello Bob');
+
+  const sent = (await Messenger.getMessages('peer')).at(-1)!;
+  expect(sent).toMatchObject({
+    text: 'Hello Bob',
+    isSent: true,
+    wireId: String(sentEnvelopeId),
+  });
+  expect(sent.id).not.toBe(sent.wireId);
+
+  const inboundEnvelopeId = nextEnvelopeId++;
+  jest.mocked(api.pendingEnvelopes).mockResolvedValueOnce([
+    {
+      id: inboundEnvelopeId,
+      senderUserId: 'peer',
+      senderUsername: 'bob123',
+      senderDeviceId: 1,
+      recipientUserId: 'self',
+      recipientDeviceId: 1,
+      type: 'RATCHET',
+      content: 'enc-in',
+    },
+  ]);
+  await expect(Messenger.pollMessages()).resolves.toBe(1);
+
+  const received = (await Messenger.getMessages('peer')).at(-1)!;
+  expect(received).toMatchObject({
+    text: 'hello',
+    isSent: false,
+    wireId: String(inboundEnvelopeId),
+  });
+  expect(received.id).not.toBe(received.wireId);
+});
+
+test('replying to own message emits owner=self + safe @username and resolves to sender name on recipient', async () => {
+  await resetChatsAndJobs('peer');
+  await Messenger.startChat('bob123');
+
+  const origEnvelopeId = nextEnvelopeId++;
+  jest.mocked(api.sendEnvelope).mockResolvedValueOnce({
+    id: origEnvelopeId,
+    senderUserId: 'self',
+    senderDeviceId: 1,
+    recipientUserId: 'peer',
+    recipientDeviceId: 1,
+    type: 'RATCHET',
+    content: 'ct',
+  });
+  await Messenger.sendText('peer', 'Original self message');
+  const [orig] = await Messenger.getMessages('peer');
+  expect(orig.wireId).toBe(String(origEnvelopeId));
+
+  // Even if caller passes local id instead of wireId, stageText upgrades it to wireId
+  const replyEnvelopeId = nextEnvelopeId++;
+  jest.mocked(api.sendEnvelope).mockResolvedValueOnce({
+    id: replyEnvelopeId,
+    senderUserId: 'self',
+    senderDeviceId: 1,
+    recipientUserId: 'peer',
+    recipientDeviceId: 1,
+    type: 'RATCHET',
+    content: 'ct',
+  });
+  await Messenger.sendText('peer', 'Clarification', {
+    id: orig.id,
+    owner: 'self',
+    author: 'You',
+    snippet: 'Original self message',
+  });
+
+  const wirePayload = encryptedTexts[1];
+  expect(wirePayload.startsWith(REPLY_PREFIX)).toBe(true);
+  const parsedWire = JSON.parse(wirePayload.slice(REPLY_PREFIX.length));
+  expect(parsedWire).toEqual({
+    v: 1,
+    t: 'Clarification',
+    r: {
+      i: String(origEnvelopeId),
+      o: 'self',
+      a: '@alice',
+      s: 'Original self message',
+    },
+  });
+  expect(wirePayload).not.toContain('"You"');
+
+  // Recipient receives the exact same relay envelope IDs and unmodified wire payload
+  await resetChatsAndJobs('peer');
+  localValues.delete('processed');
+  await Messenger.startChat('bob123');
+  const baseImpl = jest.mocked(call).getMockImplementation()!;
+  let decryptStep = 0;
+  jest.mocked(call).mockImplementation((async (op: string, args: { text?: string }) => {
+    if (op === 'decrypt') {
+      decryptStep += 1;
+      const text = decryptStep === 1 ? 'Original self message' : wirePayload;
+      return { session: 'session-main', text, fingerprint: 'fp' };
+    }
+    return baseImpl(op as never, args as never);
+  }) as typeof call);
+
+  jest.mocked(api.pendingEnvelopes).mockResolvedValueOnce([
+    {
+      id: origEnvelopeId,
+      senderUserId: 'peer',
+      senderUsername: 'alice',
+      senderDeviceId: 1,
+      recipientUserId: 'self',
+      recipientDeviceId: 1,
+      type: 'RATCHET',
+      content: 'enc-orig',
+    },
+    {
+      id: replyEnvelopeId,
+      senderUserId: 'peer',
+      senderUsername: 'alice',
+      senderDeviceId: 1,
+      recipientUserId: 'self',
+      recipientDeviceId: 1,
+      type: 'RATCHET',
+      content: 'enc-reply',
+    },
+  ]);
+
+  await expect(Messenger.pollMessages()).resolves.toBe(2);
+  const [recipientOrig, recipientReply] = await Messenger.getMessages('peer');
+  expect(recipientOrig.wireId).toBe(String(origEnvelopeId));
+  expect(recipientOrig.id).not.toBe(orig.id);
+  expect(recipientReply.replyTo).toEqual({
+    id: String(origEnvelopeId),
+    owner: 'self',
+    author: '@alice',
+    snippet: 'Original self message',
+  });
+  // Recipient's tap-to-jump matches recipientOrig via wireId
+  expect(recipientOrig.wireId).toBe(recipientReply.replyTo?.id);
+  // Recipient displays sender's name ('Alice'), NOT 'You'
+  expect(resolveReplyAuthor(recipientReply.replyTo!, recipientReply.isSent, 'Alice')).toBe('Alice');
+});
+
+test('replying to peer after renaming peer locally never leaks private alias on the wire and resolves to You on recipient', async () => {
+  await resetChatsAndJobs('peer');
+  await Messenger.startChat('bob123');
+  await Messenger.renameContact('peer', 'Annoying Boss');
+
+  const peerEnvelopeId = nextEnvelopeId++;
+  jest.mocked(api.pendingEnvelopes).mockResolvedValueOnce([
+    {
+      id: peerEnvelopeId,
+      senderUserId: 'peer',
+      senderUsername: 'bob123',
+      senderDeviceId: 1,
+      recipientUserId: 'self',
+      recipientDeviceId: 1,
+      type: 'RATCHET',
+      content: 'enc-peer',
+    },
+  ]);
+  await expect(Messenger.pollMessages()).resolves.toBe(1);
+  const [peerMsg] = await Messenger.getMessages('peer');
+  expect(peerMsg.wireId).toBe(String(peerEnvelopeId));
+
+  // Even if caller passes the private alias in author alongside owner='peer', Messenger strips it
+  const replyEnvelopeId = nextEnvelopeId++;
+  jest.mocked(api.sendEnvelope).mockResolvedValueOnce({
+    id: replyEnvelopeId,
+    senderUserId: 'self',
+    senderDeviceId: 1,
+    recipientUserId: 'peer',
+    recipientDeviceId: 1,
+    type: 'RATCHET',
+    content: 'ct',
+  });
+  await Messenger.sendText('peer', 'Got it', {
+    id: peerMsg.wireId ?? peerMsg.id,
+    owner: 'peer',
+    author: 'Annoying Boss',
+    snippet: peerMsg.text,
+  });
+
+  const wirePayload = encryptedTexts[0];
+  expect(wirePayload).not.toContain('Annoying Boss');
+  const parsedWire = JSON.parse(wirePayload.slice(REPLY_PREFIX.length));
+  expect(parsedWire).toEqual({
+    v: 1,
+    t: 'Got it',
+    r: {
+      i: String(peerEnvelopeId),
+      o: 'peer',
+      a: '@bob123',
+      s: 'hello',
+    },
+  });
+
+  // Also check when peer has no public username: wire 'a' must be empty string, never private alias
+  await Local.write('contacts', [
+    { userId: 'peer', name: 'Private Nick', lastMessage: 'Got it', updatedAt: Date.now(), unread: 0 },
+  ]);
+  await Messenger.sendText('peer', 'Second reply', {
+    id: peerMsg.wireId ?? peerMsg.id,
+    owner: 'peer',
+    author: 'Private Nick',
+    snippet: peerMsg.text,
+  });
+  const secondWire = encryptedTexts[1];
+  expect(secondWire).not.toContain('Private Nick');
+  expect(JSON.parse(secondWire.slice(REPLY_PREFIX.length)).r).toEqual({
+    i: String(peerEnvelopeId),
+    o: 'peer',
+    a: '',
+    s: 'hello',
+  });
+
+  // Decoded on Bob's (recipient's) phone: resolves to 'You' and points to peerEnvelopeId
+  const decodedOnRecipient = decodeReply(wirePayload);
+  expect(decodedOnRecipient.replyTo).toEqual({
+    id: String(peerEnvelopeId),
+    owner: 'peer',
+    author: '@bob123',
+    snippet: 'hello',
+  });
+  expect(resolveReplyAuthor(decodedOnRecipient.replyTo!, false, 'Alice')).toBe('You');
+});
+
+test('TextOutbox crash recovery persists wireId from finished journal entry', async () => {
+  await resetChatsAndJobs('peer');
+  await Messenger.startChat('bob123');
+  const outboxKey = `text_outbox_v1_${scope('self')}`;
+  await updateFile('chat_peer', [] as Messenger.ChatMessage[], () => [
+    { id: 'crash-msg-1', text: 'Recovered send', isSent: true, timestamp: 1000, pending: true },
+  ]);
+  await updateFile(outboxKey, [] as unknown[], () => [
+    {
+      id: 'crash-msg-1',
+      createdAt: Date.now(),
+      sender: 'sender-tag',
+      relay: 'fixture',
+      fingerprint: 'fp',
+      envelope: {
+        recipientUserId: 'peer',
+        recipientDeviceId: 1,
+        type: 'RATCHET',
+        content: 'ct',
+        recipientIdentityKey: 'peer-key',
+      },
+      state: { phase: 'finished', outcome: 'sent', wireId: '9999' },
+    },
+  ]);
+
+  jest.mocked(api.pendingEnvelopes).mockResolvedValueOnce([]);
+  await Messenger.pollMessages();
+
+  const [recovered] = await Messenger.getMessages('peer');
+  expect(recovered).toMatchObject({
+    id: 'crash-msg-1',
+    wireId: '9999',
+    pending: undefined,
+  });
+  expect(localValues.get(outboxKey)).toEqual([]);
 });
