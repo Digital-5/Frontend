@@ -250,8 +250,8 @@ export function IdentityReview({
           {mismatchNotice !== null && (
             <View style={styles.mismatchBanner}>
               <View style={styles.bannerHeader}>
-                <View aria-hidden style={styles.iconBadge}>
-                  <Ionicons name="alert-circle-outline" size={20} color={colors.errorText} />
+                <View {...DECORATIVE_ICON_PROPS} style={styles.iconBadge}>
+                  <Ionicons name="alert-circle-outline" size={20} color={colors.errorText} {...DECORATIVE_ICON_PROPS} />
                 </View>
                 <Text
                   accessibilityRole="alert"
@@ -274,8 +274,8 @@ export function IdentityReview({
           {showBanner && (
             <View style={styles.banner}>
               <View style={styles.bannerHeader}>
-                <View aria-hidden style={styles.iconBadge}>
-                  <Ionicons name="shield-outline" size={20} color={colors.errorText} />
+                <View {...DECORATIVE_ICON_PROPS} style={styles.iconBadge}>
+                  <Ionicons name="shield-outline" size={20} color={colors.errorText} {...DECORATIVE_ICON_PROPS} />
                 </View>
                 <View style={styles.bannerCopy}>
                   {isRequired && (
@@ -364,8 +364,8 @@ export function IdentityReview({
           >
             <View style={styles.modalCard} aria-label="Compare security codes">
               <View style={styles.modalHeader}>
-                <View aria-hidden style={styles.modalIconBadge}>
-                  <Ionicons name="shield-checkmark-outline" size={26} color={colors.primary} />
+                <View {...DECORATIVE_ICON_PROPS} style={styles.modalIconBadge}>
+                  <Ionicons name="shield-checkmark-outline" size={26} color={colors.primary} {...DECORATIVE_ICON_PROPS} />
                 </View>
                 <Text accessibilityRole="header" style={styles.modalTitle}>
                   Compare security codes

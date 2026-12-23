@@ -17,6 +17,7 @@ type ChatHeaderProps = {
   topInset?: number;
   identityStatus?: IdentityStatus;
   onPressIdentity?: () => void;
+  onHeightChange?: (height: number) => void;
 };
 
 const HEADER_CONTENT_HEIGHT = 60;
@@ -57,6 +58,7 @@ export default function ChatHeader({
   topInset = 0,
   identityStatus,
   onPressIdentity,
+  onHeightChange,
 }: ChatHeaderProps) {
   const mode = useTheme();
   const LucidColors = palettes[mode];
@@ -74,6 +76,10 @@ export default function ChatHeader({
     <BlurView
       intensity={50}
       tint={mode}
+      onLayout={onHeightChange ? (e) => {
+        const next = Math.ceil(e.nativeEvent.layout.height);
+        if (next > 0) onHeightChange(next);
+      } : undefined}
       style={[
         styles.container,
         {

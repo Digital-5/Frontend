@@ -539,15 +539,24 @@ export default function ChatOverview({
             accessibilityViewIsModal
             onAccessibilityEscape={closeActions}
           >
-            <Pressable
-              accessible
-              accessibilityRole="button"
-              style={styles.actionBackdrop}
-              accessibilityLabel="Close chat actions"
-              focusable={false}
-              tabIndex={-1}
-              onPress={closeActions}
-            />
+            {Platform.OS === 'web' ? (
+              <View
+                aria-hidden
+                style={styles.actionBackdrop}
+                onStartShouldSetResponder={() => true}
+                onResponderRelease={closeActions}
+              />
+            ) : (
+              <Pressable
+                accessible
+                accessibilityRole="button"
+                focusable={false}
+                tabIndex={-1}
+                style={styles.actionBackdrop}
+                accessibilityLabel="Close chat actions"
+                onPress={closeActions}
+              />
+            )}
             {action?.confirm ? renderConfirmation(action.chat, action.confirm) : action && (
               <ScrollView
                 key="options"

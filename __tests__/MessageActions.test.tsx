@@ -85,10 +85,13 @@ jest.mock('../src/components', () => ({
   Icon: 'Icon',
   IdentityChangedNotice: () => null,
   SafetyNumber: () => null,
-  ChatHeader: ({ onOpenProfile, onPressIdentity }: any) =>
+  ChatHeader: ({ onOpenProfile, onPressIdentity, onHeightChange }: any) =>
     require('react').createElement(
       'View',
-      {},
+      {
+        testID: 'mock-chat-header',
+        onLayout: onHeightChange ? (e: any) => onHeightChange(Math.ceil(e.nativeEvent.layout.height)) : undefined,
+      },
       require('react').createElement('TouchableOpacity', {
         accessible: true,
         accessibilityRole: 'button',
@@ -682,7 +685,7 @@ describe('ChatView message actions', () => {
 
     const composer = screen.getByLabelText('Message');
     expect(composer).toBeTruthy();
-    expect(StyleSheet.flatten(composer.props.style).borderColor).toBe(palettes.dark.outline);
+    expect(StyleSheet.flatten(composer.props.style).borderColor).toBe(palettes.dark.onSurfaceVariant);
 
     await longPress(screen.getByText('Focus target'));
     await tap(screen.getByText('Reply'));
@@ -717,7 +720,7 @@ describe('ChatView message actions', () => {
     );
     const darkSendIcon = screen.UNSAFE_getByProps({ name: 'send' });
     expect(darkSendIcon.props.color).toBe(palettes.dark.onSurfaceVariant);
-    expect(StyleSheet.flatten(screen.getByLabelText('Message').props.style).borderColor).toBe(palettes.dark.outline);
+    expect(StyleSheet.flatten(screen.getByLabelText('Message').props.style).borderColor).toBe(palettes.dark.onSurfaceVariant);
 
     fireEvent.changeText(screen.getByLabelText('Message'), 'Ready');
     expect(screen.UNSAFE_getByProps({ name: 'send' }).props.color).toBe(palettes.dark.onAction);
@@ -1027,5 +1030,54 @@ describe('ChatOverview chat management', () => {
     expect(Alert.alert).not.toHaveBeenCalled();
     await tap(screen.getByText('Delete'));
     expect(onDeleteChat).toHaveBeenCalledWith(sampleChat);
+  });
+
+  it('positions chat-review-overlay below dynamically measured ChatHeader height and keeps button role when pending snapshot arrives mid-retry', async () => {
+    let resolveRetry!: () => void;
+    const onRetry = jest.fn(() => new Promise<void>((resolve) => { resolveRetry = resolve; }));
+    const failed = textMsg({ id: 'm-retry', text: 'Retry me', isSent: true, failed: true });
+    const { rerender } = render(
+      <ThemeContext.Provider value="dark">
+        <ChatView
+          {...chatProps}
+          chatPartnerName="Alice"
+          username="alice_long"
+          messages={[failed]}
+          peer="peer-1"
+          onRetry={onRetry}
+          trust={{ ...chatProps.trust, isRequired: true }}
+        />
+      </ThemeContext.Provider>,
+    );
+
+    const header = screen.getByTestId('mock-chat-header');
+    act(() => {
+      header.props.onLayout?.({ nativeEvent: { layout: { height: 96 } } });
+    });
+    const overlayStyle = StyleSheet.flatten(screen.getByTestId('chat-review-overlay').props.style);
+    expect(overlayStyle.top).toBe(96);
+
+    const bubble = screen.getByRole('button', { name: /Retry me/ });
+    act(() => { fireEvent.press(bubble); });
+    // Simulate Messenger emitting pending: true before onRetry resolves.
+    rerender(
+      <ThemeContext.Provider value="dark">
+        <ChatView
+          {...chatProps}
+          chatPartnerName="Alice"
+          username="alice_long"
+          messages={[{ ...failed, failed: false, pending: true }]}
+          peer="peer-1"
+          onRetry={onRetry}
+          trust={{ ...chatProps.trust, isRequired: true }}
+        />
+      </ThemeContext.Provider>,
+    );
+    const midRetry = screen.getByRole('button', { name: /Retry me/ });
+    expect(midRetry.props.disabled).toBe(true);
+    expect(midRetry.props.accessibilityRole).toBe('button');
+    expect(midRetry.props['aria-busy']).toBe(true);
+
+    await act(async () => { resolveRetry(); });
   });
 });

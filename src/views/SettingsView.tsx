@@ -662,6 +662,8 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   error: { color: LucidColors.errorText },
   input: {
     backgroundColor: LucidColors.surfaceContainerHigh,
+    borderWidth: 1,
+    borderColor: LucidColors.outline,
     borderRadius: 14,
     minHeight: 48,
     paddingHorizontal: 14,

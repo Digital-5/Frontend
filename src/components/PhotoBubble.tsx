@@ -32,17 +32,19 @@ export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPres
   const [isRetrying, setIsRetrying] = useState(false);
   const retryingRef = useRef(false);
   const mounted = useRef(false);
-  const loadedForRef = useRef(`${peer}:${id}`);
+  const loadedForRef = useRef(`${peer}:${id}:${state ?? ''}`);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
   useEffect(() => {
     let active = true;
-    const key = `${peer}:${id}`;
-    if (loadedForRef.current !== key) {
-      loadedForRef.current = key;
-      setPhotoState({ status: 'loading' });
+    const itemKey = `${peer}:${id}`;
+    const stateKey = `${itemKey}:${state ?? ''}`;
+    if (loadedForRef.current !== stateKey) {
+      const sameItem = loadedForRef.current.startsWith(`${itemKey}:`);
+      loadedForRef.current = stateKey;
+      setPhotoState(current => (!sameItem || current.status === 'missing' ? { status: 'loading' } : current));
     }
     onLoad(peer, id).then(data => {
       if (active) setPhotoState(data ? { status: 'loaded', base64: data } : { status: 'missing' });
@@ -136,7 +138,7 @@ export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPres
       />
     </>
   );
-  const isNonInteractive = !itemCanRetry && !canOpen && !onLongPress;
+  const isNonInteractive = !itemCanRetry && !isRetrying && !canOpen && !onLongPress;
   // RN Web Pressable emits aria-disabled="true" on a role-less <div> when disabled.
   if (Platform.OS === 'web' && isNonInteractive) {
     return (
@@ -152,7 +154,7 @@ export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPres
       onPress={retryable || canOpen ? handlePress : undefined}
       onLongPress={onLongPress}
       accessible
-      accessibilityRole={itemCanRetry || canOpen ? 'button' : undefined}
+      accessibilityRole={itemCanRetry || isRetrying || canOpen ? 'button' : undefined}
       accessibilityState={isRetrying ? { busy: true, disabled: true } : undefined}
       aria-busy={isRetrying}
       accessibilityLabel={a11yLabel}

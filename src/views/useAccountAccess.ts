@@ -125,6 +125,9 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
             access: { ...previous.access, canUseApp: false, canInvite: false, mode: 'ENFORCED' },
           };
         }
+        if (previous.access.canUseApp && failure === 'unreachable') {
+          return { userId, access: previous.access, local: 'offline', failure };
+        }
         return previous;
       }
       if (offline && previous?.userId === userId) {
@@ -148,9 +151,17 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
     if (reset || isClaim) setCheckError(undefined);
     if (reset) {
       setRelayAccess(false);
-      setDecision(previous => previous?.userId === userId
-        && (previous.local || (previous.access?.canUseApp && !previous.access.canClaimInvite))
-        ? { userId, access: null, local: 'connecting' } : previous);
+      setDecision(previous => {
+        if (previous?.userId !== userId) return previous;
+        if (previous.access?.canClaimInvite) {
+          return previous.access.canUseApp || previous.local
+            ? { userId, access: previous.access, local: 'connecting' }
+            : previous;
+        }
+        return previous.local || previous.access?.canUseApp
+          ? { userId, access: null, local: 'connecting' }
+          : previous;
+      });
     }
     const reportClaimError = isClaim ? beginClaimFeedback() : undefined;
     try {

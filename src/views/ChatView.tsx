@@ -21,6 +21,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 import Svg, { Path } from 'react-native-svg';
 import { palettes } from '../theme/lucidColors';
+import { useReducedMotion } from '../theme/reducedMotion';
 import { themedStyles, useTheme } from '../theme/useTheme';
 import LucidFonts from '../theme/lucidFonts';
 import { ChatHeader, Icon, IdentityChangedNotice, SafetyNumber } from '../components';
@@ -123,9 +124,11 @@ export default function ChatView({
   const HEADER_HEIGHT = insets.top + HEADER_CONTENT_HEIGHT;
   const INPUT_BAR_HEIGHT = insets.bottom + INPUT_BAR_CONTENT_HEIGHT;
   const avatar = profilePicture ?? require('../../assets/profile.jpeg');
+  const reducedMotion = useReducedMotion();
 
   const [message, setMessage] = useState('');
   const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const [measuredHeaderHeight, setMeasuredHeaderHeight] = useState(0);
   const [measuredBarHeight, setMeasuredBarHeight] = useState(0);
   const [reviewHeight, setReviewHeight] = useState(0);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
@@ -137,8 +140,9 @@ export default function ChatView({
   const reversedMessages = useMemo(() => [...messages].reverse(), [messages]);
   const previousMessages = useRef(messages);
   const followAfterLayout = useRef(false);
+  const resolvedHeaderHeight = Math.max(HEADER_HEIGHT, measuredHeaderHeight);
   const minBarHeight = keyboardVisible ? INPUT_BAR_CONTENT_HEIGHT : INPUT_BAR_HEIGHT;
-  const topClearance = HEADER_HEIGHT + reviewHeight + 12;
+  const topClearance = resolvedHeaderHeight + reviewHeight + 12;
   const bottomClearance = (measuredBarHeight > 0 ? measuredBarHeight : minBarHeight) + 12;
   const [activeModal, setActiveModal] = useState<'profile' | 'rename' | null>(null);
   const [identityModalOpen, setIdentityModalOpen] = useState(false);
@@ -437,7 +441,7 @@ export default function ChatView({
     followAfterLayout.current = false;
     clearJumpTimers();
     pendingScrollTargetIdRef.current = targetId;
-    flatListRef.current?.scrollToIndex?.({ index, animated: true, viewPosition: 0.5 });
+    flatListRef.current?.scrollToIndex?.({ index, animated: !reducedMotion, viewPosition: 0.5 });
 
     setHighlightedMessageId(targetId);
     highlightTimerRef.current = setTimeout(() => {
@@ -486,7 +490,7 @@ export default function ChatView({
         ? info.averageItemLength
         : FALLBACK_ITEM_HEIGHT;
     const offset = Math.max(0, avgLength * targetIndex);
-    flatListRef.current?.scrollToOffset?.({ offset, animated: true });
+    flatListRef.current?.scrollToOffset?.({ offset, animated: !reducedMotion });
 
     if (scrollRetryTimerRef.current !== null) {
       clearTimeout(scrollRetryTimerRef.current);
@@ -502,7 +506,7 @@ export default function ChatView({
       }
       flatListRef.current?.scrollToIndex?.({
         index: retryIndex,
-        animated: true,
+        animated: !reducedMotion,
         viewPosition: 0.5,
       });
     }, SCROLL_RETRY_DELAY_MS);
@@ -732,7 +736,7 @@ export default function ChatView({
               onPress: retryable ? retry : undefined,
               onLongPress: () => setActionMessage(item),
               accessible: true,
-              accessibilityRole: itemCanRetry ? ('button' as const) : undefined,
+              accessibilityRole: itemCanRetry || isRetrying ? ('button' as const) : undefined,
               accessibilityState: isRetrying ? { busy: true, disabled: true } : undefined,
               'aria-busy': isRetrying,
               accessibilityLabel: messageAccessibilityLabel(effectiveItem),
@@ -880,7 +884,7 @@ export default function ChatView({
       {/* ── Glass Chat Header ──────────────────────────────────────────────── */}
       <View
         testID="chat-review-overlay"
-        style={[styles.reviewOverlay, { top: HEADER_HEIGHT }]}
+        style={[styles.reviewOverlay, { top: resolvedHeaderHeight }]}
         onLayout={e => setReviewHeight(Math.ceil(e.nativeEvent.layout.height))}
       >
         <ScrollView bounces={false} keyboardShouldPersistTaps="handled" style={styles.reviewScroll}>
@@ -906,6 +910,7 @@ export default function ChatView({
         identityStatus={trust.isRequired || trust.hasHeld ? 'required' : trust.isVerified ? 'verified' : 'unverified'}
         onPressIdentity={() => setIdentityModalOpen(true)}
         topInset={insets.top}
+        onHeightChange={setMeasuredHeaderHeight}
       />
       <PrivacyModal
         visible={activeModal !== null}
@@ -1050,15 +1055,24 @@ export default function ChatView({
           accessibilityViewIsModal
           onAccessibilityEscape={() => setActionMessage(null)}
         >
-          <Pressable
-            accessible
-            accessibilityRole="button"
-            tabIndex={-1}
-            focusable={false}
-            style={styles.actionBackdrop}
-            accessibilityLabel="Close actions"
-            onPress={() => setActionMessage(null)}
-          />
+          {Platform.OS === 'web' ? (
+            <View
+              aria-hidden
+              style={styles.actionBackdrop}
+              onStartShouldSetResponder={() => true}
+              onResponderRelease={() => setActionMessage(null)}
+            />
+          ) : (
+            <Pressable
+              accessible
+              accessibilityRole="button"
+              focusable={false}
+              tabIndex={-1}
+              style={styles.actionBackdrop}
+              accessibilityLabel="Close actions"
+              onPress={() => setActionMessage(null)}
+            />
+          )}
           {actionMessage && (
             <View style={styles.actionSheet}>
               <ScrollView bounces={false}>
@@ -1244,7 +1258,16 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   profileName: { flexShrink: 1, textAlign: 'center', fontSize: 22 },
   editName: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   profileAction: { minHeight: 44, paddingHorizontal: 16, justifyContent: 'center' },
-  renameInput: { width: '100%', padding: 12, borderRadius: 8, backgroundColor: LucidColors.surfaceContainerHigh, color: LucidColors.onSurface },
+  renameInput: {
+    width: '100%',
+    minHeight: 44,
+    padding: 12,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: LucidColors.outline,
+    backgroundColor: LucidColors.surfaceContainerHigh,
+    color: LucidColors.onSurface,
+  },
   renameActions: { flexDirection: 'row', gap: 8 },
   renameError: { color: LucidColors.errorText },
 
@@ -1568,7 +1591,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     maxHeight: 120,
     minHeight: 44,
     borderWidth: 1,
-    borderColor: LucidColors.outline,
+    borderColor: LucidColors === palettes.dark ? LucidColors.onSurfaceVariant : LucidColors.outline,
   },
   sendButton: {
     width: 44,

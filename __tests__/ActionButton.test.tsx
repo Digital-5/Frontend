@@ -310,3 +310,37 @@ it.each(['dark', 'light'] as const)('gives danger ActionButton a destructive out
   expect(disabledFace.borderWidth).toBe(1);
   expect(disabledFace.borderColor).toBe(colors.outlineVariant);
 });
+
+test('shared useReducedMotion ignores stale in-flight isReduceMotionEnabled results after a live reduceMotionChanged event', async () => {
+  jest.useFakeTimers();
+  let resolveInitial!: (value: boolean) => void;
+  let listener: ((enabled: boolean) => void) | undefined;
+  const querySpy = jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockImplementation(
+    () => new Promise<boolean>((resolve) => { resolveInitial = resolve; }),
+  );
+  const subSpy = jest.spyOn(AccessibilityInfo, 'addEventListener').mockImplementation(((event: string, cb: (enabled: boolean) => void) => {
+    if (event === 'reduceMotionChanged') listener = cb;
+    return { remove: jest.fn() };
+  }) as unknown as typeof AccessibilityInfo.addEventListener);
+
+  try {
+    querySpy.mockClear();
+    render(<ActionButton label="Send" busy onPress={jest.fn()} />);
+    expect(querySpy).toHaveBeenCalledTimes(1);
+
+    // Live reduceMotionChanged arrives before initial query resolves.
+    act(() => { listener?.(true); });
+    act(() => { jest.advanceTimersByTime(250); });
+    expect(screen.UNSAFE_queryByType(ActivityIndicator)).toBeNull();
+    expect(screen.UNSAFE_getAllByType(Ionicons).some((n) => n.props.name === 'time-outline')).toBe(true);
+
+    // Stale initial query resolves false later: must NOT overwrite the newer true state.
+    await act(async () => { resolveInitial(false); });
+    expect(screen.UNSAFE_queryByType(ActivityIndicator)).toBeNull();
+    expect(screen.UNSAFE_getAllByType(Ionicons).some((n) => n.props.name === 'time-outline')).toBe(true);
+  } finally {
+    querySpy.mockRestore();
+    subSpy.mockRestore();
+    jest.useRealTimers();
+  }
+});

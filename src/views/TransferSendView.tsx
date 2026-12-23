@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { AccessibilityInfo, ActivityIndicator, BackHandler, Linking, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, BackHandler, Linking, Platform, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import ActionButton from '../components/ActionButton';
@@ -81,7 +81,7 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
 
   // Leaving now would stop watching for the new phone; use "Cancel move" instead.
   useEffect(() => {
-    if (!busy) return;
+    if (!busy || Platform.OS === 'web') return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => true);
     return () => sub.remove();
   }, [busy]);

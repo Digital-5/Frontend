@@ -733,4 +733,75 @@ describe('PhotoViewerModal', () => {
     });
     expect(Alert.alert).not.toHaveBeenCalled();
   });
+
+  test('received PhotoBubble transitioning waiting -> delivered does not flash Photo unavailable while reloading', async () => {
+    let resolveReload!: (value: string | null) => void;
+    const onLoad = jest.fn()
+      .mockResolvedValueOnce(null)
+      .mockReturnValueOnce(new Promise<string | null>((resolve) => { resolveReload = resolve; }));
+    const waitingMsg: ChatMessage = {
+      id: 'p-incoming',
+      text: '',
+      timestamp: 1000,
+      isSent: false,
+      photo: { state: 'waiting', transfer: 'transfer-1' },
+    };
+    const deliveredMsg: ChatMessage = {
+      ...waitingMsg,
+      photo: { ...waitingMsg.photo!, state: 'delivered' },
+    };
+
+    const { rerender } = render(
+      <PhotoBubble peer="peer-1" message={waitingMsg} onLoad={onLoad} onRetry={jest.fn()} />,
+    );
+    expect(await screen.findByText('Waiting for photo')).toBeTruthy();
+
+    rerender(<PhotoBubble peer="peer-1" message={deliveredMsg} onLoad={onLoad} onRetry={jest.fn()} />);
+    expect(screen.queryByText('Photo unavailable')).toBeNull();
+    expect(screen.getByText('Photo').props.accessibilityLiveRegion).toBeUndefined();
+
+    await act(async () => { resolveReload(SAMPLE_BASE64); });
+    expect(screen.getByLabelText('Received photo')).toBeTruthy();
+  });
+
+  test('PhotoBubble keeps button role and Pressable on Web when uploading snapshot arrives mid-retry', async () => {
+    const prevOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    let resolveRetry!: () => void;
+    const onRetry = jest.fn(() => new Promise<void>((resolve) => { resolveRetry = resolve; }));
+    const failedMsg: ChatMessage = {
+      id: 'p-retry',
+      text: '',
+      timestamp: 2000,
+      isSent: true,
+      failed: true,
+      photo: { state: 'failed', transfer: 'transfer-1' },
+    };
+    const uploadingMsg: ChatMessage = {
+      ...failedMsg,
+      failed: false,
+      pending: true,
+      photo: { ...failedMsg.photo!, state: 'uploading' },
+    };
+
+    try {
+      const { rerender } = render(
+        <PhotoBubble peer="peer-1" message={failedMsg} onLoad={jest.fn().mockResolvedValue(SAMPLE_BASE64)} onRetry={onRetry} />,
+      );
+      const btn = screen.getByRole('button');
+      act(() => { fireEvent.press(btn); });
+
+      rerender(
+        <PhotoBubble peer="peer-1" message={uploadingMsg} onLoad={jest.fn().mockResolvedValue(SAMPLE_BASE64)} onRetry={onRetry} />,
+      );
+      const midRetry = screen.getByRole('button');
+      expect(midRetry.props.disabled).toBe(true);
+      expect(midRetry.props.accessibilityRole).toBe('button');
+      expect(midRetry.props['aria-busy']).toBe(true);
+
+      await act(async () => { resolveRetry(); });
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: prevOS, configurable: true });
+    }
+  });
 });

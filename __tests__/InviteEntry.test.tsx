@@ -516,21 +516,22 @@ describe('Account access claim feedback', () => {
     expect(result.current.access).toEqual(grace);
     expect(result.current.claimError).toBe(expectedMessage);
 
-    // Explicit Check again (refresh) during GRACE must not clear access to null / local: 'connecting'.
+    // Explicit Check again (refresh) during GRACE keeps access=grace mounted while signaling local: 'connecting'.
     let pending!: Promise<void>;
     act(() => { pending = result.current.refresh(); });
     expect(result.current.access).toEqual(grace);
-    expect(result.current.local).toBeUndefined();
+    expect(result.current.local).toBe('connecting');
 
     await act(async () => {
       resolveRefresh(grace);
       await pending;
     });
     expect(result.current.access).toEqual(grace);
+    expect(result.current.local).toBeUndefined();
     expect(result.current.claimError).toBe(expectedMessage);
   });
 
-  test('GRACE mode keeps access and claimError intact on offline resume, offline relay error, and 429, while still denying on 401', async () => {
+  test('GRACE mode keeps access and claimError intact on offline resume, offline relay error, and 429, while entering local offline and still denying on 401', async () => {
     const foreground = foregroundEvent();
     const invalid = 'This code is invalid or has expired. Ask for a new one.';
     jest.mocked(Messenger.refreshAccess)
@@ -548,23 +549,23 @@ describe('Account access claim feedback', () => {
     await act(async () => { await result.current.claim(inviteCode); });
     expect(result.current.claimError).toBe(invalid);
 
-    // Offline foreground resume in GRACE must keep access=grace and local=undefined (never bounce to offline ChatOverview).
+    // Offline foreground resume in GRACE keeps access=grace mounted while setting local='offline' so reconnect timers and Offline · Retry still work.
     await foreground();
     expect(result.current.access).toEqual(grace);
-    expect(result.current.local).toBeUndefined();
+    expect(result.current.local).toBe('offline');
     expect(result.current.claimError).toBe(invalid);
     expect(requireRelayAccess).toThrow();
 
-    // Offline/5xx relay error in GRACE must also keep access=grace and local=undefined.
+    // Offline/5xx relay error in GRACE keeps access=grace mounted with local='offline'.
     act(() => { result.current.onRelayError(new ApiError(503, 'unavailable')); });
     expect(result.current.access).toEqual(grace);
-    expect(result.current.local).toBeUndefined();
+    expect(result.current.local).toBe('offline');
     expect(result.current.claimError).toBe(invalid);
 
-    // 429 during foreground resume must not bounce off ActivationView to "Could not check access".
+    // 429 during foreground resume keeps access=grace mounted with local='offline'.
     await foreground();
     expect(result.current.access).toEqual(grace);
-    expect(result.current.local).toBeUndefined();
+    expect(result.current.local).toBe('offline');
     expect(result.current.claimError).toBe(invalid);
 
     // 401 denial must still revoke access and transition to denied.

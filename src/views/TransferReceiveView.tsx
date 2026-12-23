@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { BackHandler, Text, useWindowDimensions, View } from 'react-native';
+import { BackHandler, Platform, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import QRCode from 'react-native-qrcode-svg';
 import ActionButton, { ActionRow } from '../components/ActionButton';
@@ -154,6 +154,7 @@ export default function TransferReceiveView({ onBack, onDone }: Props) {
   cancelRef.current = cancel;
 
   useEffect(() => {
+    if (Platform.OS === 'web') return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       cancelRef.current();
       return true;

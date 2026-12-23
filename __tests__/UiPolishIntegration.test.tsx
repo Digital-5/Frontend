@@ -1,5 +1,5 @@
 import '../test/chatHost';
-import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { Alert, AppState, BackHandler, type AppStateStatus } from 'react-native';
 import * as Expo from 'expo';
 import * as Messenger from '../src/service/Messenger';
@@ -757,4 +757,69 @@ test('notification onEnable does not duplicate blocked-in-settings error when st
   expect(await screen.findByText('Notifications are blocked in device settings.')).toBeTruthy();
   expect(screen.getByText('Open settings')).toBeTruthy();
   expect(screen.queryByText('Allow notifications for D5 in Android settings and try again.')).toBeNull();
+});
+
+test('Android hardware Back inside AppShell on TransferReceiveView routes through cancelReceivingTransfer instead of being shadowed by AppShell', async () => {
+  jest.mocked(Messenger.getAccount).mockResolvedValue(null);
+  jest.mocked(Messenger.startReceivingTransfer).mockResolvedValue({
+    qr: 'd5-transfer://offer',
+    safetyCode: '1234 5678 9012 3456 7890',
+    identityKey: 'id-key-1',
+  });
+  jest.mocked(Messenger.completeReceivingTransfer).mockResolvedValue(null);
+  jest.mocked(Messenger.cancelReceivingTransfer).mockResolvedValue(undefined);
+
+  const listeners: Array<() => boolean> = [];
+  const backSpy = jest.spyOn(BackHandler, 'addEventListener').mockImplementation((_event, handler) => {
+    listeners.push(handler as () => boolean);
+    return {
+      remove: () => {
+        const idx = listeners.indexOf(handler as () => boolean);
+        if (idx >= 0) listeners.splice(idx, 1);
+      },
+    };
+  });
+
+  try {
+    render(<AppShell />);
+    await tap(await screen.findByText('Move from my old phone'));
+    await screen.findByText('Move your account');
+
+    // Simulate React Native LIFO BackHandler dispatch (most recently added listener first).
+    await act(async () => {
+      for (let i = listeners.length - 1; i >= 0; i -= 1) {
+        if (listeners[i]()) break;
+      }
+    });
+
+    expect(Messenger.cancelReceivingTransfer).toHaveBeenCalledTimes(1);
+    expect(await screen.findByLabelText('Username')).toBeTruthy();
+  } finally {
+    backSpy.mockRestore();
+  }
+});
+
+test('GRACE user who continued to ChatOverview sees Offline · Retry on transient offline error and recovers cleanly without relay deadlock', async () => {
+  const grace: AccountAccess = {
+    status: 1,
+    mode: 'GRACE',
+    canUseApp: true,
+    canInvite: false,
+    canClaimInvite: true,
+  };
+  jest.mocked(Messenger.refreshAccess)
+    .mockResolvedValueOnce(grace)
+    .mockResolvedValueOnce(grace);
+  jest.mocked(Messenger.pollMessages)
+    .mockRejectedValueOnce(new ApiError(0, 'offline'))
+    .mockResolvedValue(0);
+
+  render(<AppShell />);
+  await tap(await screen.findByText('Continue'));
+  expect(await screen.findByText('Offline · Retry')).toBeTruthy();
+
+  await tap(screen.getByText('Offline · Retry'));
+  await waitFor(() => {
+    expect(screen.queryByText('Offline · Retry')).toBeNull();
+  });
 });

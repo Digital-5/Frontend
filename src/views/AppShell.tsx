@@ -123,7 +123,8 @@ function AppContent({
   const fallbackContainerStyle = {
     flexGrow: 1,
     justifyContent: 'center' as const,
-    paddingHorizontal: 24,
+    paddingLeft: (insets.left ?? 0) + 24,
+    paddingRight: (insets.right ?? 0) + 24,
     paddingTop: insets.top + 24,
     paddingBottom: insets.bottom + 24,
     gap: 16,
@@ -159,7 +160,7 @@ function AppContent({
     access, local, accessFailure, isChecking, checking, pollNow, refresh: checkAccess,
     claim, claimError, onClaimEdit, onClaimFormUnmount, restore, onRelayError,
   } = useAccountAccess(account?.userId, recordError);
-  const accountUserId = access?.canUseApp ? account?.userId : undefined;
+  const accountUserId = !local && access?.canUseApp ? account?.userId : undefined;
   const localUserId = local ? account?.userId : accountUserId;
   const needsActivation = access?.canClaimInvite && (!access.canUseApp || (showActivation && currentView === 'chats'));
   // 'chats' also hosts signup and activation. Only known non-sensitive destinations may opt out.
@@ -275,7 +276,7 @@ function AppContent({
   }, [accountUserId, onRelayError, recordError]);
 
   useEffect(() => {
-    if (currentView === 'chats') return;
+    if (Platform.OS === 'web' || currentView === 'chats' || currentView === 'transferReceive') return;
     const back = BackHandler.addEventListener('hardwareBackPress', () => {
       setCurrentView(currentView === 'transferSend' ? 'profile' : 'chats');
       return true;
@@ -457,7 +458,7 @@ function AppContent({
         screenSecurity={security.setting}
         inboxActions={inboxActions}
         account={account}
-        isRestricted={!access?.canUseApp}
+        isRestricted={!accountUserId}
         invitationActions={access?.canInvite ? invitationActions : undefined}
         onActivateAccount={access?.canClaimInvite ? () => {
           setShowActivation(true);

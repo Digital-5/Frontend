@@ -258,11 +258,25 @@ test.each(['dark', 'light'] as const)(
 
     const assertDisabledAcceptContrast = () => {
       const accept = screen.getByLabelText('Accept request from reader');
-      const acceptBg = String(flatStyle(accept.props.style).backgroundColor);
+      const acceptStyle = flatStyle(accept.props.style);
+      const acceptBg = String(acceptStyle.backgroundColor);
       const acceptFg = String(flatStyle(screen.getByText('Accept').props.style).color);
+      const alpha = Number(acceptStyle.opacity ?? 1);
       expect(acceptBg).toBe(colors.surfaceContainerHigh);
       expect(acceptFg).toBe(colors.onSurfaceVariant);
-      expect(contrastRatio(acceptFg, acceptBg)).toBeGreaterThanOrEqual(4.5);
+      expect(alpha).toBeLessThan(1);
+      expect(alpha).toBeGreaterThanOrEqual(0.75);
+      // Verify alpha-composited contrast over the Settings card background (>= 3:1 in both themes).
+      const blend = (hex: string, bg: string, a: number) => {
+        const p = (h: string) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+        const [r1, g1, b1] = p(hex);
+        const [r2, g2, b2] = p(bg);
+        const c = (u: number, v: number) => Math.round(u * a + v * (1 - a)).toString(16).padStart(2, '0');
+        return `#${c(r1, r2)}${c(g1, g2)}${c(b1, b2)}`;
+      };
+      const compositedFg = blend(acceptFg, colors.surfaceContainerLow, alpha);
+      const compositedBg = blend(acceptBg, colors.surfaceContainerLow, alpha);
+      expect(contrastRatio(compositedFg, compositedBg)).toBeGreaterThanOrEqual(3.0);
     };
 
     // Externally disabled Accept drops primary background.

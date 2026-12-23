@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Share, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { palettes } from '../theme/lucidColors';
@@ -22,14 +22,11 @@ export const errorSummary = (details: string): string =>
 export default function ErrorDetails({ details, source = 'app', label, onError }: Props) {
   const styles = useStyles();
   const colors = palettes[useTheme()];
-  const [expanded, setExpanded] = useState(false);
+  const [expandedFor, setExpandedFor] = useState<string | null>(null);
+  const expanded = expandedFor === details;
   const summary = errorSummary(details);
   const canExpand = details.trim() !== summary.trim();
   const cardLabel = label ?? defaultLabels[source];
-
-  useEffect(() => {
-    setExpanded(false);
-  }, [details]);
 
   const share = () => {
     Share.share({ message: shareCounts[source] }).catch((e: unknown) => onError?.('Share error details', e));
@@ -68,7 +65,7 @@ export default function ErrorDetails({ details, source = 'app', label, onError }
           accessibilityLabel={`${expanded ? 'Collapse' : 'Expand'} ${cardLabel}`}
           accessibilityState={{ expanded }}
           aria-expanded={expanded}
-          onPress={() => setExpanded((value) => !value)}
+          onPress={() => setExpandedFor((current) => (current === details ? null : details))}
           style={styles.toggle}
         >
           <Ionicons

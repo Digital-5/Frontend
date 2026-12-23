@@ -4,26 +4,18 @@ import { AccessibilityInfo } from 'react-native';
 // Shared subscription avoids react-native-web's AccessibilityInfo handler-key
 // collision (handlers[fn.toString()]) when multiple components observe reduce motion.
 let cachedReducedMotion = false;
-let initialized = false;
+let generation = 0;
 let subscription: { remove?: () => void } | null = null;
 const listeners = new Set<(enabled: boolean) => void>();
 
 function notify(enabled: boolean) {
+  generation += 1;
   cachedReducedMotion = enabled;
   listeners.forEach((listener) => listener(enabled));
 }
 
 function startObserving() {
   if (subscription) return;
-  if (!initialized) {
-    initialized = true;
-    void AccessibilityInfo?.isReduceMotionEnabled?.()
-      ?.then((enabled) => {
-        if (listeners.size > 0) notify(Boolean(enabled));
-        else cachedReducedMotion = Boolean(enabled);
-      })
-      ?.catch(() => {});
-  }
   const sub = AccessibilityInfo?.addEventListener?.('reduceMotionChanged', notify);
   subscription = sub ?? null;
 }
@@ -44,10 +36,13 @@ export function useReducedMotion(): boolean {
     };
     listeners.add(onChange);
     startObserving();
+    const requestGen = generation;
     void AccessibilityInfo?.isReduceMotionEnabled?.()
       ?.then((enabled) => {
-        cachedReducedMotion = Boolean(enabled);
-        if (active) setReducedMotion(Boolean(enabled));
+        if (!active || requestGen !== generation) return;
+        const next = Boolean(enabled);
+        cachedReducedMotion = next;
+        setReducedMotion(next);
       })
       ?.catch(() => {});
     return () => {

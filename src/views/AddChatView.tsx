@@ -436,8 +436,10 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     justifyContent: 'center',
   },
   cameraMarker: {
-    width: 190,
-    height: 190,
+    height: '75%',
+    aspectRatio: 1,
+    maxWidth: 190,
+    maxHeight: 190,
     borderRadius: 20,
     borderWidth: 2,
     borderColor: 'rgba(255, 255, 255, 0.7)',
