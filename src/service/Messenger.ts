@@ -330,7 +330,9 @@ export function cancelInvitation() {
   });
 }
 
-const loadContacts = () => Local.read<StoredContact[]>(K.contacts, []);
+let contactEdits: Promise<unknown> = Promise.resolve();
+let pendingContactsSnapshot: StoredContact[] | null = null;
+const loadContacts = async () => pendingContactsSnapshot ?? Local.read<StoredContact[]>(K.contacts, []);
 const loadContact = async (peer: string) => (await loadContacts()).find(c => c.userId === peer);
 
 export async function getContacts(): Promise<Contact[]> {
@@ -376,22 +378,35 @@ async function failInterruptedSends(peer: string, self: string, generation: numb
   });
 }
 
-// Publish edits against the latest list without waiting for the ratchet queue.
-// Callers still need the actual write result, especially before changing a pin.
-async function editContact<T extends StoredContact | undefined>(peer: string, edit: (current?: Readonly<StoredContact>) => T) {
+// Serialize contact edits without waiting for the ratchet queue, and keep
+// uncommitted writes invisible to concurrent readers until storage commits.
+function editContact<T extends StoredContact | undefined>(
+  peer: string,
+  edit: (current?: Readonly<StoredContact>) => T,
+): Promise<T> {
   const generation = accountGeneration;
-  await loadContacts();
-  checkAccount(generation);
-  const contacts = Local.peek<StoredContact[]>(K.contacts) ?? [];
-  const index = contacts.findIndex(c => c.userId === peer);
-  const updated = edit(contacts[index]);
-  if (updated) {
-    const next = [...contacts];
-    next[index < 0 ? next.length : index] = updated;
-    await Local.write(K.contacts, next);
-    notify();
-  }
-  return updated;
+  const run = async (): Promise<T> => {
+    checkAccount(generation);
+    const contacts = await Local.read<StoredContact[]>(K.contacts, []);
+    checkAccount(generation);
+    const index = contacts.findIndex(c => c.userId === peer);
+    const updated = edit(contacts[index]);
+    if (updated) {
+      const next = [...contacts];
+      next[index < 0 ? next.length : index] = updated;
+      pendingContactsSnapshot = contacts;
+      try {
+        await Local.write(K.contacts, next);
+      } finally {
+        pendingContactsSnapshot = null;
+      }
+      notify();
+    }
+    return updated;
+  };
+  const nextEdit = contactEdits.then(run, run);
+  contactEdits = nextEdit.catch(() => undefined);
+  return nextEdit;
 }
 
 export async function markRead(peer: string) {
@@ -1706,6 +1721,7 @@ export function forgetMovedAccount(): Promise<void> {
   if (erasure) return erasure;
   erasingAccount = true;
   erasure = enqueue(async () => {
+    await contactEdits;
     const phase = await erasurePhase();
     if (phase !== 'files') {
       if (phase === null) await Store.saveValue(K.erasure, 'keys');

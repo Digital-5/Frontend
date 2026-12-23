@@ -117,14 +117,15 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
     setCheckingState(true);
     if (reset) {
       setRelayAccess(false);
-      setDecision(previous => previous?.userId === userId && (previous.local || previous.access?.canUseApp)
+      setDecision(previous => previous?.userId === userId
+        && (previous.local || (previous.access?.canUseApp && !previous.access.canClaimInvite))
         ? { userId, access: null, local: 'connecting' } : previous);
     }
     const reportClaimError = code !== undefined ? beginClaimFeedback() : undefined;
     try {
       const access = code === undefined ? await Messenger.refreshAccess() : await Messenger.claimInvite(code);
       if (latest.current !== request) return;
-      if (code === undefined && access.canUseApp) clearClaimFeedback();
+      if (code === undefined && !access.canClaimInvite) clearClaimFeedback();
       setRelayAccess(access.canUseApp);
       setDecision({ userId, access });
       rememberRestriction(userId, !access.canUseApp);

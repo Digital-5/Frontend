@@ -268,4 +268,93 @@ describe('AddChatView QR scanning', () => {
       paddingTop: 40,
     });
   });
+
+  test('guards handleCreateNewChat with busyRef against same-tick double-taps and submitEditing + press', async () => {
+    let resolveFirst!: () => void;
+    const onAdd = jest.fn()
+      .mockImplementationOnce(() => new Promise<void>((r) => { resolveFirst = r; }))
+      .mockImplementationOnce(() => Promise.resolve());
+    const onBusyChange = jest.fn();
+
+    render(<AddChatView onClose={jest.fn()} onAdd={onAdd} onBusyChange={onBusyChange} />);
+    const input = screen.getByTestId('add-chat-username');
+    const submit = screen.getByTestId('add-chat-submit');
+    fireEvent.changeText(input, 'alice99');
+
+    // Two same-tick invocations inside one act() before React re-renders stale `busy` state.
+    act(() => {
+      fireEvent(input, 'submitEditing');
+      fireEvent.press(submit);
+      fireEvent.press(submit);
+    });
+
+    // Flush microtasks so an unguarded second call would settle and prematurely call onBusyChange(false).
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(onAdd).toHaveBeenCalledWith('alice99');
+    expect(onBusyChange.mock.calls).toEqual([[true]]);
+
+    await act(async () => {
+      resolveFirst();
+    });
+    expect(onBusyChange.mock.calls).toEqual([[true], [false]]);
+  });
+
+  test('guards startScan with busyRef when pressed in the same tick as manual submit', async () => {
+    let resolveAdd!: () => void;
+    const onAdd = jest.fn(() => new Promise<void>((r) => { resolveAdd = r; }));
+    const onBusyChange = jest.fn();
+
+    render(<AddChatView onClose={jest.fn()} onAdd={onAdd} onBusyChange={onBusyChange} />);
+    fireEvent.changeText(screen.getByTestId('add-chat-username'), 'alice99');
+
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-submit'));
+      fireEvent.press(screen.getByTestId('add-chat-scan-qr'));
+    });
+
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('add-chat-scan-cancel')).toBeNull();
+    expect(onBusyChange.mock.calls).toEqual([[true]]);
+
+    await act(async () => {
+      resolveAdd();
+    });
+    expect(onBusyChange.mock.calls).toEqual([[true], [false]]);
+  });
+
+  test('guards onScanned with busyRef against concurrent QR callback while manual submit is busy', async () => {
+    (CameraView as any).isModernBarcodeScannerAvailable = true;
+    let resolveManual!: () => void;
+    const onAdd = jest.fn()
+      .mockImplementationOnce(() => new Promise<void>((r) => { resolveManual = r; }))
+      .mockImplementationOnce(() => Promise.resolve());
+    const onBusyChange = jest.fn();
+
+    render(<AddChatView onClose={jest.fn()} onAdd={onAdd} ownUsername="myname" onBusyChange={onBusyChange} />);
+
+    // Register modern scan listener, then start manual submit and fire QR callback concurrently.
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-scan-qr'));
+    });
+    expect(modernScanListener).toBeDefined();
+
+    fireEvent.changeText(screen.getByTestId('add-chat-username'), 'alice99');
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('add-chat-submit'));
+      modernScanListener?.({ data: 'd5:contact:v1?u=bob123' });
+    });
+
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(onAdd).toHaveBeenCalledWith('alice99');
+    expect(onBusyChange.mock.calls).toEqual([[true]]);
+
+    await act(async () => {
+      resolveManual();
+    });
+    expect(onBusyChange.mock.calls).toEqual([[true], [false]]);
+  });
 });

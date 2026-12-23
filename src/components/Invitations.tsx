@@ -68,15 +68,29 @@ export default function Invitations({ actions: { onLoad, onCreate, onCancel }, d
       toValue: 1, duration: 180, easing: Easing.out(Easing.quad),
       useNativeDriver: Platform.OS !== 'web', isInteraction: false,
     });
+    let active = true;
+    let listener: ReturnType<typeof AppState.addEventListener> | null = null;
+    const removeListener = () => {
+      listener?.remove();
+      listener = null;
+    };
     const finish = () => {
+      removeListener();
+      if (!active) return;
+      active = false;
       reveal.stop();
       codeOpacity.setValue(1);
     };
-    const listener = AppState.addEventListener('change', state => {
+    listener = AppState.addEventListener('change', state => {
       if (state !== 'active') finish();
     });
-    reveal.start();
-    return () => { listener.remove(); finish(); };
+    reveal.start((result) => {
+      removeListener();
+      if (!active) return;
+      active = false;
+      if (!result?.finished) codeOpacity.setValue(1);
+    });
+    return finish;
   }, [codeOpacity, disabled, invite, reduceMotion]);
 
   const expire = useCallback(() => {

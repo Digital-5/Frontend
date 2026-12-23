@@ -229,27 +229,110 @@ describe('waiting cancel guard and confirmation', () => {
     expect(screen.queryByText('Move cancelled. Your account still works on this phone.')).toBeNull();
   });
 
-  test('failed cancel clears the in-flight guard so a subsequent move can still be cancelled', async () => {
-    jest.mocked(Messenger.cancelTransfer)
-      .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce(undefined);
+  test('failed cancel stays in waiting with Back locked, shows inline alert, rechecks status, and allows retry', async () => {
+    const remove = jest.fn();
+    const backSpy = jest.spyOn(BackHandler, 'addEventListener').mockReturnValue({ remove });
+    try {
+      jest.mocked(Messenger.cancelTransfer)
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockResolvedValueOnce(undefined);
+      jest.mocked(Messenger.transferState)
+        .mockResolvedValueOnce('waiting')
+        .mockRejectedValueOnce(new Error('offline'));
+
+      await enterWaiting(60_000);
+      await tap('Cancel move');
+
+      expect(screen.queryByRole('header', { name: "The move didn't work" })).toBeNull();
+      expect(screen.queryByText(/still works on this phone/i)).toBeNull();
+      expect(screen.queryByText(/Move cancelled/i)).toBeNull();
+      const alert = screen.getByRole('alert');
+      expect(alert).toHaveTextContent('Could not cancel. Checking whether your account has already moved.');
+      expect(alert).toHaveProp('accessibilityLiveRegion', 'polite');
+      // Immediately rechecked transferState and kept Back locked.
+      expect(Messenger.transferState).toHaveBeenCalledTimes(2);
+      expect(screen.getByLabelText('Back')).toBeDisabled();
+      const hardwareBack = backSpy.mock.calls[backSpy.mock.calls.length - 1]?.[1];
+      expect(hardwareBack?.()).toBe(true);
+
+      // In-flight guard cleared so retrying Cancel move right from waiting succeeds.
+      await tap('Cancel move');
+      expect(Messenger.cancelTransfer).toHaveBeenCalledTimes(2);
+      expect(screen.getByText('Move cancelled. Your account still works on this phone.')).toBeTruthy();
+      expect(screen.getByLabelText('Back')).not.toBeDisabled();
+    } finally {
+      backSpy.mockRestore();
+    }
+  });
+
+  test('failed cancel after 401 takeover immediately rechecks and runs forgetMovedAccount -> onMoved', async () => {
+    jest.mocked(Messenger.cancelTransfer).mockRejectedValueOnce(new Error('401 unauthorized'));
+    jest.mocked(Messenger.transferState)
+      .mockResolvedValueOnce('waiting')
+      .mockResolvedValueOnce('moved');
+
     await enterWaiting(60_000);
     await tap('Cancel move');
-    expect(screen.getByRole('header', { name: "The move didn't work" })).toBeTruthy();
-    expect(screen.queryByText(/Move cancelled/i)).toBeNull();
 
-    await tap('Try again');
-    expect(screen.queryByText(/Move cancelled/i)).toBeNull();
+    expect(screen.queryByRole('header', { name: "The move didn't work" })).toBeNull();
+    expect(screen.queryByText(/still works on this phone/i)).toBeNull();
+    expect(Messenger.transferState).toHaveBeenCalledTimes(2);
+    expect(Messenger.forgetMovedAccount).toHaveBeenCalledTimes(1);
+    expect(onMoved).toHaveBeenCalledTimes(1);
+  });
 
-    jest.mocked(Messenger.approveTransfer).mockResolvedValueOnce({ expiresAt: Date.now() + 60_000 });
-    await tap('Scan code on new phone');
+  test('Check now joins an already in-flight background poll instead of silently returning', async () => {
+    let finishBackgroundPoll!: (state: 'waiting' | 'moved' | 'expired') => void;
+    jest.mocked(Messenger.transferState)
+      .mockResolvedValueOnce('waiting')
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockReturnValueOnce(new Promise(resolve => { finishBackgroundPoll = resolve; }));
+
+    await enterWaiting(3000);
+    // t=3000ms: expired and poll failed -> shows Check now.
+    await act(async () => { await jest.advanceTimersByTimeAsync(3000); });
+    expect(screen.getByLabelText('Check now')).toBeTruthy();
+
+    // t=6000ms: background interval starts poll #3 (still pending).
+    await act(async () => { jest.advanceTimersByTime(3000); });
+    expect(Messenger.transferState).toHaveBeenCalledTimes(3);
+    expect(screen.getByLabelText('Check now').props['aria-busy']).toBe(false);
+
+    // Tapping Check now while poll #3 is in flight sets busy and awaits poll #3 without starting poll #4.
+    act(() => { fireEvent.press(screen.getByLabelText('Check now')); });
+    expect(Messenger.transferState).toHaveBeenCalledTimes(3);
+    expect(screen.getByLabelText('Check now').props['aria-busy']).toBe(true);
+    expect(screen.getByLabelText('Check now')).toBeDisabled();
+
+    await act(async () => { finishBackgroundPoll('expired'); });
+    expect(screen.getByRole('header', { name: 'The move expired' })).toBeTruthy();
+  });
+
+  test('sub-second remaining time rounds up to 0:01 (not expired), and 0ms remaining with no poll failure shows Checking whether the move finished', async () => {
+    let finishBoundaryPoll!: (state: 'waiting' | 'moved' | 'expired') => void;
+    jest.mocked(Messenger.transferState)
+      .mockResolvedValueOnce('waiting')
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockReturnValueOnce(new Promise(resolve => { finishBoundaryPoll = resolve; }));
+
+    // 3400ms remaining: at t=3000ms, 400ms remains (would have rounded to 0 with Math.round!).
+    await enterWaiting(3400);
+    expect(screen.getByText('Approval expires in 0:04.')).toBeTruthy();
+
+    await act(async () => { await jest.advanceTimersByTimeAsync(3000); });
+    expect(screen.getByText('Approval expires in 0:01.')).toBeTruthy();
+    expect(screen.queryByText(/Approval time ended/)).toBeNull();
+    expect(screen.queryByLabelText('Check now')).toBeNull();
+
+    // Now test exact 0ms boundary while poll succeeds as 'waiting' (or is checking without failure).
+    jest.mocked(Messenger.transferState).mockResolvedValueOnce('waiting');
     await act(async () => {
-      fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data: 'fixture' });
+      finishBoundaryPoll('waiting');
+      await jest.advanceTimersByTimeAsync(3000);
     });
-    await tap('Codes match, move account');
-    await tap('Cancel move');
-    expect(Messenger.cancelTransfer).toHaveBeenCalledTimes(2);
-    expect(screen.getByText('Move cancelled. Your account still works on this phone.')).toBeTruthy();
+    expect(screen.queryByText(/Approval expires in 0:00/)).toBeNull();
+    expect(screen.getByText('Checking whether the move finished…')).toBeTruthy();
+    expect(screen.queryByText(/Approval time ended/)).toBeNull();
   });
 
   test('at 0:00 with unreachable server, shows post-expiry guidance and Check now while keeping Back blocked', async () => {

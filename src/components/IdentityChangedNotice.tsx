@@ -38,6 +38,7 @@ export default function IdentityChangedNotice({ name, fingerprint, timestamp }: 
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`${name}’s security code changed. ${expanded ? 'Hide' : 'Show'} safety number.`}
+          accessibilityState={{ expanded }}
           onPress={toggle}
           style={({ pressed }) => [styles.card, pressed && styles.cardPressed]}
         >

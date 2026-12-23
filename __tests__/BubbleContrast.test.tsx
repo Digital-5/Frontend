@@ -217,4 +217,19 @@ describe.each(['dark', 'light'] as const)('%s chat bubble contrast', mode => {
     expect(screen.queryByText('Saved on recipient’s device')).toBeNull();
     expect(screen.getByLabelText('Received photo, 12:00, Saved on this device')).toBeTruthy();
   });
+
+  it.each([
+    ['sending', 'time-outline', { pending: true }],
+    ['sent', 'checkmark', {}],
+    ['delivered', 'checkmark-done', { photo: { state: 'delivered', transfer: 'p' } }],
+    ['failed', 'alert-circle', { failed: true }],
+  ] satisfies [string, string, Partial<ChatMessage>][])('hides decorative %s MessageMeta glyph from the accessibility tree', async (_status, iconName, message) => {
+    await renderBubble(mode, message);
+    const icon = screen.UNSAFE_getAllByType(Ionicons).find(node => node.props.name === iconName)!;
+    expect(icon).toBeDefined();
+    expect(icon.props.accessible).toBe(false);
+    expect(icon.props.accessibilityElementsHidden).toBe(true);
+    expect(icon.props.importantForAccessibility).toBe('no-hide-descendants');
+    expect(icon.props['aria-hidden']).toBe(true);
+  });
 });

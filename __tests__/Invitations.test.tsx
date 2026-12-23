@@ -153,6 +153,50 @@ it('stops an in-flight fade when refreshing and does not animate the loaded code
   expect(screen.getByText(inviteCode)).toBeTruthy();
 });
 
+it('removes the reveal AppState listener as soon as the 180ms fade finishes while staying mounted', async () => {
+  let completeReveal: ((result: { finished: boolean }) => void) | undefined;
+  jest.mocked(Animated.timing).mockImplementationOnce(() => ({
+    start: jest.fn((cb?: (result: { finished: boolean }) => void) => { completeReveal = cb; }),
+    stop: jest.fn(),
+    reset: jest.fn(),
+  }));
+
+  await showInvitation('light', 60_000, createActions);
+  expect(AppState.addEventListener).not.toHaveBeenCalled();
+
+  await act(async () => { fireEvent.press(screen.getByRole('button', { name: 'Create invite code' })); });
+  expect(completeReveal).toBeDefined();
+  const addListener = jest.mocked(AppState.addEventListener);
+  expect(addListener).toHaveBeenCalledTimes(2);
+  const revealSubscription = addListener.mock.results[0].value;
+  const expirySubscription = addListener.mock.results[1].value;
+  expect(revealSubscription.remove).not.toHaveBeenCalled();
+  expect(expirySubscription.remove).not.toHaveBeenCalled();
+
+  act(() => { completeReveal?.({ finished: true }); });
+  expect(revealSubscription.remove).toHaveBeenCalledTimes(1);
+  expect(expirySubscription.remove).not.toHaveBeenCalled();
+  expect(screen.getByText(inviteCode)).toBeTruthy();
+});
+
+it('removes the reveal AppState listener immediately when backgrounding finishes the fade', async () => {
+  await showInvitation('light', 60_000, createActions);
+  await act(async () => { fireEvent.press(screen.getByRole('button', { name: 'Create invite code' })); });
+
+  const addListener = jest.mocked(AppState.addEventListener);
+  const [, onRevealAppState] = addListener.mock.calls[0];
+  const revealSubscription = addListener.mock.results[0].value;
+  const expirySubscription = addListener.mock.results[1].value;
+  const { stop } = jest.mocked(Animated.timing).mock.results[0].value;
+  const { setValue } = jest.mocked(Animated.Value).mock.results[0].value;
+
+  act(() => { onRevealAppState('background'); });
+  expect(stop).toHaveBeenCalledTimes(1);
+  expect(setValue).toHaveBeenLastCalledWith(1);
+  expect(revealSubscription.remove).toHaveBeenCalledTimes(1);
+  expect(expirySubscription.remove).not.toHaveBeenCalled();
+});
+
 it('refreshes copy feedback on repeat and restores the single-use label without hiding the code', async () => {
   await showInvitation('light', 60_000);
   await copy();

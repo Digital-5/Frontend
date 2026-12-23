@@ -18,12 +18,12 @@ type State = 'initial' | 'unknown' | 'unsupported' | 'stale' | { protectedInbox:
 type Operation = 'refresh' | 'enable' | `${'accept' | 'decline' | 'block'}:${string}`;
 
 const ACTION_GAP = 8;
-const ACTION_BASIS = 72;
+const ACTION_BASIS = 90;
 
 export default function InboxProtection({ actions, disabled = false }: { actions: InboxActions; disabled?: boolean }) {
   const styles = useStyles();
   const colors = palettes[useTheme()];
-  const { fontScale } = useWindowDimensions();
+  const { fontScale = 1 } = useWindowDimensions();
   const [contentWidth, setContentWidth] = useState(0);
   const onLayout = useCallback(({ nativeEvent }: LayoutChangeEvent) => {
     setContentWidth(nativeEvent.layout.width);
@@ -146,9 +146,9 @@ const useStyles = themedStyles(colors => StyleSheet.create({
   heading: { color: colors.onSurface, fontFamily: LucidFonts.interSemiBold },
   text: { color: colors.onSurfaceVariant, fontFamily: LucidFonts.interRegular },
   row: { flexDirection: 'row', flexWrap: 'wrap', gap: ACTION_GAP },
-  button: { minHeight: 48, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 10, paddingVertical: 8, borderRadius: 12, backgroundColor: colors.surfaceContainerHigh },
+  button: { minHeight: 48, justifyContent: 'center', alignItems: 'center', paddingStart: 16, paddingEnd: 30, paddingVertical: 8, borderRadius: 12, backgroundColor: colors.surfaceContainerHigh },
   label: { color: colors.primary, fontFamily: LucidFonts.interSemiBold, textAlign: 'center' },
-  decision: { flexGrow: 1, flexBasis: ACTION_BASIS, minHeight: 48, paddingHorizontal: 6, paddingVertical: 8 },
+  decision: { flexGrow: 1, flexBasis: ACTION_BASIS, minHeight: 48, paddingStart: 8, paddingEnd: 30, paddingVertical: 8 },
   stackedDecision: { flexBasis: '100%' },
   decisionLabel: { color: colors.onSurface, fontSize: 14, alignSelf: 'stretch', textAlign: 'center' },
   primary: { backgroundColor: colors.primary },

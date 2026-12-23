@@ -424,4 +424,38 @@ describe('PhotoViewerModal', () => {
     expect(screen.getByLabelText('Share photo').props.accessibilityState).toEqual({ busy: false, disabled: false });
     expect(screen.getByLabelText('Save photo').props.accessibilityState).toEqual({ busy: false, disabled: false });
   });
+
+  test('switching photos mid-save does not mark the newly displayed photo as saved', async () => {
+    let finishSave!: () => void;
+    jest.mocked(savePhotoToLibrary).mockReturnValue(new Promise<void>(resolve => { finishSave = resolve; }));
+
+    const { rerender } = render(
+      <PhotoViewerModal
+        visible
+        base64={SAMPLE_BASE64}
+        label="First photo"
+        onClose={jest.fn()}
+      />,
+    );
+
+    fireEvent.press(screen.getByLabelText('Save photo'));
+    expect(savePhotoToLibrary).toHaveBeenCalledWith(SAMPLE_BASE64);
+
+    // Switch to a different photo while the first save is still in flight.
+    rerender(
+      <PhotoViewerModal
+        visible
+        base64="/9j/SECOND=="
+        label="Second photo"
+        onClose={jest.fn()}
+      />,
+    );
+
+    await act(async () => { finishSave(); });
+
+    expect(screen.getByLabelText('Save photo')).toBeTruthy();
+    expect(screen.queryByLabelText('Photo saved')).toBeNull();
+    expect(screen.getByText('Save')).toBeTruthy();
+    expect(screen.queryByText('Saved')).toBeNull();
+  });
 });

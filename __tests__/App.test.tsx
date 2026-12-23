@@ -113,4 +113,40 @@ describe('App startup font gate', () => {
     expect(screen.getByTestId('safe-area-provider')).toBeTruthy();
     expect(screen.getByTestId('app-shell')).toBeTruthy();
   });
+
+  it('swallows SplashScreen.hideAsync rejections without an unhandled rejection', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      mockedUseFonts.mockReturnValue([true, null]);
+      mockedHideAsync.mockRejectedValueOnce(new Error('already hidden'));
+
+      await renderAsync(<App />);
+      await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+
+      expect(mockedHideAsync).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('app-shell')).toBeTruthy();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('swallows SplashScreen.preventAutoHideAsync rejections at module load without an unhandled rejection', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      mockedPreventAutoHideAsync.mockRejectedValueOnce(new Error('prevent failed'));
+      jest.isolateModules(() => {
+        require('../App');
+      });
+      await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

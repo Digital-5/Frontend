@@ -279,6 +279,46 @@ describe('SettingsView account access', () => {
     }
   });
 
+  it('keeps Retry registration mounted and busy when error clears during retry, never falsely showing Enabled', async () => {
+    const { props } = invitationSettings();
+    let finishRetry!: () => void;
+    let rerenderView!: (error: string, enabled?: boolean) => void;
+    const onEnable = jest.fn(() => {
+      // Mirrors AppShell: clears pushError as soon as retry starts while syncPushStatus is in flight.
+      rerenderView('', false);
+      return new Promise<void>(resolve => { finishRetry = resolve; });
+    });
+
+    const view = (error: string, enabled = false) => (
+      <SettingsView
+        {...props}
+        notifications={{ enabled, error, onEnable, permission: 'enabled' }}
+      />
+    );
+    const { rerender } = render(view('Relay unreachable', false));
+    rerenderView = (error, enabled = false) => rerender(view(error, enabled));
+    await screen.findByText('Reachable');
+
+    const retryButton = screen.getByRole('button', { name: 'Retry registration' });
+    act(() => { fireEvent.press(retryButton); });
+
+    expect(onEnable).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('Enabled on this device')).toBeNull();
+    const busyRetry = screen.getByRole('button', { name: 'Retry registration', busy: true });
+    expect(busyRetry).toBe(retryButton);
+    expect(busyRetry).toBeDisabled();
+
+    // Even after retry settles without setting enabled=true (e.g. failure with empty error), still not Enabled.
+    await act(async () => finishRetry());
+    expect(screen.queryByText('Enabled on this device')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Retry registration', busy: false })).toBeEnabled();
+
+    // Only once enabled=true and error='' does it show Enabled on this device.
+    rerender(view('', true));
+    expect(screen.getByText('Enabled on this device')).toBeTruthy();
+    expect(screen.queryByLabelText('Retry registration')).toBeNull();
+  });
+
   it('keeps the previous inbox mounted and locks decisions until refresh completes', async () => {
     const { props } = invitationSettings();
     const request = { senderId: 's1', username: 'reader', requestId: 'request-1' };
@@ -739,6 +779,48 @@ describe('SettingsView account access', () => {
     expect(toggle()).toBeEnabled();
   });
 
+  it('disables verbose delivery switch without onChange and shows polite Saving… and inline alert on save rejection', async () => {
+    const { props } = invitationSettings();
+    let rejectSave!: (err: Error) => void;
+    let resolveRetry!: () => void;
+    const onChangeVerboseDeliveryLabels = jest.fn<Promise<void>, [boolean]>()
+      .mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectSave = reject; }))
+      .mockImplementationOnce(() => new Promise<void>(resolve => { resolveRetry = resolve; }));
+
+    const { rerender } = render(<SettingsView {...props} />);
+    await screen.findByText('Reachable');
+    const toggle = () => screen.getByRole('switch', { name: 'Show verbose delivery status labels' });
+    expect(toggle()).toBeDisabled();
+    expect(toggle().props.accessibilityState).toEqual({ checked: false, disabled: true, busy: false });
+
+    rerender(<SettingsView {...props} onChangeVerboseDeliveryLabels={onChangeVerboseDeliveryLabels} />);
+    expect(toggle()).toBeEnabled();
+
+    const statusBefore = screen.getByTestId('verbose-delivery-status');
+    expect(statusBefore.props.accessibilityLiveRegion).toBe('polite');
+    expect(statusBefore).toHaveTextContent('');
+    expect(statusBefore.props.accessibilityRole).toBeUndefined();
+
+    act(() => { fireEvent(toggle(), 'valueChange', true); });
+    expect(screen.getByText('Saving…')).toBe(statusBefore);
+    expect(statusBefore.props.accessibilityRole).toBeUndefined();
+
+    await act(async () => { rejectSave(new Error('Storage full')); });
+    expect(screen.getByText('Could not save diagnostics setting.')).toBe(statusBefore);
+    expect(screen.getByRole('alert')).toBe(statusBefore);
+    expect(props.onError).toHaveBeenCalledWith('Save diagnostics setting', expect.any(Error));
+    expect(toggle()).toBeEnabled();
+
+    act(() => { fireEvent(toggle(), 'valueChange', true); });
+    expect(screen.getByText('Saving…')).toBe(statusBefore);
+    expect(statusBefore.props.accessibilityRole).toBeUndefined();
+
+    await act(async () => { resolveRetry(); });
+    expect(screen.getByTestId('verbose-delivery-status')).toBe(statusBefore);
+    expect(statusBefore).toHaveTextContent('');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it('uses distinct Clear labels in diagnostics and shows visible feedback if clearing crash report fails', async () => {
     const { props } = invitationSettings();
     jest.mocked(loadCrashReport).mockResolvedValueOnce('Fatal uncaught error: 1');
@@ -891,10 +973,30 @@ describe('Notifications permission lifecycle', () => {
     [{ granted: true, status: 'granted', canAskAgain: true }, 'enabled'],
     [{ granted: false, status: 'denied', canAskAgain: false }, 'blocked'],
     [{ granted: false, status: 'denied', canAskAgain: true }, 'denied'],
+    [{ granted: false, status: 'denied' }, 'denied'],
     [{ granted: false, status: 'undetermined', canAskAgain: true }, 'undetermined'],
   ] as const)('classifies getPermissionsAsync(%j) as %s', async (response, expected) => {
     jest.mocked(ExpoNotifications.getPermissionsAsync).mockResolvedValueOnce(response as never);
     await expect(readNotificationPermission()).resolves.toBe(expected);
+  });
+
+  it('returns undetermined from readNotificationPermission without requiring expo-notifications when push is unavailable', async () => {
+    const platformMock = jest.replaceProperty(Platform, 'OS', 'web');
+    const origExpoNotifications = jest.requireMock('expo-notifications');
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('expo-notifications', () => {
+          throw new Error('expo-notifications must not be loaded when pushAvailable is false');
+        });
+        const mod = require('../src/service/Notifications') as typeof import('../src/service/Notifications');
+        expect(mod.pushAvailable).toBe(false);
+        await expect(mod.readNotificationPermission()).resolves.toBe('undetermined');
+      });
+      expect(ExpoNotifications.getPermissionsAsync).not.toHaveBeenCalled();
+    } finally {
+      jest.doMock('expo-notifications', () => origExpoNotifications);
+      platformMock.restore();
+    }
   });
 
   it('never silently re-prompts when permission is blocked', async () => {
@@ -932,14 +1034,48 @@ describe('Notifications permission lifecycle', () => {
     expect(result).toEqual({ permission: 'denied', registered: false });
   });
 
-  it('separates token registration failure from permission denial', async () => {
+  it('separates token registration failure from permission denial and preserves cause and non-empty fallback error', async () => {
+    const relayError = new Error('Relay unreachable');
     jest.mocked(ExpoNotifications.getPermissionsAsync).mockResolvedValueOnce({
       granted: true, status: 'granted', canAskAgain: true,
     } as never);
-    jest.mocked(registerPushToken).mockRejectedValueOnce(new Error('Relay unreachable'));
+    jest.mocked(registerPushToken).mockRejectedValueOnce(relayError);
 
     const result = await syncPushStatus(false);
-    expect(result).toEqual({ permission: 'enabled', registered: false, error: 'Relay unreachable' });
+    expect(result).toEqual({
+      permission: 'enabled',
+      registered: false,
+      error: 'Relay unreachable',
+      cause: relayError,
+    });
+
+    const emptyError = new Error('');
+    jest.mocked(ExpoNotifications.getPermissionsAsync).mockResolvedValueOnce({
+      granted: true, status: 'granted', canAskAgain: true,
+    } as never);
+    jest.mocked(registerPushToken).mockRejectedValueOnce(emptyError);
+
+    const fallback = await syncPushStatus(false);
+    expect(fallback).toEqual({
+      permission: 'enabled',
+      registered: false,
+      error: 'Could not register notifications.',
+      cause: emptyError,
+    });
+
+    const unauthorized = new ApiError(401, '');
+    jest.mocked(ExpoNotifications.getPermissionsAsync).mockResolvedValueOnce({
+      granted: true, status: 'granted', canAskAgain: true,
+    } as never);
+    jest.mocked(registerPushToken).mockRejectedValueOnce(unauthorized);
+
+    const authFailure = await syncPushStatus(false);
+    expect(authFailure).toEqual({
+      permission: 'enabled',
+      registered: false,
+      error: 'Could not register notifications.',
+      cause: unauthorized,
+    });
   });
 
   it('registers token and returns enabled + registered when granted', async () => {

@@ -1,9 +1,12 @@
+import { Children, isValidElement, type ReactNode } from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import { FlatList, Modal, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions } from 'react-native';
 import { BlurView } from 'expo-blur';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import ChatOverview, { formatChatListTime, type Chat } from '../src/views/ChatOverview';
+
+let mockScrollViewMountSeq = 0;
 
 jest.mock('react-native', () => {
   const React = require('react');
@@ -13,7 +16,10 @@ jest.mock('react-native', () => {
     Image: 'Image',
     TextInput: 'TextInput',
     ActivityIndicator: 'ActivityIndicator',
-    ScrollView: 'ScrollView',
+    ScrollView: ({ children, ...props }: any) => {
+      const [mountId] = React.useState(() => ++mockScrollViewMountSeq);
+      return React.createElement('ScrollView', { ...props, mountId }, children);
+    },
     Modal: ({ visible, children, ...props }: any) =>
       React.createElement('Modal', { visible, ...props }, visible ? children : null),
     TouchableOpacity: 'TouchableOpacity',
@@ -115,6 +121,7 @@ function renderOverview(overrides: Partial<Parameters<typeof ChatOverview>[0]> =
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockScrollViewMountSeq = 0;
   latestOnBarcodeScanned = undefined;
   (CameraView as any).isModernBarcodeScannerAvailable = false;
   jest.mocked(useSafeAreaInsets).mockReturnValue({ top: 0, bottom: 0, left: 0, right: 0 });
@@ -488,5 +495,170 @@ describe('ChatOverview large-text safety', () => {
     expect(StyleSheet.flatten(screen.UNSAFE_getByType(FlatList).props.contentContainerStyle)).toMatchObject({
       paddingTop: 100,
     });
+  });
+
+  it('prevents chatName 0px collapse and chatMeta overflow with Code changed chip and Yesterday at 320px/360px 2x', () => {
+    for (const width of [320, 360]) {
+      jest.mocked(useWindowDimensions).mockReturnValue({ width, height: 640, scale: 2, fontScale: 2 });
+      const { unmount } = renderOverview({
+        chats: [
+          makeChat({
+            uuid: 'p-moved',
+            name: 'Alice',
+            timestamp: 'Yesterday',
+            movedRecently: true,
+          }),
+          makeChat({
+            uuid: 'p-plain',
+            name: 'Bob',
+            username: 'bob',
+            timestamp: 'Yesterday',
+            movedRecently: false,
+          }),
+        ],
+      });
+
+      const movedName = screen.getByText('Alice');
+      const movedNameStyle = StyleSheet.flatten(movedName.props.style);
+      // Must NOT use `flex: 0` (RN Web compiles `flex: 0` to `flex-basis: 0%`, collapsing chatName to 0px).
+      expect(movedNameStyle.flex).toBeUndefined();
+      expect(movedNameStyle).toMatchObject({
+        flexGrow: 0,
+        flexShrink: 1,
+        flexBasis: 'auto',
+        minWidth: 0,
+      });
+
+      const plainNameStyle = StyleSheet.flatten(screen.getByText('Bob').props.style);
+      expect(plainNameStyle.flex).toBeUndefined();
+      expect(plainNameStyle).toMatchObject({
+        flexGrow: 1,
+        flexShrink: 1,
+        flexBasis: 'auto',
+        minWidth: 0,
+      });
+
+      const chatMeta = movedName.parent!;
+      expect(StyleSheet.flatten(chatMeta.props.style)).toMatchObject({
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        minWidth: 0,
+      });
+
+      const chatContent = chatMeta.parent!;
+      expect(StyleSheet.flatten(chatContent.props.style)).toMatchObject({
+        flex: 1,
+        minWidth: 0,
+      });
+
+      const chatOpen = chatContent.parent!;
+      expect(chatOpen.type).toBe(Pressable);
+      const chatOpenStyle = typeof chatOpen.props.style === 'function'
+        ? StyleSheet.flatten(chatOpen.props.style({ pressed: false }))
+        : StyleSheet.flatten(chatOpen.props.style);
+      expect(chatOpenStyle).toMatchObject({
+        flex: 1,
+        minWidth: 0,
+      });
+
+      const chipText = screen.getByText('Code changed');
+      expect(StyleSheet.flatten(chipText.props.style)).toMatchObject({
+        flexShrink: 1,
+      });
+      const movedChip = chipText.parent!;
+      expect(StyleSheet.flatten(movedChip.props.style)).toMatchObject({
+        flexShrink: 1,
+        minWidth: 0,
+        maxWidth: '100%',
+      });
+
+      const timestamps = screen.getAllByText('Yesterday');
+      expect(timestamps).toHaveLength(2);
+      for (const ts of timestamps) {
+        expect(StyleSheet.flatten(ts.props.style)).toMatchObject({
+          flexShrink: 1,
+          maxWidth: '100%',
+        });
+      }
+
+      unmount();
+    }
+  });
+
+  it('uses distinct ScrollView keys across options, clear, and delete actionSheet branches to reset scroll', async () => {
+    const findElementKeyByType = (node: ReactNode, targetType: unknown): string | null | undefined => {
+      let found: string | null | undefined;
+      const visit = (current: ReactNode) => {
+        if (found !== undefined || !isValidElement<{ children?: ReactNode }>(current)) return;
+        if (current.type === targetType) {
+          found = current.key;
+          return;
+        }
+        Children.forEach(current.props.children, visit);
+      };
+      Children.forEach(node, visit);
+      return found;
+    };
+
+    const getActionModal = () =>
+      screen.UNSAFE_getAllByType(Modal).find((m) => m.props.transparent === true)!;
+    const getScrollMountId = () =>
+      screen.UNSAFE_getByType(ScrollView).findByType('ScrollView' as any).props.mountId as number;
+
+    renderOverview({ chats: [makeChat({ name: 'Alice' })] });
+
+    // Open options sheet
+    await act(async () => {
+      fireEvent.press(screen.getByRole('button', { name: 'Chat options for Alice' }));
+    });
+    const optionsKey = findElementKeyByType(getActionModal().props.children, ScrollView);
+    const optionsMountId = getScrollMountId();
+    expect(optionsKey).toBe('options');
+
+    // Transition Options -> Clear confirmation: key must change and ScrollView must remount
+    await act(async () => {
+      fireEvent.press(screen.getByText('Clear chat history'));
+    });
+    const clearKey = findElementKeyByType(getActionModal().props.children, ScrollView);
+    const clearMountId = getScrollMountId();
+    expect(clearKey).toBe('confirm-clear');
+    expect(clearKey).not.toBe(optionsKey);
+    expect(clearMountId).toBeGreaterThan(optionsMountId);
+
+    // Dismiss, reopen options, transition Options -> Delete confirmation
+    await act(async () => {
+      fireEvent.press(screen.getByText('Cancel'));
+    });
+    await act(async () => {
+      fireEvent.press(screen.getByRole('button', { name: 'Chat options for Alice' }));
+    });
+    const reopenedOptionsMountId = getScrollMountId();
+    await act(async () => {
+      fireEvent.press(screen.getByText('Delete chat'));
+    });
+    const deleteKey = findElementKeyByType(getActionModal().props.children, ScrollView);
+    const deleteMountId = getScrollMountId();
+    expect(deleteKey).toBe('confirm-delete');
+    expect(deleteKey).not.toBe(optionsKey);
+    expect(deleteKey).not.toBe(clearKey);
+    expect(deleteMountId).toBeGreaterThan(reopenedOptionsMountId);
+  });
+
+  it('omits overflow: hidden from actionSheet ScrollView style so Fabric/Yoga scrolling is not blocked', async () => {
+    renderOverview({ chats: [makeChat({ name: 'Alice' })] });
+
+    await act(async () => {
+      fireEvent.press(screen.getByRole('button', { name: 'Chat options for Alice' }));
+    });
+    const optionsStyle = StyleSheet.flatten(screen.UNSAFE_getByType(ScrollView).props.style);
+    expect(optionsStyle.overflow).not.toBe('hidden');
+    expect(optionsStyle.overflow).toBeUndefined();
+
+    await act(async () => {
+      fireEvent.press(screen.getByText('Clear chat history'));
+    });
+    const confirmStyle = StyleSheet.flatten(screen.UNSAFE_getByType(ScrollView).props.style);
+    expect(confirmStyle.overflow).not.toBe('hidden');
+    expect(confirmStyle.overflow).toBeUndefined();
   });
 });

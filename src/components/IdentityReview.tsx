@@ -13,7 +13,7 @@ import { themedStyles, useTheme } from '../theme/useTheme';
 const ERROR_COPY =
   'Could not complete the check. Review the current code and message status before trying again.';
 
-type ActiveAction = 'compare' | 'match' | 'mismatch' | 'cancelHeld' | null;
+type MutatingAction = 'match' | 'mismatch' | 'cancelHeld';
 type MismatchNotice = { cancelledCount: number } | null;
 
 export type IdentityReviewProps = {
@@ -56,14 +56,17 @@ export function IdentityReview({
   const insets = useSafeAreaInsets();
   const [review, setReview] = useState<IdentityComparison>();
   const [error, setError] = useState('');
-  const [activeAction, setActiveAction] = useState<ActiveAction>(null);
+  const [mutatingAction, setMutatingAction] = useState<MutatingAction | null>(null);
+  const [comparing, setComparing] = useState(false);
   const [internalOpen, setInternalOpen] = useState(false);
   const [mismatchNotice, setMismatchNotice] = useState<MismatchNotice>(null);
 
-  const working = useRef(false);
+  const mutatingRef = useRef<MutatingAction | null>(null);
+  const compareSessionRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const sessionRef = useRef(0);
   const hasFetchedForOpen = useRef(false);
+  const pendingOpenFetchRef = useRef(false);
   const reviewRef = useRef(review);
   reviewRef.current = review;
   const onCompareRef = useRef(onCompare);
@@ -80,31 +83,36 @@ export function IdentityReview({
 
   const isControlled = open !== undefined;
   const modalVisible = isControlled ? open : internalOpen;
-  const busy = activeAction !== null;
+  const busy = comparing || mutatingAction !== null;
+  const modalDismissLocked = mutatingAction === 'match' || mutatingAction === 'mismatch';
 
-  const run = useCallback(async (actionName: Exclude<ActiveAction, null>, action: () => Promise<void>) => {
-    if (working.current) return;
-    working.current = true;
-    setActiveAction(actionName);
+  const runMutating = useCallback(async (actionName: MutatingAction, action: (session: number) => Promise<void>) => {
+    if (mutatingRef.current !== null || compareSessionRef.current !== null) return;
+    mutatingRef.current = actionName;
+    setMutatingAction(actionName);
     setError('');
     const session = sessionRef.current;
     try {
-      await action();
+      await action(session);
     } catch {
       if (mountedRef.current && session === sessionRef.current) {
         setReview(undefined);
         setError(ERROR_COPY);
       }
     } finally {
-      working.current = false;
-      if (mountedRef.current) setActiveAction(null);
+      mutatingRef.current = null;
+      if (mountedRef.current) setMutatingAction(null);
     }
   }, []);
 
   const compare = useCallback(async (openAfter: boolean) => {
+    if (mutatingRef.current !== null || compareSessionRef.current !== null) return;
     const session = sessionRef.current;
+    compareSessionRef.current = session;
+    setComparing(true);
+    setError('');
     setMismatchNotice(null);
-    await run('compare', async () => {
+    try {
       const result = await onCompareRef.current();
       if (!mountedRef.current || session !== sessionRef.current) return;
       setReview(result);
@@ -112,32 +120,75 @@ export function IdentityReview({
         setInternalOpen(true);
         onOpenChangeRef.current?.(true);
       }
-    });
-  }, [run]);
+    } catch {
+      if (mountedRef.current && session === sessionRef.current) {
+        setReview(undefined);
+        setError(ERROR_COPY);
+      }
+    } finally {
+      if (compareSessionRef.current === session) {
+        compareSessionRef.current = null;
+        if (mountedRef.current) setComparing(false);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     if (open === true) {
       if (reviewRef.current) {
         hasFetchedForOpen.current = true;
+        pendingOpenFetchRef.current = false;
         return;
       }
       if (!hasFetchedForOpen.current) {
+        if (mutatingRef.current !== null) {
+          pendingOpenFetchRef.current = true;
+          return;
+        }
+        if (compareSessionRef.current !== null) {
+          hasFetchedForOpen.current = true;
+          pendingOpenFetchRef.current = false;
+          return;
+        }
         hasFetchedForOpen.current = true;
+        pendingOpenFetchRef.current = false;
         void compare(false);
       }
     } else if (open === false) {
       hasFetchedForOpen.current = false;
+      pendingOpenFetchRef.current = false;
       sessionRef.current += 1;
+      if (compareSessionRef.current !== null) {
+        compareSessionRef.current = null;
+        setComparing(false);
+      }
       setReview(undefined);
       setError('');
       setInternalOpen(false);
     }
   }, [open, compare]);
 
+  useEffect(() => {
+    if (open !== true || mutatingAction !== null || !pendingOpenFetchRef.current) return;
+    pendingOpenFetchRef.current = false;
+    if (reviewRef.current || hasFetchedForOpen.current) return;
+    if (compareSessionRef.current !== null) {
+      hasFetchedForOpen.current = true;
+      return;
+    }
+    hasFetchedForOpen.current = true;
+    void compare(false);
+  }, [open, mutatingAction, compare]);
+
   const closeModal = useCallback(() => {
-    if (working.current) return;
+    if (mutatingRef.current === 'match' || mutatingRef.current === 'mismatch') return;
     sessionRef.current += 1;
+    if (compareSessionRef.current !== null) {
+      compareSessionRef.current = null;
+      setComparing(false);
+    }
     hasFetchedForOpen.current = false;
+    pendingOpenFetchRef.current = false;
     setReview(undefined);
     setError('');
     setInternalOpen(false);
@@ -213,7 +264,7 @@ export function IdentityReview({
                 <ActionButton
                   label="Compare security codes"
                   icon="verify"
-                  busy={activeAction === 'compare'}
+                  busy={comparing}
                   disabled={busy}
                   deferBusyFeedback
                   onPress={() => void compare(true)}
@@ -222,10 +273,10 @@ export function IdentityReview({
                   <ActionButton
                     label="Cancel held messages"
                     variant="secondary"
-                    busy={activeAction === 'cancelHeld'}
+                    busy={mutatingAction === 'cancelHeld'}
                     disabled={busy}
                     deferBusyFeedback
-                    onPress={() => void run('cancelHeld', onCancelHeld)}
+                    onPress={() => void runMutating('cancelHeld', () => onCancelHeld())}
                   />
                 )}
               </View>
@@ -237,6 +288,13 @@ export function IdentityReview({
               <Text accessibilityRole="alert" style={styles.errorText}>
                 {error}
               </Text>
+              <View style={styles.dismissRow}>
+                <ActionButton
+                  label="Dismiss"
+                  variant="inline"
+                  onPress={() => setError('')}
+                />
+              </View>
             </View>
           )}
         </View>
@@ -294,12 +352,12 @@ export function IdentityReview({
                     <ActionButton
                       label={matchLabel}
                       icon="verify"
-                      busy={activeAction === 'match'}
+                      busy={mutatingAction === 'match'}
                       disabled={busy}
                       deferBusyFeedback
-                      onPress={() => void run('match', async () => {
+                      onPress={() => void runMutating('match', async (session) => {
                         await onMatch(review);
-                        if (!mountedRef.current) return;
+                        if (!mountedRef.current || session !== sessionRef.current) return;
                         hasFetchedForOpen.current = false;
                         setMismatchNotice(null);
                         setReview(undefined);
@@ -311,13 +369,13 @@ export function IdentityReview({
                       label={mismatchLabel}
                       variant="danger"
                       icon="warning"
-                      busy={activeAction === 'mismatch'}
+                      busy={mutatingAction === 'mismatch'}
                       disabled={busy}
                       deferBusyFeedback
-                      onPress={() => void run('mismatch', async () => {
+                      onPress={() => void runMutating('mismatch', async (session) => {
                         const cancelledCount = review.heldIds.length;
                         await onMismatch(review);
-                        if (!mountedRef.current) return;
+                        if (!mountedRef.current || session !== sessionRef.current) return;
                         hasFetchedForOpen.current = false;
                         setReview(undefined);
                         setInternalOpen(false);
@@ -328,20 +386,20 @@ export function IdentityReview({
                     <ActionButton
                       label="Not now"
                       variant="link"
-                      disabled={busy}
+                      disabled={modalDismissLocked}
                       deferBusyFeedback
                       onPress={closeModal}
                     />
                   </View>
                 </>
-              ) : activeAction === 'compare' ? (
+              ) : comparing || (error === '' && mutatingAction !== null) ? (
                 <View style={styles.loadingBlock}>
                   <ActivityIndicator size="small" color={colors.primary} />
                   <Text style={styles.loadingText}>Loading security codes…</Text>
                   <ActionButton
                     label="Not now"
                     variant="link"
-                    disabled={busy}
+                    disabled={modalDismissLocked}
                     deferBusyFeedback
                     onPress={closeModal}
                   />
@@ -358,7 +416,7 @@ export function IdentityReview({
                   <ActionButton
                     label="Not now"
                     variant="link"
-                    disabled={busy}
+                    disabled={modalDismissLocked}
                     deferBusyFeedback
                     onPress={closeModal}
                   />

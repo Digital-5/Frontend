@@ -19,8 +19,10 @@ function useWindowMetrics() {
   return useDimensions();
 }
 
+const MAX_CARD_WIDTH = 440;
+
 function getResponsiveLayout(width: number, fontScale: number) {
-  const effectiveWidth = width / Math.max(1, fontScale);
+  const effectiveWidth = Math.min(width, MAX_CARD_WIDTH) / Math.max(1, fontScale);
   if (effectiveWidth < 280) {
     return { fontSize: 13, letterSpacing: 0.4, lineHeight: 20, groupsPerRow: 2 };
   }
@@ -123,6 +125,7 @@ const styles = StyleSheet.create({
   },
   row: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'space-evenly',
     gap: 6,
   },

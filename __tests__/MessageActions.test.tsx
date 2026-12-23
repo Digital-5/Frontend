@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import { Alert, StyleSheet } from 'react-native';
+import { Alert, Platform, StyleSheet } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import ChatView from '../src/views/ChatView';
 import ChatOverview, { type Chat } from '../src/views/ChatOverview';
@@ -18,7 +18,8 @@ jest.mock('react-native', () => {
     ActivityIndicator: 'ActivityIndicator',
     KeyboardAvoidingView: 'View',
     ScrollView: 'View',
-    Modal: ({ visible, children }: any) => (visible ? children : null),
+    Modal: ({ visible, children, ...rest }: any) =>
+      React.createElement('Modal', { visible, ...rest }, visible ? children : null),
     TouchableOpacity: 'TouchableOpacity',
     Pressable: 'Pressable',
     FlatList: ({ data, renderItem, ListHeaderComponent, ListEmptyComponent }: any) => React.createElement(
@@ -32,11 +33,20 @@ jest.mock('react-native', () => {
     ),
     StyleSheet: {
       create: (s: unknown) => s,
-      flatten: (s: unknown) => s,
+      flatten: (s: unknown) =>
+        [s]
+          .flat(Infinity)
+          .filter(Boolean)
+          .reduce((acc: Record<string, unknown>, item) => ({ ...acc, ...(item as object) }), {}),
       absoluteFillObject: {},
       hairlineWidth: 1,
     },
-    Platform: { OS: 'android', select: (options: { android: string }) => options.android },
+    Platform: {
+      OS: 'android',
+      select(options: Record<string, unknown>) {
+        return options[this.OS] ?? options.default;
+      },
+    },
     Keyboard: { addListener: () => ({ remove() {} }) },
     Alert: { alert: jest.fn() },
     useColorScheme: () => 'dark',
@@ -67,13 +77,23 @@ jest.mock('../src/components', () => ({
   Icon: 'Icon',
   IdentityChangedNotice: () => null,
   SafetyNumber: () => null,
-  ChatHeader: ({ onOpenProfile }: any) =>
-    require('react').createElement('TouchableOpacity', {
-      accessible: true,
-      accessibilityRole: 'button',
-      accessibilityLabel: 'Open contact profile',
-      onPress: onOpenProfile,
-    }),
+  ChatHeader: ({ onOpenProfile, onPressIdentity }: any) =>
+    require('react').createElement(
+      'View',
+      {},
+      require('react').createElement('TouchableOpacity', {
+        accessible: true,
+        accessibilityRole: 'button',
+        accessibilityLabel: 'Open contact profile',
+        onPress: onOpenProfile,
+      }),
+      require('react').createElement('TouchableOpacity', {
+        accessible: true,
+        accessibilityRole: 'button',
+        accessibilityLabel: 'Open identity review',
+        onPress: onPressIdentity,
+      }),
+    ),
 }));
 jest.mock('../src/components/PhotoAction', () => ({ PhotoAction: () => null }));
 jest.mock('../src/views/AddChatView', () => () => null);
@@ -134,6 +154,7 @@ function renderChat(messages: ChatMessage[], overrides: Partial<Parameters<typeo
 
 beforeEach(() => {
   jest.clearAllMocks();
+  Platform.OS = 'android';
 });
 
 describe('ChatView message actions', () => {
@@ -206,6 +227,30 @@ describe('ChatView message actions', () => {
     await tap(screen.getByText('Delete locally'));
     expect(Alert.alert).toHaveBeenCalledWith('Message', 'Could not delete this message.');
     expect(JSON.stringify(jest.mocked(Alert.alert).mock.calls)).not.toContain('/private/secret/chat.db');
+  });
+
+  it('does not show an alert if Delete locally rejects after ChatView unmounts', async () => {
+    let rejectDelete!: (err: Error) => void;
+    const onDeleteMessage = jest.fn(() => new Promise<void>((_resolve, reject) => { rejectDelete = reject; }));
+    const { unmount } = render(
+      <ChatView
+        {...chatProps}
+        chatPartnerName="Alice"
+        messages={[textMsg({ id: 'm-unmount-del', text: 'Delete before unmount' })]}
+        peer="peer-1"
+        onDeleteMessage={onDeleteMessage}
+      />,
+    );
+
+    await longPress(screen.getByText('Delete before unmount'));
+    fireEvent.press(screen.getByText('Delete locally'));
+    expect(onDeleteMessage).toHaveBeenCalledWith('peer-1', 'm-unmount-del');
+
+    unmount();
+    await act(async () => {
+      rejectDelete(new Error('db closed'));
+    });
+    expect(Alert.alert).not.toHaveBeenCalled();
   });
 
   it('long-pressing a PhotoBubble shows Reply and Delete locally without Copy text', async () => {
@@ -309,6 +354,36 @@ describe('ChatView message actions', () => {
     expect(bubble().props.disabled).toBe(false);
   });
 
+  it('clears retryExact while actively retrying so verbose mode never shows "sending — tap to retry"', async () => {
+    let rejectRetry!: (err: Error) => void;
+    const onRetry = jest.fn(() => new Promise<void>((_resolve, reject) => { rejectRetry = reject; }));
+    renderChat(
+      [textMsg({
+        id: 'm-exact',
+        text: 'Uncertain msg',
+        isSent: true,
+        textOutcome: 'delivery uncertain',
+        retryExact: true,
+      })],
+      { onRetry, verboseDeliveryLabels: true },
+    );
+
+    expect(screen.getByText(/delivery uncertain — tap to retry/)).toBeTruthy();
+
+    const bubble = () => screen.getByTestId('message-row-m-exact').findByType('Pressable' as any);
+    fireEvent.press(bubble());
+    expect(onRetry).toHaveBeenCalledWith('peer-1', 'm-exact');
+
+    expect(screen.getByText(/\bsending\b/)).toBeTruthy();
+    expect(screen.queryByText(/sending — tap to retry/)).toBeNull();
+    expect(screen.queryByText(/tap to retry/)).toBeNull();
+
+    await act(async () => {
+      rejectRetry(new Error('retry failed'));
+    });
+    expect(screen.getByText(/delivery uncertain — tap to retry/)).toBeTruthy();
+  });
+
   it('renders a distinct alert error state with Retry and disables Send when loadError is set', async () => {
     const onRetryLoad = jest.fn();
     const { onSend } = renderChat([], {
@@ -381,6 +456,115 @@ describe('ChatView message actions', () => {
     // Escape from profile closes the modal completely.
     fireEvent(screen.getByText('Safety number'), 'accessibilityEscape');
     expect(screen.queryByText('Safety number')).toBeNull();
+  });
+
+  it('defers opening the identity modal until Profile modal onDismiss on iOS, opens directly on Android, and centers Compare security codes', async () => {
+    const onCompare = jest.fn(async () => ({
+      peer: 'peer-1',
+      ownFingerprint: '11111 22222',
+      fingerprint: '33333 44444',
+      revision: 1,
+      heldIds: [],
+    }));
+    const trust = { ...chatProps.trust, onCompare };
+
+    // iOS: defer until Profile PrivacyModal onDismiss fires
+    Platform.OS = 'ios';
+    const { unmount } = render(
+      <ChatView
+        {...chatProps}
+        chatPartnerName="Alice"
+        messages={[textMsg()]}
+        peer="peer-1"
+        trust={trust}
+        onReadProtection={async () => false}
+        onReadGrant={async () => false}
+      />,
+    );
+
+    await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+    const compareButton = screen.getByLabelText('Compare security codes');
+    expect(StyleSheet.flatten(compareButton.props.style).alignSelf).toBe('center');
+
+    // Find the currently visible Profile Modal before dismissing it
+    const profileModal = screen.UNSAFE_getAllByType('Modal' as any).find((m) => m.props.visible);
+    expect(profileModal).toBeDefined();
+
+    await tap(compareButton);
+    // Profile modal closed, identity modal NOT yet open on iOS!
+    expect(screen.queryByText('Safety number')).toBeNull();
+    expect(onCompare).not.toHaveBeenCalled();
+    expect(screen.queryByText('Codes match — verify')).toBeNull();
+
+    // Once iOS finishes dismissing the Profile modal, onDismiss opens the identity modal.
+    await act(async () => {
+      profileModal!.props.onDismiss?.();
+    });
+    expect(onCompare).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText('Codes match — verify')).toBeTruthy();
+
+    // Closing identity modal and later closing profile normally must NOT re-open identity modal on onDismiss.
+    await tap(screen.getByText('Not now'));
+    expect(screen.queryByText('Codes match — verify')).toBeNull();
+    await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+    await tap(screen.getByText('Close'));
+    await act(async () => {
+      profileModal!.props.onDismiss?.();
+    });
+    expect(onCompare).toHaveBeenCalledTimes(1);
+    unmount();
+
+    // Android: opens identity modal directly without waiting for onDismiss.
+    Platform.OS = 'android';
+    onCompare.mockClear();
+    renderChat([textMsg()], {
+      trust,
+      onReadProtection: async () => false,
+      onReadGrant: async () => false,
+    });
+    await tap(screen.getByRole('button', { name: 'Open contact profile' }));
+    await tap(screen.getByLabelText('Compare security codes'));
+    expect(screen.queryByText('Safety number')).toBeNull();
+    expect(onCompare).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText('Codes match — verify')).toBeTruthy();
+  });
+
+  it('remounts IdentityReview when peer changes so stale mismatch notices cannot leak between peers', async () => {
+    const onCompare = jest.fn(async () => ({
+      peer: 'peer-1',
+      ownFingerprint: '11111 22222',
+      fingerprint: '33333 44444',
+      revision: 1,
+      heldIds: [],
+    }));
+    const onMismatch = jest.fn(async () => {});
+    const trust = { ...chatProps.trust, onCompare, onMismatch };
+
+    const { rerender } = render(
+      <ChatView
+        {...chatProps}
+        chatPartnerName="Alice"
+        messages={[textMsg()]}
+        peer="peer-1"
+        trust={trust}
+      />,
+    );
+
+    await tap(screen.getByRole('button', { name: 'Open identity review' }));
+    await tap(await screen.findByText('Codes don’t match'));
+    expect(onMismatch).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Contact marked unverified. Reach out another way before sending.')).toBeTruthy();
+
+    rerender(
+      <ChatView
+        {...chatProps}
+        chatPartnerName="Bob"
+        messages={[textMsg({ id: 'm-bob', text: 'Hi from Bob' })]}
+        peer="peer-2"
+        trust={trust}
+      />,
+    );
+    expect(screen.queryByText('Contact marked unverified. Reach out another way before sending.')).toBeNull();
   });
 
   it('exposes button role and disabled state on Send and >=44x44 touch target on replyPreviewClose', async () => {

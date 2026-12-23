@@ -161,6 +161,7 @@ export default function ChatOverview({
     const onConfirm = clear ? onClearChat : onDeleteChat;
     return (
       <ScrollView
+        key={`confirm-${choice}`}
         style={styles.actionSheet}
         contentContainerStyle={styles.confirmation}
         bounces={false}
@@ -475,6 +476,7 @@ export default function ChatOverview({
           />
           {action?.confirm ? renderConfirmation(action.chat, action.confirm) : action && (
             <ScrollView
+              key="options"
               style={styles.actionSheet}
               bounces={false}
               accessibilityViewIsModal
@@ -614,6 +616,7 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   },
   chatOpen: {
     flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     paddingStart: 20,
@@ -643,21 +646,33 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   },
   chatContent: {
     flex: 1,
+    minWidth: 0,
     gap: 4,
   },
   chatMeta: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'space-between',
-    alignItems: 'baseline',
+    alignItems: 'center',
+    columnGap: 6,
+    rowGap: 4,
+    minWidth: 0,
   },
   chatName: {
     fontSize: 16,
     fontFamily: LucidFonts.manropeBold,
     color: LucidColors.onSurface,
-    flex: 1,
-    marginRight: 8,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 'auto',
+    minWidth: 0,
   },
-  chatNameWithChip: { flex: 0, flexShrink: 1, marginRight: 6 },
+  chatNameWithChip: {
+    flexGrow: 0,
+    flexShrink: 1,
+    flexBasis: 'auto',
+    minWidth: 0,
+  },
   movedChip: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -668,13 +683,23 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     borderRadius: 9999,
     borderWidth: 1,
     borderColor: LucidColors.accentChipBorder,
+    flexShrink: 1,
+    minWidth: 0,
+    maxWidth: '100%',
   },
-  movedChipText: { fontSize: 10, fontFamily: LucidFonts.interRegular, color: LucidColors.tertiaryText },
+  movedChipText: {
+    fontSize: 10,
+    fontFamily: LucidFonts.interRegular,
+    color: LucidColors.tertiaryText,
+    flexShrink: 1,
+    minWidth: 0,
+  },
   timestamp: {
     fontSize: 11,
     fontFamily: LucidFonts.interMedium,
     color: LucidColors.onSurfaceVariant,
-    flexShrink: 0,
+    flexShrink: 1,
+    maxWidth: '100%',
   },
   timestampUnread: {
     color: LucidColors.primaryFixedDim,
@@ -821,7 +846,6 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
     alignSelf: 'center',
     borderRadius: 20,
     backgroundColor: LucidColors.surfaceContainerLow,
-    overflow: 'hidden',
   },
   confirmation: {
     padding: 16,

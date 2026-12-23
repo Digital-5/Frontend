@@ -35,6 +35,7 @@ const platform = Platform.OS;
 const control = (label: string) => screen.getByLabelText(label);
 const tap = (label: string) => act(async () => { await fireEvent.press(control(label)); });
 const restricted: AccountAccess = { status: 0, mode: 'ENFORCED', canUseApp: false, canInvite: false, canClaimInvite: true };
+const grace: AccountAccess = { status: 0, mode: 'GRACE', canUseApp: true, canInvite: false, canClaimInvite: true };
 const verified: AccountAccess = { status: 1, mode: 'ENFORCED', canUseApp: true, canInvite: true, canClaimInvite: false };
 const stableOnError = jest.fn();
 
@@ -309,6 +310,44 @@ describe('Account access claim feedback', () => {
     });
     expect(result.current.access).toEqual(verified);
     expect(result.current.claimError).toBeUndefined();
+  });
+
+  test.each([
+    ['invalid code', new ApiError(400, 'invalid', { code: 'INVITE_INVALID' }), 'This code is invalid or has expired. Ask for a new one.'],
+    ['rate limit', new ApiError(429, 'too many'), 'Too many attempts. Wait a moment and try again.'],
+  ] as const)('GRACE mode preserves %s claimError on foreground resume and keeps access mounted during refresh', async (_, failure, expectedMessage) => {
+    const foreground = foregroundEvent();
+    let resolveRefresh!: (access: AccountAccess) => void;
+    jest.mocked(Messenger.refreshAccess)
+      .mockResolvedValueOnce(grace)
+      .mockResolvedValueOnce(grace)
+      .mockReturnValueOnce(new Promise(resolve => { resolveRefresh = resolve; }));
+    jest.mocked(Messenger.claimInvite).mockRejectedValueOnce(failure);
+
+    const { result } = renderHook(() => useAccountAccess('user-1', stableOnError));
+    await act(async () => {});
+    expect(result.current.access).toEqual(grace);
+
+    await act(async () => { await result.current.claim(inviteCode); });
+    expect(result.current.claimError).toBe(expectedMessage);
+
+    // Foreground resume returning GRACE still requires claiming an invite, so feedback must stay.
+    await foreground();
+    expect(result.current.access).toEqual(grace);
+    expect(result.current.claimError).toBe(expectedMessage);
+
+    // Explicit Check again (refresh) during GRACE must not clear access to null / local: 'connecting'.
+    let pending!: Promise<void>;
+    act(() => { pending = result.current.refresh(); });
+    expect(result.current.access).toEqual(grace);
+    expect(result.current.local).toBeUndefined();
+
+    await act(async () => {
+      resolveRefresh(grace);
+      await pending;
+    });
+    expect(result.current.access).toEqual(grace);
+    expect(result.current.claimError).toBe(expectedMessage);
   });
 });
 

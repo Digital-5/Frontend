@@ -5,6 +5,7 @@ import ChatView, {
   JUMP_HIGHLIGHT_DURATION_MS,
   SCROLL_RETRY_DELAY_MS,
 } from '../src/views/ChatView';
+import { formatMessageTime } from '../src/views/messageMeta';
 import {
   IOS_BACK_GESTURE_EDGE,
   SWIPE_REPLY_MAX_DRAG,
@@ -257,12 +258,27 @@ describe('ChatView tap quote to jump to original message', () => {
     ];
     renderChat(messages);
 
-    const quote = screen.getByLabelText('Jump to original message from Alice');
+    const quote = screen.getByLabelText('Reply to Alice: Original text. Jump to original message');
+    expect(quote.props.accessible).toBe(true);
     expect(quote.props.accessibilityRole).toBe('button');
 
-    // Outer bubble leaves accessible=false when replyTo is present so screen readers can focus the quote button.
-    const replyBubble = quote.parent;
-    expect(replyBubble?.props.accessible).toBe(false);
+    // Quote button must NOT be nested inside another Pressable or button (invalid HTML on RN Web).
+    let ancestor = quote.parent;
+    while (ancestor) {
+      expect(ancestor.type).not.toBe('Pressable');
+      expect(ancestor.props?.accessibilityRole).not.toBe('button');
+      ancestor = ancestor.parent;
+    }
+
+    // Sibling body Pressable remains accessible with full status label and options action.
+    const replyBody = screen.getByTestId('message-body-m4');
+    expect(replyBody.props.accessible).toBe(true);
+    expect(replyBody.props.accessibilityLabel).toBe(
+      `Reply to Alice: Original text, Replying back, ${formatMessageTime(4000)}, Sent to server`,
+    );
+    expect(replyBody.props.accessibilityRole).toBeUndefined();
+    expect(replyBody.props.accessibilityActions).toEqual([{ name: 'options', label: 'Message options' }]);
+
     const plainBubble = screen.getByTestId('message-row-m1').findByType('Pressable' as any);
     expect(plainBubble.props.accessible).toBe(true);
 
@@ -308,7 +324,7 @@ describe('ChatView tap quote to jump to original message', () => {
     renderChat(messages);
     await screen.findByText('Photo unavailable');
 
-    const quote = screen.getByLabelText('Jump to original message from You');
+    const quote = screen.getByLabelText('Reply to You: Photo. Jump to original message');
     act(() => {
       fireEvent.press(quote);
     });
@@ -346,7 +362,7 @@ describe('ChatView tap quote to jump to original message', () => {
     const { unmount } = renderChat(messages);
 
     act(() => {
-      fireEvent.press(screen.getByLabelText('Jump to original message from Alice'));
+      fireEvent.press(screen.getByLabelText('Reply to Alice: First. Jump to original message'));
     });
     expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
 
@@ -389,7 +405,7 @@ describe('ChatView tap quote to jump to original message', () => {
 
     // Start a fresh jump and unmount before its retry/highlight timers fire
     act(() => {
-      fireEvent.press(screen.getByLabelText('Jump to original message from Alice'));
+      fireEvent.press(screen.getByLabelText('Reply to Alice: First. Jump to original message'));
       lastFlatListProps.onScrollToIndexFailed({
         index: 3,
         highestMeasuredFrameIndex: 1,
@@ -440,7 +456,7 @@ describe('ChatView tap quote to jump to original message', () => {
 
     // Jump to A (index 4), test averageItemLength: 0 -> fallback item height
     act(() => {
-      fireEvent.press(screen.getByLabelText('Jump to original message from Alice'));
+      fireEvent.press(screen.getByLabelText('Reply to Alice: Target A. Jump to original message'));
       lastFlatListProps.onScrollToIndexFailed({
         index: 4,
         highestMeasuredFrameIndex: 0,
@@ -468,7 +484,7 @@ describe('ChatView tap quote to jump to original message', () => {
     // Rapid jump A -> jump B (index 2): stale failure callback reporting A's outdated index (4)
     // must scroll to B's current index (2), not A's index (4)
     act(() => {
-      fireEvent.press(screen.getByLabelText('Jump to original message from You'));
+      fireEvent.press(screen.getByLabelText('Reply to You: Target B. Jump to original message'));
       lastFlatListProps.onScrollToIndexFailed({
         index: 4,
         highestMeasuredFrameIndex: 0,
@@ -505,7 +521,7 @@ describe('ChatView tap quote to jump to original message', () => {
     const { rerender } = renderChat(messages, { peer: 'peer-1' });
 
     act(() => {
-      fireEvent.press(screen.getByLabelText('Jump to original message from Alice'));
+      fireEvent.press(screen.getByLabelText('Reply to Alice: Original. Jump to original message'));
       lastFlatListProps.onScrollToIndexFailed({
         index: 1,
         highestMeasuredFrameIndex: 0,
@@ -550,8 +566,8 @@ describe('ChatView tap quote to jump to original message', () => {
     renderChat(messages);
 
     expect(() => {
-      fireEvent.press(screen.getByLabelText('Jump to original message from Alice'));
-      fireEvent.press(screen.getByLabelText('Jump to original message from Bob'));
+      fireEvent.press(screen.getByLabelText('Reply to Alice: No id here. Jump to original message'));
+      fireEvent.press(screen.getByLabelText('Reply to Bob: Gone forever. Jump to original message'));
     }).not.toThrow();
 
     expect(mockScrollToIndex).not.toHaveBeenCalled();
@@ -560,7 +576,9 @@ describe('ChatView tap quote to jump to original message', () => {
     expect(StyleSheet.flatten(screen.getByTestId('message-row-m-deleted-target').props.style).backgroundColor).toBeUndefined();
   });
 
-  it('calls stopPropagation on quote press/long-press and preserves failed-bubble tap-to-retry', async () => {
+  it('calls stopPropagation on quote press/long-press and preserves failed-bubble tap-to-retry and busy a11y state', async () => {
+    let resolveRetry!: () => void;
+    const onRetry = jest.fn(() => new Promise<void>((resolve) => { resolveRetry = resolve; }));
     const messages = [
       textMsg({ id: 'm1', text: 'Original message', isSent: false, timestamp: 1000 }),
       textMsg({
@@ -572,9 +590,17 @@ describe('ChatView tap quote to jump to original message', () => {
         replyTo: { id: 'm1', author: 'Alice', snippet: 'Original message' },
       }),
     ];
-    const { onRetry } = renderChat(messages);
+    renderChat(messages, { onRetry });
 
-    const quote = screen.getByLabelText('Jump to original message from Alice');
+    const quote = screen.getByLabelText('Reply to Alice: Original message. Jump to original message');
+    const body = () => screen.getByTestId('message-body-m2');
+    expect(body().props.accessible).toBe(true);
+    expect(body().props.accessibilityRole).toBe('button');
+    expect(body().props.accessibilityHint).toBe('Double tap to retry sending');
+    expect(body().props.accessibilityLabel).toBe(
+      `Reply to Alice: Original message, Failed reply, ${formatMessageTime(2000)}, failed`,
+    );
+
     const pressStopPropagation = jest.fn();
     act(() => {
       fireEvent.press(quote, { stopPropagation: pressStopPropagation });
@@ -587,11 +613,33 @@ describe('ChatView tap quote to jump to original message', () => {
     });
     expect(onRetry).not.toHaveBeenCalled();
 
-    // Tapping the message body retries the failed bubble
-    await act(async () => {
+    // Tapping the message body retries the failed bubble and marks body busy/disabled
+    act(() => {
       fireEvent.press(screen.getByText(/Failed reply/));
     });
     expect(onRetry).toHaveBeenCalledWith('peer-1', 'm2');
+    expect(body().props.disabled).toBe(true);
+    expect(body().props.accessibilityRole).toBeUndefined();
+    expect(body().props.accessibilityState).toEqual({ busy: true, disabled: true });
+    expect(body().props.accessibilityLabel).toBe(
+      `Reply to Alice: Original message, Failed reply, ${formatMessageTime(2000)}, sending`,
+    );
+
+    await act(async () => {
+      resolveRetry();
+    });
+    expect(body().props.disabled).toBe(false);
+    expect(body().props.accessibilityRole).toBe('button');
+    expect(body().props.accessibilityState).toBeUndefined();
+
+    // Accessibility action on body opens the action sheet
+    await act(async () => {
+      fireEvent(body(), 'accessibilityAction', { nativeEvent: { actionName: 'options' } });
+    });
+    expect(screen.getByText('Copy text')).toBeTruthy();
+    await act(async () => {
+      fireEvent.press(screen.getByText('Cancel'));
+    });
 
     // Long-pressing the quote stops propagation and opens the action sheet
     const longPressStopPropagation = jest.fn();
@@ -622,7 +670,7 @@ describe('ChatView tap quote to jump to original message', () => {
 
     // User taps the quote to jump to the older original message.
     act(() => {
-      fireEvent.press(screen.getByLabelText('Jump to original message from Alice'));
+      fireEvent.press(screen.getByLabelText('Reply to Alice: Older original. Jump to original message'));
     });
     expect(mockScrollToIndex).toHaveBeenCalledWith({
       index: 2,
@@ -635,6 +683,134 @@ describe('ChatView tap quote to jump to original message', () => {
       lastFlatListProps.onContentSizeChange?.(360, 1200);
     });
     expect(mockScrollToOffset).not.toHaveBeenCalled();
+  });
+
+  it('suppresses incoming auto-follow while a quote jump is pending before onScroll, then resumes after onScroll completes near latest', () => {
+    const original = textMsg({ id: 'm1', text: 'Older original', isSent: false, timestamp: 1000 });
+    const reply = textMsg({
+      id: 'm2',
+      text: 'Reply pointing back',
+      isSent: true,
+      timestamp: 2000,
+      replyTo: { id: 'm1', author: 'Alice', snippet: 'Older original' },
+    });
+    const arrivedDuringJump = textMsg({ id: 'm3', text: 'Arrived during jump', isSent: false, timestamp: 3000 });
+    const arrivedAfterScroll = textMsg({ id: 'm4', text: 'Arrived after scroll', isSent: false, timestamp: 4000 });
+
+    const { rerender } = renderChat([original, reply]);
+    mockScrollToOffset.mockClear();
+
+    // User taps quote; onScroll has not reported y > 48 yet (scrolledUpRef is still false).
+    act(() => {
+      fireEvent.press(screen.getByLabelText('Reply to Alice: Older original. Jump to original message'));
+    });
+    expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
+
+    // Incoming message arrives before onScroll fires: must NOT snap back to offset 0.
+    rerender(buildChatElement([original, reply, arrivedDuringJump]).element);
+    act(() => {
+      lastFlatListProps.onContentSizeChange?.(360, 1200);
+    });
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
+
+    // Once onScroll settles near latest, subsequent incoming arrivals resume auto-follow.
+    act(() => {
+      lastFlatListProps.onScroll?.({ nativeEvent: { contentOffset: { y: 0 } } });
+    });
+    rerender(buildChatElement([original, reply, arrivedDuringJump, arrivedAfterScroll]).element);
+    expect(mockScrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
+  });
+
+  it('cancels a pending onScrollToIndexFailed retry on user drag, Scroll to latest, or sending a message', () => {
+    jest.useFakeTimers();
+    const m1 = textMsg({ id: 'm1', text: 'Old original', isSent: false, timestamp: 1000 });
+    const m2 = textMsg({ id: 'm2', text: 'Middle', isSent: false, timestamp: 2000 });
+    const m3 = textMsg({
+      id: 'm3',
+      text: 'Reply to old',
+      isSent: true,
+      timestamp: 3000,
+      replyTo: { id: 'm1', author: 'Alice', snippet: 'Old original' },
+    });
+    const { rerender } = renderChat([m1, m2, m3]);
+
+    // 1) User drags before the 150ms retry timer fires.
+    act(() => {
+      fireEvent.press(screen.getByLabelText('Reply to Alice: Old original. Jump to original message'));
+      lastFlatListProps.onScrollToIndexFailed({ index: 2, highestMeasuredFrameIndex: 0, averageItemLength: 80 });
+    });
+    const afterDragSetup = mockScrollToIndex.mock.calls.length;
+    act(() => {
+      lastFlatListProps.onScrollBeginDrag?.();
+    });
+    expect(StyleSheet.flatten(screen.getByTestId('message-row-m1').props.style).backgroundColor).toBeUndefined();
+    act(() => {
+      jest.advanceTimersByTime(SCROLL_RETRY_DELAY_MS * 2);
+    });
+    expect(mockScrollToIndex).toHaveBeenCalledTimes(afterDragSetup);
+
+    // 2) User taps "Scroll to latest messages" while a 150ms retry timer is pending.
+    act(() => {
+      fireEvent.press(screen.getByLabelText('Reply to Alice: Old original. Jump to original message'));
+      lastFlatListProps.onScrollToIndexFailed({ index: 2, highestMeasuredFrameIndex: 0, averageItemLength: 80 });
+      // Intermediate fallback scroll exposes the scroll-to-bottom button without canceling the retry itself.
+      lastFlatListProps.onScroll?.({ nativeEvent: { contentOffset: { y: 160 } } });
+    });
+    const afterJumpSetup = mockScrollToIndex.mock.calls.length;
+    mockScrollToOffset.mockClear();
+    act(() => {
+      fireEvent.press(screen.getByTestId('chat-scroll-to-bottom'));
+    });
+    expect(mockScrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
+    act(() => {
+      jest.advanceTimersByTime(SCROLL_RETRY_DELAY_MS * 2);
+    });
+    expect(mockScrollToIndex).toHaveBeenCalledTimes(afterJumpSetup);
+
+    // 3) User sends a new outgoing message while a 150ms retry timer is pending (even before onScroll updates scrolledUpRef).
+    act(() => {
+      lastFlatListProps.onScroll?.({ nativeEvent: { contentOffset: { y: 0 } } });
+      fireEvent.press(screen.getByLabelText('Reply to Alice: Old original. Jump to original message'));
+      lastFlatListProps.onScrollToIndexFailed({ index: 2, highestMeasuredFrameIndex: 0, averageItemLength: 80 });
+    });
+    const afterSendSetup = mockScrollToIndex.mock.calls.length;
+    mockScrollToOffset.mockClear();
+    const sent = textMsg({ id: 'm4', text: 'Fresh outgoing', isSent: true, pending: true, timestamp: 4000 });
+    rerender(buildChatElement([m1, m2, m3, sent]).element);
+    expect(mockScrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
+    act(() => {
+      jest.advanceTimersByTime(SCROLL_RETRY_DELAY_MS * 2);
+    });
+    expect(mockScrollToIndex).toHaveBeenCalledTimes(afterSendSetup);
+  });
+
+  it('keeps an active onScrollToIndexFailed retry alive across intermediate onScroll events during fallback scroll', () => {
+    jest.useFakeTimers();
+    const messages = [
+      textMsg({ id: 'm1', text: 'Original target', isSent: false, timestamp: 1000 }),
+      textMsg({ id: 'm2', text: 'Middle row', isSent: false, timestamp: 2000 }),
+      textMsg({
+        id: 'm3',
+        text: 'Reply row',
+        isSent: true,
+        timestamp: 3000,
+        replyTo: { id: 'm1', author: 'Alice', snippet: 'Original target' },
+      }),
+    ];
+    renderChat(messages);
+
+    act(() => {
+      fireEvent.press(screen.getByLabelText('Reply to Alice: Original target. Jump to original message'));
+      lastFlatListProps.onScrollToIndexFailed({ index: 2, highestMeasuredFrameIndex: 0, averageItemLength: 80 });
+      lastFlatListProps.onScroll?.({ nativeEvent: { contentOffset: { y: 120 } } });
+    });
+    expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      jest.advanceTimersByTime(SCROLL_RETRY_DELAY_MS);
+    });
+    expect(mockScrollToIndex).toHaveBeenCalledTimes(2);
+    expect(mockScrollToIndex).toHaveBeenLastCalledWith({ index: 2, animated: true, viewPosition: 0.5 });
   });
 });
 
@@ -827,7 +1003,7 @@ describe.each<ThemeMode>(['light', 'dark'])('Theme support (%s mode)', (mode) =>
 
     // Highlight colors on jump
     act(() => {
-      fireEvent.press(screen.getByLabelText('Jump to original message from Alice'));
+      fireEvent.press(screen.getByLabelText('Reply to Alice: Original. Jump to original message'));
     });
     const rowStyle = StyleSheet.flatten(screen.getByTestId('message-row-m1').props.style);
     expect(rowStyle.backgroundColor).toBe(colors.messageHighlight);

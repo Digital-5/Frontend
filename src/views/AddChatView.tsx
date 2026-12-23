@@ -60,7 +60,7 @@ export default function AddChatView({ onClose, onAdd, ownUsername, onBusyChange 
   }, []);
 
   const handleCreateNewChat = async () => {
-    if (!valid || busy) return;
+    if (!valid || busyRef.current) return;
     setError('');
     updateBusy(true);
     try {
@@ -73,7 +73,7 @@ export default function AddChatView({ onClose, onAdd, ownUsername, onBusyChange 
   };
 
   const onScanned = async (data: string, _final = false) => {
-    if (scanned.current) return;
+    if (busyRef.current || scanned.current) return;
     scanned.current = true;
     setScanning(false);
 
@@ -100,7 +100,7 @@ export default function AddChatView({ onClose, onAdd, ownUsername, onBusyChange 
   };
 
   const startScan = async () => {
-    if (busy) return;
+    if (busyRef.current) return;
     setError('');
     scanned.current = false;
     if (CameraView.isModernBarcodeScannerAvailable) {
@@ -120,6 +120,7 @@ export default function AddChatView({ onClose, onAdd, ownUsername, onBusyChange 
       }
     }
     const granted = permission?.granted || (await requestPermission()).granted;
+    if (!mounted.current || busyRef.current) return;
     if (!granted) {
       setError('Camera access was denied. Allow camera access in device settings or enter the username manually.');
       return;

@@ -126,6 +126,7 @@ export default function ChatView({
   const flatListRef = useRef<FlatList<ChatMessage>>(null);
   const scrolledUpRef = useRef(false);
   const draggingRef = useRef(false);
+  const momentumRef = useRef(false);
   const reversedMessages = useMemo(() => [...messages].reverse(), [messages]);
   const previousMessages = useRef(messages);
   const followAfterLayout = useRef(false);
@@ -134,6 +135,7 @@ export default function ChatView({
   const bottomClearance = (measuredBarHeight > 0 ? measuredBarHeight : minBarHeight) + 12;
   const [activeModal, setActiveModal] = useState<'profile' | 'rename' | null>(null);
   const [identityModalOpen, setIdentityModalOpen] = useState(false);
+  const pendingIdentityOpenRef = useRef(false);
   const [actionMessage, setActionMessage] = useState<ChatMessage | null>(null);
   const [replyingTo, setReplyingTo] = useState<ReplyRef | null>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
@@ -196,6 +198,9 @@ export default function ChatView({
 
   useEffect(() => {
     clearJumpTimers();
+    draggingRef.current = false;
+    momentumRef.current = false;
+    pendingIdentityOpenRef.current = false;
     setHighlightedMessageId(null);
     setIdentityModalOpen(false);
     return clearJumpTimers;
@@ -217,7 +222,14 @@ export default function ChatView({
   }, []);
 
   const followLatest = useCallback(() => {
-    if (!scrolledUpRef.current && !draggingRef.current) scrollToLatest();
+    if (
+      !scrolledUpRef.current &&
+      !draggingRef.current &&
+      !momentumRef.current &&
+      pendingScrollTargetIdRef.current === null
+    ) {
+      scrollToLatest();
+    }
   }, [scrollToLatest]);
 
   const followOnContentResize = useCallback(() => {
@@ -227,18 +239,21 @@ export default function ChatView({
   }, [followLatest]);
 
   const jumpToLatest = useCallback(() => {
+    clearJumpTimers();
+    setHighlightedMessageId((current) => (current === null ? current : null));
+    momentumRef.current = false;
     followAfterLayout.current = false;
     scrolledUpRef.current = false;
     setShowScrollToBottom(false);
     scrollToLatest();
-  }, [scrollToLatest]);
+  }, [clearJumpTimers, scrollToLatest]);
 
   useEffect(() => {
     const previous = previousMessages.current;
     previousMessages.current = messages;
     if (messages === previous) return;
 
-    if (scrolledUpRef.current && !loadingMessages) {
+    if ((scrolledUpRef.current || pendingScrollTargetIdRef.current !== null) && !loadingMessages) {
       // Follow the published outgoing bubble, not the tap, picker result or
       // delivery status. An incoming row may be newer in the same snapshot.
       const previousIds = new Set(previous.map(m => m.id));
@@ -250,7 +265,14 @@ export default function ChatView({
     }
     // Follow now for unchanged-size updates, and once more if the new row changes layout.
     const latest = messages.at(-1);
-    if (!scrolledUpRef.current && !draggingRef.current && latest && latest.id !== previous.at(-1)?.id) {
+    if (
+      !scrolledUpRef.current &&
+      !draggingRef.current &&
+      !momentumRef.current &&
+      pendingScrollTargetIdRef.current === null &&
+      latest &&
+      latest.id !== previous.at(-1)?.id
+    ) {
       followAfterLayout.current = true;
       followLatest();
     }
@@ -271,7 +293,10 @@ export default function ChatView({
   };
 
   const closeProfile = () => {
-    if (!saving) setActiveModal(activeModal === 'rename' ? 'profile' : null);
+    if (!saving) {
+      if (activeModal !== 'rename') pendingIdentityOpenRef.current = false;
+      setActiveModal(activeModal === 'rename' ? 'profile' : null);
+    }
   };
 
   // The durable chat row, not transient input state, owns a held draft. Keep it visible
@@ -333,7 +358,9 @@ export default function ChatView({
     try {
       await onDeleteMessage?.(peer, item.id);
     } catch {
-      showAlert('Message', 'Could not delete this message.');
+      if (mountedRef.current) {
+        showAlert('Message', 'Could not delete this message.');
+      }
     }
   };
 
@@ -351,6 +378,9 @@ export default function ChatView({
     highlightTimerRef.current = setTimeout(() => {
       highlightTimerRef.current = null;
       setHighlightedMessageId((current) => (current === targetId ? null : current));
+      if (scrollRetryTimerRef.current === null && pendingScrollTargetIdRef.current === targetId) {
+        pendingScrollTargetIdRef.current = null;
+      }
     }, JUMP_HIGHLIGHT_DURATION_MS);
   };
 
@@ -380,7 +410,10 @@ export default function ChatView({
       return;
     }
 
-    if (scrollRetryCountRef.current >= MAX_SCROLL_RETRIES) return;
+    if (scrollRetryCountRef.current >= MAX_SCROLL_RETRIES) {
+      pendingScrollTargetIdRef.current = null;
+      return;
+    }
     scrollRetryCountRef.current += 1;
 
     const avgLength =
@@ -450,16 +483,36 @@ export default function ChatView({
           onContentSizeChange={followOnContentResize}
           onScrollBeginDrag={() => {
             draggingRef.current = true;
+            momentumRef.current = false;
             followAfterLayout.current = false;
+            clearJumpTimers();
+            setHighlightedMessageId((current) => (current === null ? current : null));
           }}
           onScrollEndDrag={() => { draggingRef.current = false; }}
-          onMomentumScrollEnd={() => { draggingRef.current = false; }}
+          onMomentumScrollBegin={() => {
+            momentumRef.current = true;
+            followAfterLayout.current = false;
+          }}
+          onMomentumScrollEnd={() => {
+            draggingRef.current = false;
+            momentumRef.current = false;
+            if (scrollRetryTimerRef.current === null) {
+              pendingScrollTargetIdRef.current = null;
+            }
+          }}
           scrollEventThrottle={16}
           onScroll={(e) => {
             const isScrolledUp = e.nativeEvent.contentOffset.y > NEAR_LATEST_OFFSET;
             if (isScrolledUp !== scrolledUpRef.current) {
               scrolledUpRef.current = isScrolledUp;
               setShowScrollToBottom(isScrolledUp);
+            }
+            if (
+              pendingScrollTargetIdRef.current !== null &&
+              scrollRetryTimerRef.current === null &&
+              !momentumRef.current
+            ) {
+              pendingScrollTargetIdRef.current = null;
             }
           }}
           contentContainerStyle={{
@@ -509,7 +562,7 @@ export default function ChatView({
             const { isSent } = item;
             const isRetrying = retryingIds.has(item.id);
             const effectiveItem = isRetrying
-              ? { ...item, pending: true, failed: false, failureReason: undefined, textOutcome: undefined }
+              ? { ...item, pending: true, failed: false, failureReason: undefined, textOutcome: undefined, retryExact: undefined }
               : item;
             const status = sendStatus(effectiveItem);
             const isPending = status === 'sending';
@@ -523,7 +576,7 @@ export default function ChatView({
             const time = formatMessageTime(item.timestamp);
             const meta = (
               <MessageMeta timestamp={item.timestamp} status={status} color={textColor}
-                style={isSent ? styles.sentMeta : styles.receivedMeta} />
+                style={isSent ? (item.replyTo ? styles.replySentMeta : styles.sentMeta) : styles.receivedMeta} />
             );
             const retry = () => {
               if (retrying.current.has(item.id)) return;
@@ -558,6 +611,71 @@ export default function ChatView({
                   }
                 });
             };
+            const bubbleStyle = [
+              styles.bubble,
+              isSent ? styles.sentBubble : styles.receivedBubble,
+              { backgroundColor: bubbleColor },
+            ];
+            const tail = (
+              <Svg
+                aria-hidden
+                width={12}
+                height={18}
+                viewBox="0 0 12 18"
+                pointerEvents="none"
+                style={[styles.bubbleTail, isSent ? styles.sentTail : styles.receivedTail]}
+              >
+                <Path
+                  d={BUBBLE_TAIL_PATH}
+                  fill={bubbleColor}
+                  transform={isSent ? undefined : 'translate(12 0) scale(-1 1)'}
+                />
+              </Svg>
+            );
+            const bodyContent = isSent ? (
+              <>
+                {/* Glyph-free spacer that reserves room on the last line for the time pinned to the corner. */}
+                {(() => {
+                  const hint = failureHint(effectiveItem);
+                  const statusCaption = !hint ? visibleTextStatusLabel(effectiveItem, verboseDeliveryLabels) : undefined;
+                  return (
+                    <Text style={[styles.messageText, { color: textColor }]}>
+                      {item.text}{hint ? ` ${hint}` : ''}
+                      {statusCaption && (
+                        <Text style={styles.statusCaption}>{`\n${statusCaption}${effectiveItem.retryExact ? ' — tap to retry' : ''}`}</Text>
+                      )}
+                      {isFailed && item.failureReason === 'deliveryDenied' ? `\n${DELIVERY_DENIED_HINT}` : ''}
+                      <Text style={styles.metaSpacer} accessible={false} importantForAccessibility="no">
+                        {metaSpacer(time)}
+                      </Text>
+                    </Text>
+                  );
+                })()}
+                {meta}
+              </>
+            ) : (
+              // The time sits in its own column left of the text.
+              <View style={styles.receivedContent}>
+                {meta}
+                <Text style={[styles.messageText, { color: textColor }]}>{item.text}</Text>
+              </View>
+            );
+            const bodyPressableProps = {
+              disabled: isRetrying,
+              onPress: retryable ? retry : undefined,
+              onLongPress: () => setActionMessage(item),
+              accessible: true,
+              accessibilityRole: retryable ? ('button' as const) : undefined,
+              accessibilityState: isRetrying ? { busy: true, disabled: true } : undefined,
+              accessibilityLabel: messageAccessibilityLabel(effectiveItem),
+              accessibilityHint: retryable
+                ? item.failureReason === 'deliveryDenied' ? DELIVERY_DENIED_HINT : 'Double tap to retry sending'
+                : undefined,
+              accessibilityActions: [{ name: 'options', label: 'Message options' }],
+              onAccessibilityAction: (event: { nativeEvent: { actionName: string } }) => {
+                if (event.nativeEvent.actionName === 'options') setActionMessage(item);
+              },
+            };
             return (
               <SwipeToReplyRow
                 testID={`message-row-${item.id}`}
@@ -566,40 +684,9 @@ export default function ChatView({
               >
                 <View style={[styles.messageRow, isSent ? styles.sentRow : styles.receivedRow]}>
                   {isSent && optionsButton}
-                  <Pressable
-                    disabled={isRetrying}
-                    onPress={retryable ? retry : undefined}
-                    onLongPress={() => setActionMessage(item)}
-                    accessible={!item.replyTo}
-                    accessibilityRole={itemCanRetry ? 'button' : undefined}
-                    accessibilityState={itemCanRetry ? { busy: isRetrying, disabled: isRetrying } : undefined}
-                    accessibilityLabel={messageAccessibilityLabel(effectiveItem)}
-                    accessibilityHint={retryable ? item.failureReason === 'deliveryDenied' ? DELIVERY_DENIED_HINT : 'Double tap to retry sending' : undefined}
-                    accessibilityActions={[{ name: 'options', label: 'Message options' }]}
-                    onAccessibilityAction={(event) => {
-                      if (event.nativeEvent.actionName === 'options') setActionMessage(item);
-                    }}
-                    style={[
-                      styles.bubble,
-                      isSent ? styles.sentBubble : styles.receivedBubble,
-                      { backgroundColor: bubbleColor },
-                    ]}
-                  >
-                    <Svg
-                      aria-hidden
-                      width={12}
-                      height={18}
-                      viewBox="0 0 12 18"
-                      pointerEvents="none"
-                      style={[styles.bubbleTail, isSent ? styles.sentTail : styles.receivedTail]}
-                    >
-                      <Path
-                        d={BUBBLE_TAIL_PATH}
-                        fill={bubbleColor}
-                        transform={isSent ? undefined : 'translate(12 0) scale(-1 1)'}
-                      />
-                    </Svg>
-                    {item.replyTo && (
+                  {item.replyTo ? (
+                    <View style={bubbleStyle}>
+                      {tail}
                       <Pressable
                         testID={`reply-quote-${item.id}`}
                         onPress={(event) => {
@@ -612,7 +699,7 @@ export default function ChatView({
                         }}
                         accessible
                         accessibilityRole="button"
-                        accessibilityLabel={`Jump to original message from ${item.replyTo.author}`}
+                        accessibilityLabel={`Reply to ${item.replyTo.author}: ${item.replyTo.snippet}. Jump to original message`}
                         style={[styles.replyQuote, isSent ? styles.sentReplyQuote : styles.receivedReplyQuote,
                           isPending && styles.pendingReplyQuote, isFailed && styles.failedReplyQuote]}
                       >
@@ -629,36 +716,22 @@ export default function ChatView({
                           {item.replyTo.snippet}
                         </Text>
                       </Pressable>
-                    )}
-                    {isSent ? (
-                      <>
-                        {/* Glyph-free spacer that reserves room on the last line for the time pinned to the corner. */}
-                        {(() => {
-                          const hint = failureHint(effectiveItem);
-                          const statusCaption = !hint ? visibleTextStatusLabel(effectiveItem, verboseDeliveryLabels) : undefined;
-                          return (
-                            <Text style={[styles.messageText, { color: textColor }]}>
-                              {item.text}{hint ? ` ${hint}` : ''}
-                              {statusCaption && (
-                                <Text style={styles.statusCaption}>{`\n${statusCaption}${effectiveItem.retryExact ? ' — tap to retry' : ''}`}</Text>
-                              )}
-                              {isFailed && item.failureReason === 'deliveryDenied' ? `\n${DELIVERY_DENIED_HINT}` : ''}
-                              <Text style={styles.metaSpacer} accessible={false} importantForAccessibility="no">
-                                {metaSpacer(time)}
-                              </Text>
-                            </Text>
-                          );
-                        })()}
-                        {meta}
-                      </>
-                    ) : (
-                      // The time sits in its own column left of the text.
-                      <View style={styles.receivedContent}>
-                        {meta}
-                        <Text style={[styles.messageText, { color: textColor }]}>{item.text}</Text>
-                      </View>
-                    )}
-                  </Pressable>
+                      <Pressable
+                        testID={`message-body-${item.id}`}
+                        {...bodyPressableProps}
+                      >
+                        {bodyContent}
+                      </Pressable>
+                    </View>
+                  ) : (
+                    <Pressable
+                      {...bodyPressableProps}
+                      style={bubbleStyle}
+                    >
+                      {tail}
+                      {bodyContent}
+                    </Pressable>
+                  )}
                   {!isSent && optionsButton}
                 </View>
               </SwipeToReplyRow>
@@ -734,6 +807,7 @@ export default function ChatView({
         onLayout={e => setReviewHeight(Math.ceil(e.nativeEvent.layout.height))}>
         {connectionNotice && <View style={{ backgroundColor: LucidColors.surfaceContainerLow }}>{connectionNotice}</View>}
         <IdentityReview
+          key={peer}
           {...trust}
           contactName={chatPartnerName}
           open={identityModalOpen}
@@ -745,12 +819,26 @@ export default function ChatView({
         chatPartnerName={chatPartnerName}
         username={username}
         onBack={onBack}
-        onOpenProfile={() => setActiveModal('profile')}
+        onOpenProfile={() => {
+          pendingIdentityOpenRef.current = false;
+          setActiveModal('profile');
+        }}
         identityStatus={trust.isRequired || trust.hasHeld ? 'required' : trust.isVerified ? 'verified' : 'unverified'}
         onPressIdentity={() => setIdentityModalOpen(true)}
         topInset={insets.top}
       />
-      <PrivacyModal visible={activeModal !== null} transparent animationType="fade" onRequestClose={closeProfile}>
+      <PrivacyModal
+        visible={activeModal !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={closeProfile}
+        onDismiss={() => {
+          if (pendingIdentityOpenRef.current) {
+            pendingIdentityOpenRef.current = false;
+            setIdentityModalOpen(true);
+          }
+        }}
+      >
         <KeyboardAvoidingView style={styles.modalOverlay} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <ScrollView contentContainerStyle={styles.modalContent} keyboardShouldPersistTaps="handled">
             <View style={styles.profileCard} accessibilityViewIsModal onAccessibilityEscape={closeProfile}>
@@ -806,10 +894,15 @@ export default function ChatView({
                     accessibilityRole="button"
                     accessibilityLabel="Compare security codes"
                     onPress={() => {
-                      setActiveModal(null);
-                      setIdentityModalOpen(true);
+                      if (Platform.OS === 'ios') {
+                        pendingIdentityOpenRef.current = true;
+                        setActiveModal(null);
+                      } else {
+                        setActiveModal(null);
+                        setIdentityModalOpen(true);
+                      }
                     }}
-                    style={styles.profileAction}
+                    style={[styles.profileAction, styles.safetyAction]}
                   >
                     <Text style={styles.modalAction}>Compare security codes</Text>
                   </TouchableOpacity>
@@ -942,13 +1035,17 @@ export default function ChatView({
             <PhotoAction
               label="Choose a photo"
               busyColor={LucidColors.primary}
-              disabled={!!connectionNotice}
+              disabled={!!connectionNotice || !!loadError || loadingMessages}
               onPress={onChoosePhoto}
               onError={(error) => error instanceof PhotoAccessError
                 ? 'Access to the selected photo was denied. Choose a photo you can open.'
                 : 'Could not send this photo. Try again or choose another still image.'}
             >
-              <Icon name="image" size={24} color={connectionNotice ? LucidColors.outline : LucidColors.primary} />
+              <Icon
+                name="image"
+                size={24}
+                color={connectionNotice || loadError || loadingMessages ? LucidColors.outline : LucidColors.primary}
+              />
             </PhotoAction>
           </View>
           <TextInput
@@ -1000,6 +1097,7 @@ export default function ChatView({
 
 const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   safetyBlock: { alignSelf: 'stretch', gap: 8, marginTop: 8 },
+  safetyAction: { alignSelf: 'center' },
   safetyLabel: { fontSize: 12, fontFamily: LucidFonts.interSemiBold, color: LucidColors.onSurfaceVariant, textTransform: 'uppercase', letterSpacing: 1.1 },
   safetyHint: { fontSize: 12, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant, textAlign: 'center' },
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0, 0, 0, 0.55)' },
@@ -1165,6 +1263,8 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   receivedMeta: { marginRight: 6 },
   // Pinned to the bubble's bottom padding so it lines up with the last text line.
   sentMeta: { position: 'absolute', right: 10, bottom: 10 },
+  // Inside a reply bubble the sibling body Pressable already sits within the bubble's padding.
+  replySentMeta: { position: 'absolute', right: 0, bottom: 0 },
   statusCaption: { fontSize: 11 },
   metaSpacer: { fontSize: 11 },
   sentBubble: {

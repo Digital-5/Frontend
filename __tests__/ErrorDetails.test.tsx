@@ -41,14 +41,18 @@ it('shares only the category and count, even after expanding a retry error', () 
   expect(Share.share).toHaveBeenCalledWith({ message: 'App error: 1' });
 });
 
-it('summarizes operation and error line with an em dash, falling back to first line for single-line details', () => {
-  const multi = 'Save server URL\nError: Timed out\n    at fetch (api.ts:1:1)';
-  expect(errorSummary(multi)).toBe('Save server URL — Error: Timed out');
+it('exposes only the first non-empty line in errorSummary and collapsed view, never line 2', () => {
+  const withHermesFrame = 'Save server URL\ntransport@http://localhost:8081/bundle.js:1:2\nsecret=fixture';
+  const withSecretBody = '\n  Retry failed  \nBearer synthetic.payload.signature; key=fixture-key';
+  expect(errorSummary(withHermesFrame)).toBe('Save server URL');
+  expect(errorSummary(withSecretBody)).toBe('Retry failed');
   expect(errorSummary('Fatal uncaught error: 1')).toBe('Fatal uncaught error: 1');
 
-  render(<ErrorDetails details={multi} label="app error" />);
-  expect(screen.getByText('Save server URL — Error: Timed out')).toBeTruthy();
-  expect(screen.queryByText(multi)).toBeNull();
+  render(<ErrorDetails details={withSecretBody} label="app error" />);
+  expect(screen.getByText('Retry failed')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Error: Retry failed' })).toBeTruthy();
+  expect(screen.queryByText(/Bearer synthetic/)).toBeNull();
+  expect(screen.queryByLabelText(/Bearer synthetic/)).toBeNull();
 });
 
 it('labels Expand and Collapse toggles distinctly using the card label and source defaults', () => {
@@ -67,11 +71,11 @@ it('labels Expand and Collapse toggles distinctly using the card label and sourc
   expect(screen.getByRole('button', { name: 'Collapse crash report' })).toBeTruthy();
 });
 
-it('renders expanded error details as selectable text while preserving category-only share', () => {
+it('keeps expanded error details non-selectable while preserving category-only share', () => {
   render(<ErrorDetails details={details} label="app error" />);
   fireEvent.press(screen.getByRole('button', { name: 'Expand app error' }));
   const expanded = screen.getByText(details);
-  expect(expanded.props.selectable).toBe(true);
+  expect(expanded.props.selectable).toBeFalsy();
 
   fireEvent.press(screen.getByHintText('Shares only the error category and count'));
   expect(Share.share).toHaveBeenLastCalledWith({ message: 'App error: 1' });

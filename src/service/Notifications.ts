@@ -21,12 +21,13 @@ function classifyPermission(permission: {
   canAskAgain?: boolean;
 }): NotificationPermissionState {
   if (permission.granted) return 'enabled';
-  if (!permission.canAskAgain && permission.status === 'denied') return 'blocked';
+  if (permission.canAskAgain === false && permission.status === 'denied') return 'blocked';
   if (permission.status === 'denied') return 'denied';
   return 'undetermined';
 }
 
 export async function readNotificationPermission(): Promise<NotificationPermissionState> {
+  if (!pushAvailable) return 'undetermined';
   const notifications = loadNotifications();
   return classifyPermission(await notifications.getPermissionsAsync());
 }
@@ -64,7 +65,7 @@ async function registerDeviceToken(notifications: ExpoNotificationsModule) {
 
 export async function syncPushStatus(
   prompt: boolean,
-): Promise<{ permission: NotificationPermissionState; registered: boolean; error?: string }> {
+): Promise<{ permission: NotificationPermissionState; registered: boolean; error?: string; cause?: unknown }> {
   if (!pushAvailable) return { permission: 'undetermined', registered: false };
   const notifications = loadNotifications();
   const { permission, channelReady } = await ensurePermission(notifications, prompt);
@@ -74,7 +75,13 @@ export async function syncPushStatus(
     await registerDeviceToken(notifications);
     return { permission: 'enabled', registered: true };
   } catch (e) {
-    return { permission: 'enabled', registered: false, error: errorText(e) };
+    const message = errorText(e);
+    return {
+      permission: 'enabled',
+      registered: false,
+      error: message.trim() ? message : 'Could not register notifications.',
+      cause: e,
+    };
   }
 }
 

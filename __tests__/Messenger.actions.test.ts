@@ -211,6 +211,74 @@ test('a rejected contact rename does not notify subscribers with the uncommitted
   }
 });
 
+test('Repro A: rejected renameContact with concurrent markRead never persists ghost alias', async () => {
+  await resetChatsAndJobs('peer');
+  await Local.write('contacts', [
+    { userId: 'peer', name: 'Bob', username: 'bob123', lastMessage: 'Hi', updatedAt: 1000, unread: 2 },
+  ]);
+  await flush();
+
+  let rejectRenameWrite!: (error: Error) => void;
+  const committedBefore = localValues.get('contacts');
+  jest.mocked(Local.write).mockImplementationOnce((name, value) => {
+    // Simulate a pending write that optimistically updates values and only rolls back if still current.
+    localValues.set(name, value);
+    return new Promise<void>((_, reject) => {
+      rejectRenameWrite = (error) => {
+        if (localValues.get(name) === value) localValues.set(name, committedBefore);
+        reject(error);
+      };
+    });
+  });
+
+  const rename = Messenger.renameContact('peer', 'Ghost alias');
+  await flush();
+  // Concurrent markRead starts while rename's write is still pending.
+  const mark = Messenger.markRead('peer');
+  await flush();
+
+  rejectRenameWrite(new Error('disk full'));
+  await expect(rename).rejects.toThrow('disk full');
+  await mark;
+
+  const contact = (await Messenger.getContacts()).find((c) => c.userId === 'peer');
+  expect(contact).toMatchObject({ userId: 'peer', name: 'Bob', unread: 0 });
+  const stored = (localValues.get('contacts') as Messenger.Contact[]).find((c) => c.userId === 'peer');
+  expect(stored).toMatchObject({ userId: 'peer', name: 'Bob', unread: 0 });
+});
+
+test('Repro B: failing renameContact with concurrent getContacts never leaks ghost alias', async () => {
+  await resetChatsAndJobs('peer');
+  await Local.write('contacts', [
+    { userId: 'peer', name: 'Bob', username: 'bob123', lastMessage: 'Hi', updatedAt: 1000, unread: 2 },
+  ]);
+  await flush();
+
+  let rejectRenameWrite!: (error: Error) => void;
+  const committedBefore = localValues.get('contacts');
+  jest.mocked(Local.write).mockImplementationOnce((name, value) => {
+    localValues.set(name, value);
+    return new Promise<void>((_, reject) => {
+      rejectRenameWrite = (error) => {
+        if (localValues.get(name) === value) localValues.set(name, committedBefore);
+        reject(error);
+      };
+    });
+  });
+
+  const rename = Messenger.renameContact('peer', 'Ghost alias');
+  await flush();
+
+  // Concurrent getContacts while rename persistence is still pending must not expose the uncommitted alias.
+  const during = await Messenger.getContacts();
+  expect(during.find((c) => c.userId === 'peer')?.name).toBe('Bob');
+
+  rejectRenameWrite(new Error('disk full'));
+  await expect(rename).rejects.toThrow('disk full');
+  const after = await Messenger.getContacts();
+  expect(after.find((c) => c.userId === 'peer')?.name).toBe('Bob');
+});
+
 test('deleteMessage removes a text message and recomputes contact lastMessage', async () => {
   await resetChatsAndJobs('peer');
   await Messenger.startChat('bob123');

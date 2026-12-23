@@ -51,13 +51,20 @@ it('opens and closes the safety number without layout animation on native', () =
   render(notice);
   expect(screen.queryByLabelText('Safety number 1234, 5678')).toBeNull();
 
-  fireEvent.press(screen.getByRole('button', { name: /Show safety number/ }));
+  const showButton = screen.getByRole('button', { name: /Show safety number/, expanded: false });
+  expect(showButton.props.accessibilityState).toEqual({ expanded: false });
+  fireEvent.press(showButton);
   expect(screen.getByLabelText('Safety number 1234, 5678')).toBeVisible();
   expect(screen.getByText(/Use Compare security codes to check the current identity/)).toBeVisible();
   expect(screen.getByText('Viewing this number does not verify the contact')).toBeVisible();
 
-  fireEvent.press(screen.getByRole('button', { name: /Hide safety number/ }));
+  const hideButton = screen.getByRole('button', { name: /Hide safety number/, expanded: true });
+  expect(hideButton.props.accessibilityState).toEqual({ expanded: true });
+  fireEvent.press(hideButton);
   expect(screen.queryByLabelText('Safety number 1234, 5678')).toBeNull();
+  expect(
+    screen.getByRole('button', { name: /Show safety number/, expanded: false }).props.accessibilityState,
+  ).toEqual({ expanded: false });
   expect(LayoutAnimation.configureNext).not.toHaveBeenCalled();
 });
 

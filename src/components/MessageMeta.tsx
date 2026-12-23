@@ -21,11 +21,34 @@ export function MessageMeta({ timestamp, status, color, style }: MessageMetaProp
     <View style={[styles.meta, style]}>
       <Text style={[styles.time, { color }]}>{formatMessageTime(timestamp)}</Text>
       {status === 'failed' ? (
-        <View style={styles.failedIcon}>
-          <Ionicons name="alert-circle" size={14} color={styles.failedGlyph.color} />
+        <View
+          style={styles.failedIcon}
+          accessible={false}
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          aria-hidden
+        >
+          <Ionicons
+            name="alert-circle"
+            size={14}
+            color={styles.failedGlyph.color}
+            accessible={false}
+            accessibilityElementsHidden
+            importantForAccessibility="no-hide-descendants"
+            aria-hidden
+          />
         </View>
       ) : iconName ? (
-        <Ionicons name={iconName} size={14} color={color} style={styles.statusIcon} />
+        <Ionicons
+          name={iconName}
+          size={14}
+          color={color}
+          style={styles.statusIcon}
+          accessible={false}
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          aria-hidden
+        />
       ) : null}
     </View>
   );

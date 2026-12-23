@@ -5,7 +5,7 @@ import * as RN from 'react-native';
 import { IdentityReview } from '../src/components/IdentityReview';
 import SafetyNumber from '../src/components/SafetyNumber';
 import ChatHeader from '../src/components/ChatHeader';
-import { ScreenPrivacy } from '../src/components/ScreenPrivacy';
+import { PrivacyModal, ScreenPrivacy } from '../src/components/ScreenPrivacy';
 import type { IdentityComparison } from '../src/service/Messenger';
 import { palettes, type ThemeMode } from '../src/theme/lucidColors';
 import LucidFonts from '../src/theme/lucidFonts';
@@ -208,8 +208,9 @@ test('locks actions while busy and shows alert feedback without retaining stale 
   expect(screen.getByRole('button', { name: 'Codes don’t match — cancel' })).toBeDisabled();
   expect(screen.getByRole('button', { name: 'Not now' })).toBeDisabled();
 
-  // Repeated taps and escape during in-flight verification do not fire duplicate calls or close mid-flight.
+  // Repeated taps, requestClose, and escape during in-flight verification do not fire duplicate calls or close mid-flight.
   act(() => { fireEvent.press(screen.getByRole('button', { name: 'Codes match — send 1 held message' })); });
+  act(() => { screen.UNSAFE_getByType(PrivacyModal).props.onRequestClose?.(); });
   act(() => { fireEvent(screen.getByLabelText('Your safety number: m y - c o d e'), 'accessibilityEscape'); });
   expect(props.onMatch).toHaveBeenCalledTimes(1);
   expect(screen.getByText('Your safety number')).toBeTruthy();
@@ -271,6 +272,228 @@ test('controlled open shows error alert inside modal when onCompare fails withou
   expect(props.onCompare).toHaveBeenCalledTimes(2);
   expect(screen.getByLabelText('Your safety number: m y - c o d e')).toBeTruthy();
   expect(screen.queryByRole('alert')).toBeNull();
+});
+
+test.each([
+  ['Not now', () => { fireEvent.press(screen.getByRole('button', { name: 'Not now' })); }],
+  ['onRequestClose', () => { screen.UNSAFE_getByType(PrivacyModal).props.onRequestClose?.(); }],
+  ['onAccessibilityEscape', () => { fireEvent(screen.getByText('Loading security codes…'), 'accessibilityEscape'); }],
+] as const)(
+  '%s dismisses during pending onCompare and late resolution does not reopen the modal',
+  async (_trigger, dismiss) => {
+    let resolveCompare!: (result: IdentityComparison) => void;
+    props.onCompare.mockImplementationOnce(() => new Promise<IdentityComparison>((resolve) => {
+      resolveCompare = resolve;
+    }));
+    const onOpenChange = jest.fn();
+
+    function ControlledHarness() {
+      const [open, setOpen] = useState(true);
+      return (
+        <IdentityReview
+          {...props}
+          isRequired={false}
+          isVerified={false}
+          hasHeld={false}
+          contactName="Alice"
+          open={open}
+          onOpenChange={(next) => {
+            onOpenChange(next);
+            setOpen(next);
+          }}
+        />
+      );
+    }
+
+    render(<ControlledHarness />);
+    expect(screen.getByText('Loading security codes…')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Not now' })).toBeEnabled();
+
+    act(() => { dismiss(); });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(screen.queryByText('Loading security codes…')).toBeNull();
+    expect(screen.queryByText('Compare security codes')).toBeNull();
+
+    await act(async () => { resolveCompare({ ...comparison, heldIds: [] }); });
+    expect(onOpenChange).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('Your safety number')).toBeNull();
+    expect(screen.queryByText('Compare security codes')).toBeNull();
+  },
+);
+
+test('dismissing during pending onCompare clears the compare lock so reopening fetches fresh codes and ignores the stale compare', async () => {
+  let resolveFirst!: (result: IdentityComparison) => void;
+  let resolveSecond!: (result: IdentityComparison) => void;
+  props.onCompare
+    .mockImplementationOnce(() => new Promise<IdentityComparison>((resolve) => { resolveFirst = resolve; }))
+    .mockImplementationOnce(() => new Promise<IdentityComparison>((resolve) => { resolveSecond = resolve; }));
+
+  const { rerender } = render(
+    <IdentityReview
+      {...props}
+      isRequired={false}
+      hasHeld={false}
+      contactName="Alice"
+      open={true}
+      onOpenChange={jest.fn()}
+    />,
+  );
+  expect(props.onCompare).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole('button', { name: 'Not now' })).toBeEnabled();
+
+  await tap('Not now');
+  act(() => {
+    rerender(
+      <IdentityReview
+        {...props}
+        isRequired={false}
+        hasHeld={false}
+        contactName="Alice"
+        open={false}
+        onOpenChange={jest.fn()}
+      />,
+    );
+  });
+  act(() => {
+    rerender(
+      <IdentityReview
+        {...props}
+        isRequired={false}
+        hasHeld={false}
+        contactName="Alice"
+        open={true}
+        onOpenChange={jest.fn()}
+      />,
+    );
+  });
+  expect(props.onCompare).toHaveBeenCalledTimes(2);
+
+  // Stale first compare settling must neither display stale codes nor clear the second compare's loading state.
+  await act(async () => {
+    resolveFirst({ peer: 'peer', fingerprint: 'stale-peer', ownFingerprint: 'stale-own', revision: 0, heldIds: [] });
+  });
+  expect(screen.queryByText('stale-own')).toBeNull();
+  expect(screen.getByText('Loading security codes…')).toBeTruthy();
+
+  await act(async () => {
+    resolveSecond({ peer: 'peer', fingerprint: 'fresh-peer', ownFingerprint: 'fresh-own', revision: 1, heldIds: [] });
+  });
+  expect(screen.getByText('fresh-own')).toBeTruthy();
+  expect(screen.getByText('fresh-peer')).toBeTruthy();
+});
+
+test('opening the modal while onCancelHeld is pending waits for cancelHeld to settle then runs onCompare and shows both safety numbers', async () => {
+  let resolveCancelHeld!: () => void;
+  const onCancelHeld = jest.fn(() => new Promise<void>((resolve) => { resolveCancelHeld = resolve; }));
+  props.onCompare.mockResolvedValueOnce({ ...comparison, heldIds: [] });
+
+  const { rerender } = render(
+    <IdentityReview
+      {...props}
+      contactName="Alice"
+      open={false}
+      onOpenChange={jest.fn()}
+      onCancelHeld={onCancelHeld}
+    />,
+  );
+
+  act(() => { fireEvent.press(screen.getByRole('button', { name: 'Cancel held messages' })); });
+  expect(onCancelHeld).toHaveBeenCalledTimes(1);
+  expect(props.onCompare).not.toHaveBeenCalled();
+
+  act(() => {
+    rerender(
+      <IdentityReview
+        {...props}
+        contactName="Alice"
+        open={true}
+        onOpenChange={jest.fn()}
+        onCancelHeld={onCancelHeld}
+      />,
+    );
+  });
+
+  expect(props.onCompare).not.toHaveBeenCalled();
+  expect(screen.getByText('Loading security codes…')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+
+  await act(async () => { resolveCancelHeld(); });
+  expect(props.onCompare).toHaveBeenCalledTimes(1);
+  expect(screen.getByText('Your safety number')).toBeTruthy();
+  expect(screen.getByText('Alice’s safety number')).toBeTruthy();
+  expect(screen.getByLabelText('Your safety number: m y - c o d e')).toBeTruthy();
+  expect(screen.getByLabelText('Alice’s safety number: p e e r - c o d e')).toBeTruthy();
+});
+
+test('late onMismatch settlement after session changes does not surface a stale mismatchNotice', async () => {
+  let resolveMismatch!: () => void;
+  props.onCompare.mockResolvedValueOnce({ ...comparison, heldIds: [] });
+  props.onMismatch.mockImplementationOnce(() => new Promise<void>((resolve) => { resolveMismatch = resolve; }));
+
+  const { rerender, toJSON } = render(
+    <IdentityReview
+      {...props}
+      isRequired={false}
+      isVerified={false}
+      hasHeld={false}
+      contactName="Alice"
+      open={true}
+      onOpenChange={jest.fn()}
+    />,
+  );
+  await screen.findByLabelText('Your safety number: m y - c o d e');
+  act(() => { fireEvent.press(screen.getByRole('button', { name: 'Codes don’t match' })); });
+  expect(props.onMismatch).toHaveBeenCalledTimes(1);
+
+  // Parent closes/resets the modal while onMismatch is still in flight.
+  act(() => {
+    rerender(
+      <IdentityReview
+        {...props}
+        isRequired={false}
+        isVerified={false}
+        hasHeld={false}
+        contactName="Alice"
+        open={false}
+        onOpenChange={jest.fn()}
+      />,
+    );
+  });
+
+  await act(async () => { resolveMismatch(); });
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(toJSON()).toBeNull();
+});
+
+test('inline fallback error card renders a Dismiss button when banner disappears so errors are never stranded', async () => {
+  const onCancelHeld = jest.fn().mockRejectedValueOnce(new Error('offline'));
+  const { rerender, toJSON } = render(
+    <IdentityReview
+      {...props}
+      isRequired={false}
+      hasHeld={true}
+      contactName="Alice"
+      onCancelHeld={onCancelHeld}
+    />,
+  );
+  await tap('Cancel held messages');
+  expect(screen.getByRole('alert')).toHaveTextContent(/Could not complete the check/i);
+
+  rerender(
+    <IdentityReview
+      {...props}
+      isRequired={false}
+      hasHeld={false}
+      contactName="Alice"
+      onCancelHeld={onCancelHeld}
+    />,
+  );
+
+  expect(screen.getByRole('alert')).toHaveTextContent(/Could not complete the check/i);
+  expect(screen.queryByRole('button', { name: 'Compare security codes' })).toBeNull();
+  await tap('Dismiss');
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(toJSON()).toBeNull();
 });
 
 test.each<ThemeMode>(['light', 'dark'])('IdentityReview banner and modal respect Lucid %s palette', async (mode) => {
@@ -383,6 +606,17 @@ describe('SafetyNumber', () => {
     const largeTextGroup = flatStyle(screen.getByText('1a2b3').props.style);
     expect(Number(largeTextGroup.fontSize)).toBeLessThanOrEqual(Number(narrowGroup.fontSize));
     expect(screen.getByText('1a2b3').parent?.props.children).toHaveLength(2);
+  });
+
+  test('caps layout width to 440px and wraps rows on wide viewports at 2x fontScale (800x480@2x)', () => {
+    jest.spyOn(RN, 'useWindowDimensions').mockReturnValue({ width: 800, height: 480, scale: 2, fontScale: 2 });
+    render(<SafetyNumber label="Your safety number" value={twelveGroups} />);
+    const group = screen.getByText('1a2b3');
+    const groupStyle = flatStyle(group.props.style);
+    const rowStyle = flatStyle(group.parent?.props.style);
+    expect(groupStyle.fontSize).toBe(13);
+    expect(group.parent?.props.children).toHaveLength(2);
+    expect(rowStyle.flexWrap).toBe('wrap');
   });
 });
 

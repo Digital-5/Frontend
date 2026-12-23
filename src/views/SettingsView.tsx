@@ -194,20 +194,23 @@ function VerboseDeliveryCard({
 }) {
   const styles = useStyles();
   const [isFocused, setFocused] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [status, setStatus] = useState<'idle' | 'saving' | 'failed'>('idle');
+  const saving = status === 'saving';
+  const isDisabled = !onChange || saving;
   const inFlight = useRef(false);
 
   const change = async (next: boolean) => {
     if (!onChange || inFlight.current || next === enabled) return;
     inFlight.current = true;
-    setSaving(true);
+    setStatus('saving');
     try {
       await onChange(next);
+      setStatus('idle');
     } catch (e) {
+      setStatus('failed');
       onError('Save diagnostics setting', e);
     } finally {
       inFlight.current = false;
-      setSaving(false);
     }
   };
 
@@ -223,9 +226,9 @@ function VerboseDeliveryCard({
             focusable
             accessibilityRole="switch"
             accessibilityLabel="Show verbose delivery status labels"
-            accessibilityState={{ checked: enabled, disabled: saving, busy: saving }}
+            accessibilityState={{ checked: enabled, disabled: isDisabled, busy: saving }}
             value={enabled}
-            disabled={saving}
+            disabled={isDisabled}
             onValueChange={(next) => void change(next)}
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
@@ -238,6 +241,14 @@ function VerboseDeliveryCard({
           </View>
         </View>
       </View>
+      <Text
+        testID="verbose-delivery-status"
+        accessibilityRole={status === 'failed' ? 'alert' : undefined}
+        accessibilityLiveRegion="polite"
+        style={[styles.privacyText, status === 'failed' && styles.error]}
+      >
+        {status === 'failed' ? 'Could not save diagnostics setting.' : saving ? 'Saving…' : ''}
+      </Text>
     </View>
   );
 }
@@ -464,8 +475,8 @@ export default function SettingsView({
         {notifications && hasServerAccess && (() => {
           const permission = notifications.permission;
           const isBlocked = permission === 'blocked';
-          const isRegistrationFailed = permission === 'enabled' && !!notifications.error;
-          const isReady = (permission === 'enabled' || (!permission && notifications.enabled)) && !notifications.error;
+          const isReady = notifications.enabled && !notifications.error && (!permission || permission === 'enabled');
+          const isRegistrationFailed = permission === 'enabled' && !isReady;
           const openNotificationSettings = notifications.onOpenSettings
             ?? (() => { void Linking?.openSettings?.()?.catch((e: unknown) => onError('Open notification settings', e)); });
           return (

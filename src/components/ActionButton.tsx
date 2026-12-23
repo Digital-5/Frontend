@@ -1,5 +1,5 @@
 import { Children, type ReactNode, useEffect, useState } from 'react';
-import { AccessibilityInfo, ActivityIndicator, Pressable, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, Platform, Pressable, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { palettes } from '../theme/lucidColors';
 import LucidFonts, { LucidTypeScale } from '../theme/lucidFonts';
@@ -138,7 +138,9 @@ export default function ActionButton({
   const color = showDisabled ? colors.onSurfaceVariant : {
     primary: colors.onAction, secondary: colors.onSurface, inline: colors.primary, link: colors.primary, danger: colors.errorText,
   }[variant];
-  const userInputLabels = accessibilityUserInputLabels ? ({ accessibilityUserInputLabels } as object) : undefined;
+  const userInputLabels = accessibilityUserInputLabels && Platform?.OS !== 'web'
+    ? ({ accessibilityUserInputLabels } as object)
+    : undefined;
   const buttonProps = {
     testID,
     accessible: true,

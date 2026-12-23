@@ -33,7 +33,7 @@ import CryptoHost from './src/crypto/CryptoHost';
 
 
 // Prevent the splash screen from auto-hiding until fonts are ready
-SplashScreen.preventAutoHideAsync();
+void SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
 export default function App() {
   const [fontsLoaded, fontError] = useFonts({
@@ -61,13 +61,13 @@ export default function App() {
 
   const onLayoutRootView = useCallback(async () => {
     if (fontsReady) {
-      await SplashScreen.hideAsync();
+      await SplashScreen.hideAsync().catch(() => undefined);
     }
   }, [fontsReady]);
 
   useEffect(() => {
     if (fontsReady) {
-      onLayoutRootView();
+      void onLayoutRootView();
     }
   }, [fontsReady, onLayoutRootView]);
 

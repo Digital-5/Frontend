@@ -345,6 +345,42 @@ describe('ChatView input bar sizing and scroll behavior', () => {
     rerender(<ChatView {...chatProps} messages={[older, latest, incoming, nextIncoming, thirdIncoming, fourthIncoming]} />);
     expect(mockScrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
   });
+
+  it('does not auto-follow incoming arrivals during momentum scroll after drag ends, and resumes once momentum ends', () => {
+    const { rerender } = render(<ChatView {...chatProps} messages={[older, latest]} />);
+
+    // Real flick sequence: beginDrag -> endDrag -> momentumBegin while still near offset 24.
+    act(() => lastFlatListProps.onScrollBeginDrag?.());
+    scroll(24);
+    act(() => lastFlatListProps.onScrollEndDrag?.());
+    act(() => lastFlatListProps.onMomentumScrollBegin?.());
+    mockScrollToOffset.mockClear();
+
+    rerender(<ChatView {...chatProps} messages={[older, latest, incoming]} />);
+    act(() => lastFlatListProps.onContentSizeChange?.(360, 950));
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
+
+    // Ending momentum does not retroactively snap back for the suppressed arrival.
+    act(() => lastFlatListProps.onMomentumScrollEnd?.());
+    act(() => lastFlatListProps.onContentSizeChange?.(360, 960));
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
+
+    // Once idle at offset 24, the next incoming arrival auto-follows.
+    const nextIncoming = { id: 'incoming-momentum-done', text: 'Idle again', timestamp: 4000, isSent: false };
+    rerender(<ChatView {...chatProps} messages={[older, latest, incoming, nextIncoming]} />);
+    expect(mockScrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
+
+    // Catching a momentum scroll with a new drag and releasing without velocity clears momentum suppression.
+    act(() => lastFlatListProps.onMomentumScrollBegin?.());
+    act(() => lastFlatListProps.onScrollBeginDrag?.());
+    scroll(16);
+    act(() => lastFlatListProps.onScrollEndDrag?.());
+    mockScrollToOffset.mockClear();
+
+    const afterCatch = { id: 'incoming-after-catch', text: 'After catch', timestamp: 5000, isSent: false };
+    rerender(<ChatView {...chatProps} messages={[older, latest, incoming, nextIncoming, afterCatch]} />);
+    expect(mockScrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
+  });
 });
 
 describe('PhotoAction disconnect lifecycle and single-picker lock', () => {
@@ -418,6 +454,38 @@ describe('PhotoAction disconnect lifecycle and single-picker lock', () => {
     await act(async () => {
       resolvePick();
     });
+    expect(screen.getByRole('button', { name: 'Choose a photo' }).props.disabled).toBe(false);
+  });
+
+  it('disables PhotoAction while loadingMessages is true or loadError is set', async () => {
+    const onChoosePhoto = jest.fn(async () => {});
+    const { rerender } = render(<ChatView {...chatProps} loadingMessages onChoosePhoto={onChoosePhoto} />);
+
+    const loadingButton = screen.getByRole('button', { name: 'Choose a photo' });
+    expect(loadingButton.props.disabled).toBe(true);
+    expect(loadingButton.props.accessibilityState).toEqual({ busy: false, disabled: true });
+    await act(async () => {
+      fireEvent.press(loadingButton);
+    });
+    expect(onChoosePhoto).not.toHaveBeenCalled();
+
+    rerender(
+      <ChatView
+        {...chatProps}
+        loadingMessages={false}
+        loadError="Could not load chat history."
+        onChoosePhoto={onChoosePhoto}
+      />,
+    );
+    const errorButton = screen.getByRole('button', { name: 'Choose a photo' });
+    expect(errorButton.props.disabled).toBe(true);
+    expect(errorButton.props.accessibilityState).toEqual({ busy: false, disabled: true });
+    await act(async () => {
+      fireEvent.press(errorButton);
+    });
+    expect(onChoosePhoto).not.toHaveBeenCalled();
+
+    rerender(<ChatView {...chatProps} loadingMessages={false} loadError={undefined} onChoosePhoto={onChoosePhoto} />);
     expect(screen.getByRole('button', { name: 'Choose a photo' }).props.disabled).toBe(false);
   });
 });

@@ -177,3 +177,49 @@ test('recovers cleanly from a stale delivery request via Check inbox again', asy
     jest.useRealTimers();
   }
 });
+
+test('keeps DelayedProgress clear of Accept, Decline, and Block labels and stacks narrow layouts', async () => {
+  jest.useFakeTimers();
+  try {
+    const decision = deferred<void>();
+    const actions = {
+      onReadProtection: jest.fn(async () => false),
+      onReadRequests: jest.fn(async () => [request]),
+      onEnableProtection: jest.fn(),
+      onAccept: jest.fn(() => decision.promise),
+      onDecline: jest.fn(),
+      onBlock: jest.fn(),
+    };
+    render(<InboxProtection actions={actions} />);
+    await act(async () => {});
+
+    // Narrow layout (260px at fontScale 1) must stack so 3 padded decision buttons never squeeze labels.
+    fireEvent(screen.getByText('Incoming delivery requests'), 'layout', { nativeEvent: { layout: { width: 260 } } });
+    for (const name of ['Accept request from reader', 'Decline request from reader', 'Block request from reader']) {
+      expect(flatStyle(screen.getByLabelText(name).props.style).flexBasis).toBe('100%');
+    }
+
+    // Trigger delayed progress and measure its real trailing footprint (end + width).
+    act(() => { fireEvent.press(screen.getByLabelText('Accept request from reader')); });
+    act(() => { jest.advanceTimersByTime(200); });
+    const progressStyle = flatStyle(screen.UNSAFE_getByType(ActivityIndicator).parent?.props.style);
+    const progressFootprint = Number(progressStyle.end ?? 0) + Number(progressStyle.width ?? 0);
+    expect(progressFootprint).toBeGreaterThan(0);
+
+    for (const name of [
+      'Accept request from reader',
+      'Decline request from reader',
+      'Block request from reader',
+      'Enable inbox protection',
+      'Refresh requests',
+    ]) {
+      const style = flatStyle(screen.getByLabelText(name).props.style);
+      const trailingPadding = Number(style.paddingEnd ?? style.paddingRight ?? style.paddingHorizontal ?? 0);
+      expect(trailingPadding).toBeGreaterThan(progressFootprint);
+    }
+
+    await act(async () => { decision.resolve(undefined); });
+  } finally {
+    jest.useRealTimers();
+  }
+});

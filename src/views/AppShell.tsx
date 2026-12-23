@@ -60,13 +60,18 @@ export default function AppShell() {
 
   useEffect(() => {
     let active = true;
+    const recordStartupError = (operation: string, e: unknown) => {
+      if (!active) return;
+      const next = `${operation}\n${errorDetails(e)}`;
+      setThemeError((prev) => (prev ? `${prev}\n${next}` : next));
+    };
     const loadVerbose = typeof loadVerboseDeliveryLabels === 'function'
       ? loadVerboseDeliveryLabels().then((value) => { if (active) setVerboseDeliveryLabels(value); })
-        .catch(() => undefined)
+        .catch((e: unknown) => recordStartupError('Load diagnostics setting', e))
       : Promise.resolve();
     void Promise.all([
       loadThemePreference().then((value) => { if (active) setPreference(value); })
-        .catch((e: unknown) => { if (active) setThemeError(`Load appearance\n${errorDetails(e)}`); }),
+        .catch((e: unknown) => recordStartupError('Load appearance', e)),
       loadVerbose,
     ]).finally(() => { if (active) setThemeReady(true); });
     return () => { active = false; };
@@ -128,11 +133,15 @@ function AppContent({
   const [messagesError, setMessagesError] = useState('');
   const [error, setError] = useState(initialError);
   const signupFeedback = useInviteResponseError();
+  const clearSignupFeedback = signupFeedback.clear;
   const [pendingUsername, setPendingUsername] = useState<string>();
   const [showActivation, setShowActivation] = useState(true);
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushPermission, setPushPermission] = useState<NotificationPermissionState>('undetermined');
   const [pushError, setPushError] = useState('');
+  const pushSyncSeq = useRef(0);
+  const nextPushSync = useCallback(() => ++pushSyncSeq.current, []);
+  const enablingPushRef = useRef(false);
   const recordError = useCallback((operation: string, e: unknown) => {
     setError(`${operation}\n${errorDetails(e)}`);
   }, []);
@@ -157,7 +166,7 @@ function AppContent({
   // Open and subscription reads share one ordering, including a quick reopen
   // of the same peer. A slow snapshot must not undo a newer delivery receipt.
   const messageRead = useRef(0);
-  const loadChatMessages = useCallback(async (peer: string) => {
+  const loadChatMessages = useCallback(async (peer: string): Promise<boolean> => {
     const request = ++messageRead.current;
     const isCurrent = () => request === messageRead.current && selectedChatRef.current?.userId === peer;
     try {
@@ -165,9 +174,15 @@ function AppContent({
       if (isCurrent()) {
         setMessages(items);
         setMessagesError('');
+        return true;
       }
+      return false;
     } catch (e) {
-      if (isCurrent()) throw e;
+      if (isCurrent()) {
+        setMessagesError('Could not load chat history.');
+        throw e;
+      }
+      return false;
     } finally {
       if (isCurrent()) setLoadingMessages(false);
     }
@@ -259,17 +274,22 @@ function AppContent({
   }, [currentView]);
 
   useEffect(() => {
+    const accountSeq = nextPushSync();
+    enablingPushRef.current = false;
+    setPushEnabled(false);
+    setPushPermission('undetermined');
+    setPushError('');
     if (!accountUserId) return;
     let active = true;
     let running = false;
     let failures = 0;
     let nextPollAt = 0;
     let stopPush: (() => void) | undefined;
-    const showPushError = (e: unknown) => {
-      if (active) {
-        setPushError(errorText(e));
-        recordError('Notifications', e);
-      }
+    const showPushError = (e: unknown, seq?: number) => {
+      if (!active || (seq !== undefined && seq !== pushSyncSeq.current)) return;
+      onRelayError(e);
+      setPushError(errorText(e));
+      recordError('Notifications', e);
     };
     const run = async (force = false) => {
       if (!active || checking.current || running || (!force && Date.now() < nextPollAt)) return;
@@ -299,27 +319,41 @@ function AppContent({
     }, POLL_INTERVAL_MS);
     pollNow.current = () => void run(true);
     let stopAppState: (() => void) | undefined;
-    const applyPushStatus = (status: { permission: NotificationPermissionState; registered: boolean; error?: string }) => {
-      if (!active) return;
+    const applyPushStatus = (
+      status: { permission: NotificationPermissionState; registered: boolean; error?: string; cause?: unknown },
+      seq: number,
+    ) => {
+      if (!active || seq !== pushSyncSeq.current) return;
       setPushPermission(status.permission);
       setPushEnabled(status.permission === 'enabled' && status.registered);
       setPushError(status.error ?? '');
+      if (status.error) {
+        const failure = status.cause ?? new Error(status.error);
+        onRelayError(failure);
+        recordError('Register notifications', failure);
+      }
     };
     if (pushAvailable) {
       void watchPush(() => void run(true), showPushError).then((stop) => {
         if (active) stopPush = stop;
         else stop();
       }).catch(showPushError);
-      void syncPushStatus(false).then(applyPushStatus).catch(showPushError);
+      void syncPushStatus(false)
+        .then((status) => applyPushStatus(status, accountSeq))
+        .catch((e: unknown) => showPushError(e, accountSeq));
       const sub = AppState.addEventListener('change', (state) => {
-        if (!active || state !== 'active') return;
+        if (!active || state !== 'active' || enablingPushRef.current) return;
+        const seq = nextPushSync();
         void readNotificationPermission().then((permission) => {
-          if (!active) return;
+          if (!active || seq !== pushSyncSeq.current) return;
           if (permission === 'enabled') {
-            void syncPushStatus(false).then(applyPushStatus).catch(showPushError);
+            void syncPushStatus(false)
+              .then((status) => applyPushStatus(status, seq))
+              .catch((e: unknown) => showPushError(e, seq));
           } else {
             setPushPermission(permission);
             setPushEnabled(false);
+            setPushError('');
           }
         }).catch(() => undefined);
       });
@@ -327,12 +361,14 @@ function AppContent({
     }
     return () => {
       active = false;
+      nextPushSync();
+      enablingPushRef.current = false;
       clearInterval(timer);
       pollNow.current = null;
       stopPush?.();
       stopAppState?.();
     };
-  }, [accountUserId, checking, onRelayError, pollNow, recordError]);
+  }, [accountUserId, checking, nextPushSync, onRelayError, pollNow, recordError]);
 
   const openChat = async (contact: Contact) => {
     chatSession.current++;
@@ -342,18 +378,14 @@ function AppContent({
     setLoadingMessages(true);
     setSelectedChat(contact);
     setCurrentView('chat');
-    try {
-      await loadChatMessages(contact.userId);
-    } catch (e) {
-      if (selectedChatRef.current?.userId === contact.userId) {
-        setMessagesError('Could not load chat history.');
-      }
-      throw e;
+    const loaded = await loadChatMessages(contact.userId);
+    if (loaded && selectedChatRef.current?.userId === contact.userId) {
+      await Messenger.markRead(contact.userId);
     }
-    if (selectedChatRef.current?.userId === contact.userId) await Messenger.markRead(contact.userId);
   };
 
   const onMoved = useCallback(() => {
+    clearSignupFeedback();
     setAccount(null);
     setShowActivation(true);
     setContacts([]);
@@ -362,14 +394,15 @@ function AppContent({
     setProfile({ displayName: '', status: '' });
     setCurrentView('chats');
     Alert.alert('Account moved', 'Your account now lives on your new phone. This phone has been signed out.');
-  }, []);
+  }, [clearSignupFeedback]);
 
   // Covering an inactive window must not restart the transfer completion effect.
   const onReceived = useCallback((moved: Account) => {
+    clearSignupFeedback();
     setAccount(moved);
     setCurrentView('chats');
     void refresh().catch((e: unknown) => recordError('Load app data', e));
-  }, [recordError, refresh]);
+  }, [clearSignupFeedback, recordError, refresh]);
 
   if (security.error) {
     return (
@@ -423,19 +456,29 @@ function AppContent({
           permission: pushPermission,
           error: pushError,
           onEnable: async () => {
+            const seq = nextPushSync();
+            enablingPushRef.current = true;
             setPushError('');
             try {
               const status = await syncPushStatus(true);
+              if (seq !== pushSyncSeq.current) return;
               setPushPermission(status.permission);
               setPushEnabled(status.permission === 'enabled' && status.registered);
               if (status.error) {
+                const failure = status.cause ?? new Error(status.error);
+                onRelayError(failure);
                 setPushError(status.error);
+                recordError('Register notifications', failure);
               } else if (status.permission === 'denied' || status.permission === 'blocked') {
                 setPushError('Allow notifications for D5 in Android settings and try again.');
               }
             } catch (e) {
+              if (seq !== pushSyncSeq.current) return;
+              onRelayError(e);
               setPushError(errorText(e));
               recordError('Enable notifications', e);
+            } finally {
+              if (seq === pushSyncSeq.current) enablingPushRef.current = false;
             }
           },
         } : undefined}

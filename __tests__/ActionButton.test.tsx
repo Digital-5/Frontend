@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
-import { AccessibilityInfo, ActivityIndicator, StyleSheet } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, Platform, StyleSheet } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import ActionButton from '../src/components/ActionButton';
 import Icon from '../src/components/Icon';
@@ -7,6 +7,7 @@ import Icon from '../src/components/Icon';
 jest.mock('react-native', () => ({
   View: 'View', Text: 'Text', Pressable: 'Pressable', TouchableOpacity: 'TouchableOpacity',
   ActivityIndicator: 'ActivityIndicator',
+  Platform: { OS: 'android' },
   AccessibilityInfo: {
     isReduceMotionEnabled: jest.fn(async () => false),
     addEventListener: jest.fn(() => ({ remove: jest.fn() })),
@@ -152,18 +153,29 @@ it.each(['primary', 'inline'] as const)('keeps a fast %s action visually stable 
 });
 
 it.each(['primary', 'secondary', 'inline'] as const)(
-  'passes accessibilityUserInputLabels through on %s buttons',
+  'passes accessibilityUserInputLabels through on native %s buttons and omits it on web',
   (variant) => {
     const labels = ['Copy', 'Copy code'];
-    render(
+    const view = () => (
       <ActionButton
         label="Copy"
         accessibilityLabel="Copy code"
         accessibilityUserInputLabels={labels}
         variant={variant}
         onPress={jest.fn()}
-      />,
+      />
     );
+    const { rerender } = render(view());
     expect(screen.getByRole('button', { name: 'Copy code' }).props.accessibilityUserInputLabels).toEqual(labels);
+
+    const platformMock = jest.replaceProperty(Platform, 'OS', 'web');
+    try {
+      rerender(view());
+      const webButton = screen.getByRole('button', { name: 'Copy code' });
+      expect(webButton.props.accessibilityUserInputLabels).toBeUndefined();
+      expect('accessibilityUserInputLabels' in webButton.props).toBe(false);
+    } finally {
+      platformMock.restore();
+    }
   },
 );

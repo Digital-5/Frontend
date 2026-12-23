@@ -62,6 +62,8 @@ function ViewerContent({ base64, label, timestamp, onClose }: ViewerContentProps
   const [saved, setSaved] = useState(false);
   const busyRef = useRef<'share' | 'save' | null>(null);
   const mounted = useRef(true);
+  const activeBase64Ref = useRef(base64);
+  activeBase64Ref.current = base64;
 
   useEffect(() => {
     mounted.current = true;
@@ -98,11 +100,12 @@ function ViewerContent({ base64, label, timestamp, onClose }: ViewerContentProps
 
   const handleSave = async () => {
     if (busyRef.current !== null) return;
+    const target = base64;
     busyRef.current = 'save';
     setBusy('save');
     try {
-      await savePhotoToLibrary(base64);
-      if (mounted.current) setSaved(true);
+      await savePhotoToLibrary(target);
+      if (mounted.current && activeBase64Ref.current === target) setSaved(true);
     } catch (e) {
       if (mounted.current) {
         const message = e instanceof PhotoPermissionError || e instanceof PhotoExportError

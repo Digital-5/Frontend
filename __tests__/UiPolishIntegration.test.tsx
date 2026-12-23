@@ -1,7 +1,6 @@
 import '../test/chatHost';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import { Alert, AppState, type AppStateStatus } from 'react-native';
-import AppShell from '../src/views/AppShell';
 import * as Messenger from '../src/service/Messenger';
 import { pickChatPhoto } from '../src/views/photoPicker';
 import { ApiError, setRelayAccess, type AccountAccess } from '../src/service/api';
@@ -11,6 +10,11 @@ import {
   saveVerboseDeliveryLabels,
 } from '../src/service/config';
 import { formatMessageTime } from '../src/views/messageMeta';
+
+jest.mock('react-native-qrcode-svg', () => 'QRCode');
+jest.dontMock('../src/views/ProfileView');
+jest.dontMock('../src/views/TransferReceiveView');
+const AppShell = (require('../src/views/AppShell') as typeof import('../src/views/AppShell')).default;
 
 jest.mock('../src/components', () => ({
   Icon: 'Icon',
@@ -57,7 +61,7 @@ jest.mock('../src/service/Messenger', () => ({
   cancelHeldTexts: jest.fn(),
   pollMessages: jest.fn(),
   replenishPreKeys: jest.fn(),
-  markRead: async () => {},
+  markRead: jest.fn(),
   subscribe: jest.fn(),
   getMessages: jest.fn(),
   sendPhoto: jest.fn(),
@@ -77,6 +81,16 @@ jest.mock('../src/service/Messenger', () => ({
   blockDeliveryRequest: jest.fn(),
   getDeliveryGrant: jest.fn(),
   setDeliveryGrant: jest.fn(),
+  startReceivingTransfer: jest.fn(),
+  completeReceivingTransfer: jest.fn(),
+  cancelReceivingTransfer: jest.fn(),
+  parseTransferQr: jest.fn(),
+  describeTransferKey: jest.fn(),
+  approveTransfer: jest.fn(),
+  cancelTransfer: jest.fn(),
+  transferState: jest.fn(),
+  forgetMovedAccount: jest.fn(),
+  UnreadableEnvelopes: class extends Error {},
 }));
 
 const verified: AccountAccess = { status: 1, mode: 'ENFORCED', canUseApp: true, canInvite: true, canClaimInvite: false };
@@ -121,6 +135,7 @@ beforeEach(() => {
   jest.mocked(Messenger.getMessages).mockResolvedValue([]);
   jest.mocked(Messenger.pollMessages).mockResolvedValue(0);
   jest.mocked(Messenger.replenishPreKeys).mockResolvedValue(undefined);
+  jest.mocked(Messenger.markRead).mockResolvedValue(undefined);
   jest.mocked(Messenger.subscribe).mockReturnValue(() => {});
   jest.mocked(Messenger.loadInvitation).mockResolvedValue(null);
   jest.mocked(Messenger.getInboxProtection).mockResolvedValue(false);
@@ -277,5 +292,211 @@ test('Audit-02/03: Add Chat Android Back is blocked mid-lookup and never navigat
     resolveLookup({ userId: 'bobby-id', username: 'bobby', name: 'bobby', lastMessage: '', updatedAt: 0, unread: 0 });
   });
   expect(await screen.findByLabelText('View profile for bobby')).toBeTruthy();
+});
+
+test.each([
+  ['INVITE_INVALID', new ApiError(400, 'invalid', { code: 'INVITE_INVALID' }), 'This code is invalid or has expired. Ask for a new one.'],
+  ['429', new ApiError(429, 'too many'), 'Too many attempts. Wait a moment and try again.'],
+] as const)('GRACE mode preserves ActivationView draft and %s claim error across foreground resume and Check again', async (_, failure, expectedMessage) => {
+  const emitAppState = watchAppState();
+  const grace: AccountAccess = { status: 0, mode: 'GRACE', canUseApp: true, canInvite: false, canClaimInvite: true };
+  const code = 'A'.repeat(43);
+  let resolveRefresh!: (access: AccountAccess) => void;
+  jest.mocked(Messenger.refreshAccess)
+    .mockResolvedValueOnce(grace)
+    .mockResolvedValueOnce(grace)
+    .mockReturnValueOnce(new Promise((resolve) => { resolveRefresh = resolve; }));
+  jest.mocked(Messenger.claimInvite).mockRejectedValueOnce(failure);
+
+  render(<AppShell />);
+  fireEvent.changeText(await screen.findByLabelText('Invite code'), code);
+  await tap(screen.getByText('Activate account'));
+  expect(screen.getByText(expectedMessage)).toBeTruthy();
+
+  await emitAppState('active');
+  expect(screen.getByText(expectedMessage)).toBeTruthy();
+  expect(screen.getByLabelText('Invite code')).toHaveDisplayValue(code);
+
+  // Tapping Check again while in GRACE must keep ActivationView and the draft mounted instead of flashing ChatOverview.
+  act(() => { fireEvent.press(screen.getByText('Check again')); });
+  expect(screen.getByText('Activate your account')).toBeTruthy();
+  expect(screen.queryByText('Friend')).toBeNull();
+  expect(screen.getByLabelText('Invite code')).toHaveDisplayValue(code);
+
+  await act(async () => { resolveRefresh(grace); });
+  expect(screen.getByText(expectedMessage)).toBeTruthy();
+  expect(screen.getByLabelText('Invite code')).toHaveDisplayValue(code);
+});
+
+test('push sync: concurrent AppState resume during onEnable cannot overwrite denial or grant, and stale pre-onEnable resume is ignored', async () => {
+  const emitAppState = watchAppState();
+  const notifications = jest.requireMock('../src/service/Notifications');
+  let resolveEnableDeny!: (s: { permission: string; registered: boolean; error?: string }) => void;
+  let resolveStalePerm!: (p: string) => void;
+  let resolveEnableGrant!: (s: { permission: string; registered: boolean; error?: string }) => void;
+  notifications.syncPushStatus
+    .mockResolvedValueOnce({ permission: 'undetermined', registered: false })
+    .mockReturnValueOnce(new Promise((r) => { resolveEnableDeny = r; }))
+    .mockReturnValueOnce(new Promise((r) => { resolveEnableGrant = r; }));
+
+  render(<AppShell />);
+  await tap(await screen.findByLabelText('Settings'));
+  expect(await screen.findByText('Enable notifications')).toBeTruthy();
+
+  // Case 1: Android OS permission dialog dismisses and fires AppState -> active while onEnable is pending.
+  act(() => { fireEvent.press(screen.getByText('Enable notifications')); });
+  notifications.readNotificationPermission.mockResolvedValueOnce('denied');
+  await emitAppState('active');
+  await act(async () => { resolveEnableDeny({ permission: 'denied', registered: false }); });
+  expect(screen.getByText('Allow notifications for D5 in Android settings and try again.')).toBeTruthy();
+
+  // Case 2: AppState resume started BEFORE onEnable and resolves AFTER onEnable must not overwrite enabled state.
+  notifications.readNotificationPermission.mockReturnValueOnce(new Promise((r) => { resolveStalePerm = r; }));
+  await emitAppState('active');
+  act(() => { fireEvent.press(screen.getByText('Enable notifications')); });
+  await act(async () => { resolveEnableGrant({ permission: 'enabled', registered: true }); });
+  expect(await screen.findByText('Enabled on this device')).toBeTruthy();
+
+  await act(async () => { resolveStalePerm('denied'); });
+  expect(screen.getByText('Enabled on this device')).toBeTruthy();
+  expect(screen.queryByText('Enable notifications')).toBeNull();
+});
+
+test('push sync: revoking OS permission clears stale pushError, and syncPushStatus status.error / onEnable catch record errors', async () => {
+  const emitAppState = watchAppState();
+  const notifications = jest.requireMock('../src/service/Notifications');
+  notifications.syncPushStatus
+    .mockResolvedValueOnce({ permission: 'enabled', registered: false, error: 'Firebase unavailable' })
+    .mockRejectedValueOnce(new ApiError(401, 'unauthorized'));
+
+  render(<AppShell />);
+  await tap(await screen.findByLabelText('Settings'));
+  expect(await screen.findByText('Firebase unavailable')).toBeTruthy();
+  // status.error from syncPushStatus must also be recorded in diagnostics lastError.
+  expect(screen.getByText(/Register notifications/)).toBeTruthy();
+
+  // Revoking notification permission in OS settings clears stale pushError.
+  notifications.readNotificationPermission.mockResolvedValueOnce('denied');
+  await emitAppState('active');
+  expect(await screen.findByText('Enable notifications')).toBeTruthy();
+  expect(screen.queryByText('Firebase unavailable')).toBeNull();
+
+  // Catching a 401 in onEnable invokes onRelayError (showing Access denied) and records the error.
+  await tap(screen.getByText('Enable notifications'));
+  await tap(screen.getByLabelText('Back'));
+  expect(await screen.findByText('Access denied')).toBeTruthy();
+});
+
+test('loadVerboseDeliveryLabels error is reported in diagnostics while keeping false fallback', async () => {
+  jest.mocked(loadVerboseDeliveryLabels).mockRejectedValueOnce(new Error('corrupt verbose pref'));
+  render(<AppShell />);
+  await tap(await screen.findByLabelText('Settings'));
+  const toggle = await screen.findByLabelText('Show verbose delivery status labels');
+  expect(toggle.props.value).toBe(false);
+  expect(screen.getByText('Load diagnostics setting')).toBeTruthy();
+  expect(screen.queryByText(/corrupt verbose pref/)).toBeNull();
+  await tap(screen.getByLabelText('Expand app error'));
+  expect(screen.getByText(/corrupt verbose pref/)).toBeTruthy();
+});
+
+test('openChat vs Messenger.subscribe race sets messagesError on rejected latest read and skips markRead', async () => {
+  jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  let notify!: () => void;
+  jest.mocked(Messenger.subscribe).mockImplementation((listener) => {
+    notify = listener;
+    return () => {};
+  });
+  let resolveOpen!: (items: Messenger.ChatMessage[]) => void;
+  let rejectSub!: (err: Error) => void;
+  jest.mocked(Messenger.getMessages)
+    .mockReturnValueOnce(new Promise((resolve) => { resolveOpen = resolve; }))
+    .mockReturnValueOnce(new Promise((_, reject) => { rejectSub = reject; }));
+
+  render(<AppShell />);
+  const friend = await screen.findByText('Friend');
+  act(() => { fireEvent.press(friend); });
+  // Subscription triggers a newer loadChatMessages while openChat's read is still in flight.
+  act(() => { notify(); });
+
+  // openChat's superseded read settles, then subscription's latest read fails.
+  await act(async () => { resolveOpen([]); });
+  await act(async () => { rejectSub(new Error('vault read error')); });
+
+  expect(await screen.findByText('Could not load chat history.')).toBeTruthy();
+  expect(screen.queryByText('No messages yet')).toBeNull();
+  expect(Messenger.markRead).not.toHaveBeenCalled();
+});
+
+test('signupFeedback and push state are cleared across transfer onReceived and onMoved', async () => {
+  jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  try {
+    const notifications = jest.requireMock('../src/service/Notifications');
+    notifications.syncPushStatus
+      .mockResolvedValueOnce({ permission: 'enabled', registered: false, error: 'Old account push error' })
+      .mockResolvedValueOnce({ permission: 'undetermined', registered: false });
+
+    const movedAccount = { userId: 'moved-1', username: 'mover' };
+    jest.mocked(Messenger.getAccount).mockResolvedValue(null);
+    jest.mocked(Messenger.register).mockRejectedValueOnce(new ApiError(429, 'too many'));
+    jest.mocked(Messenger.startReceivingTransfer).mockResolvedValue({
+      qr: 'd5-transfer:1:B' + 'A'.repeat(43),
+      identityKey: 'B' + 'A'.repeat(43),
+      safetyCode: '11111 22222 33333 44444',
+    });
+    jest.mocked(Messenger.completeReceivingTransfer).mockImplementationOnce(async () => {
+      jest.mocked(Messenger.getAccount).mockResolvedValue(movedAccount);
+      return movedAccount;
+    });
+    jest.mocked(Messenger.parseTransferQr).mockReturnValue('B' + 'B'.repeat(43));
+    jest.mocked(Messenger.describeTransferKey).mockResolvedValue({ safetyCode: '11111 22222 33333 44444' });
+    jest.mocked(Messenger.approveTransfer).mockResolvedValue({ expiresAt: Date.now() + 60_000 });
+    jest.mocked(Messenger.transferState).mockResolvedValue('moved');
+    jest.mocked(Messenger.forgetMovedAccount).mockImplementationOnce(async () => {
+      jest.mocked(Messenger.getAccount).mockResolvedValue(null);
+    });
+
+    render(<AppShell />);
+    fireEvent.changeText(await screen.findByLabelText('Username'), 'mover');
+    fireEvent.changeText(screen.getByLabelText('Invite code'), 'A'.repeat(43));
+    await tap(screen.getByText('Create account'));
+    expect(screen.getByText('Too many attempts. Wait a moment and try again.')).toBeTruthy();
+
+    // Receive account via TransferReceiveView -> onReceived.
+    jest.useFakeTimers();
+    await tap(screen.getByText('Move from my old phone'));
+    await act(async () => { await jest.advanceTimersByTimeAsync(3000); });
+    jest.useRealTimers();
+    expect(await screen.findByText('Friend')).toBeTruthy();
+
+    // Verify old account push error showed up, then move account away -> onMoved.
+    await tap(screen.getByLabelText('Settings'));
+    expect(await screen.findByText('Old account push error')).toBeTruthy();
+    await tap(screen.getByLabelText('Back'));
+
+    await tap(screen.getByLabelText('My profile'));
+    await tap(await screen.findByText('Move to a new phone'));
+    await tap(screen.getByText('Scan code on new phone'));
+    await act(async () => {
+      fireEvent(screen.UNSAFE_getByProps({ facing: 'back' }), 'barcodeScanned', { data: 'fixture' });
+    });
+    await tap(screen.getByText('Codes match, move account'));
+
+    // Back on SignupView after onMoved: stale 429 signup error must be gone!
+    expect(await screen.findByLabelText('Username')).toBeTruthy();
+    expect(screen.queryByText('Too many attempts. Wait a moment and try again.')).toBeNull();
+
+    // Sign into a second account and verify stale push error from the previous account was reset!
+    const secondAccount = { userId: 'second-2', username: 'second' };
+    jest.mocked(Messenger.getAccount).mockResolvedValue(secondAccount);
+    jest.mocked(Messenger.register).mockResolvedValueOnce(secondAccount);
+    fireEvent.changeText(screen.getByLabelText('Username'), 'second');
+    fireEvent.changeText(screen.getByLabelText('Invite code'), 'B'.repeat(43));
+    await tap(screen.getByText('Create account'));
+    await tap(await screen.findByLabelText('Settings'));
+    expect(screen.queryByText('Old account push error')).toBeNull();
+    expect(await screen.findByText('Enable notifications')).toBeTruthy();
+  } finally {
+    jest.useRealTimers();
+  }
 });
 

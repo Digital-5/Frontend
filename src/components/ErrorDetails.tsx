@@ -16,14 +16,8 @@ type Props = {
 const shareCounts = { app: 'App error: 1', server: 'Server check error: 1', crash: 'Uncaught error: 1' };
 const defaultLabels = { app: 'app error', server: 'server error', crash: 'crash report' };
 
-export const errorSummary = (details: string): string => {
-  const rawLines = details.split('\n').filter((line) => line.trim());
-  if (rawLines.length === 0) return details;
-  const firstLine = rawLines[0].trim();
-  const secondRaw = rawLines[1];
-  if (!secondRaw || /^\s+at\s/.test(secondRaw)) return firstLine;
-  return `${firstLine} — ${secondRaw.trim()}`;
-};
+export const errorSummary = (details: string): string =>
+  details.split('\n').find((line) => line.trim())?.trim() ?? details;
 
 export default function ErrorDetails({ details, source = 'app', label, onError }: Props) {
   const styles = useStyles();
@@ -48,7 +42,7 @@ export default function ErrorDetails({ details, source = 'app', label, onError }
       >
         <View style={styles.blockText}>
           {expanded ? (
-            <Text selectable style={styles.error}>{details}</Text>
+            <Text style={styles.error}>{details}</Text>
           ) : (
             <Text numberOfLines={2} style={styles.error}>{summary}</Text>
           )}

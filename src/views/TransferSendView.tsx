@@ -48,11 +48,13 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
   const [permission, requestPermission] = useCameraPermissions();
   const [now, setNow] = useState(Date.now());
   const [cancelling, setCancelling] = useState(false);
+  const [cancelNotice, setCancelNotice] = useState('');
   const [pollFailed, setPollFailed] = useState(false);
   const [checkingNow, setCheckingNow] = useState(false);
   const scanned = useRef(false);
   const approving = useRef(false);
   const cancellingRef = useRef(false);
+  const inFlightPollRef = useRef<Promise<void> | null>(null);
   const checkWaitingRef = useRef<((manual?: boolean) => Promise<void>) | null>(null);
 
   const busy = phase.name === 'working' || phase.name === 'waiting' ||
@@ -70,35 +72,63 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
     if (phase.name !== 'waiting') {
       setPollFailed(false);
       setCheckingNow(false);
+      setCancelNotice('');
+      inFlightPollRef.current = null;
       checkWaitingRef.current = null;
       return;
     }
     let active = true;
-    let checking = false;
+    let manualWaiters = 0;
+    inFlightPollRef.current = null;
     setPollFailed(false);
     setCheckingNow(false);
+    setCancelNotice('');
     const expiresAt = phase.expiresAt;
     const check = async (manual = false) => {
-      if (!active || checking || cancellingRef.current) return;
-      checking = true;
-      if (manual) setCheckingNow(true);
-      setNow(Date.now());
-      try {
-        const state = await Messenger.transferState(expiresAt);
-        if (!active) return;
-        setNow(Date.now());
-        setPollFailed(false);
-        if (state === 'moved') setPhase({ name: 'cleaning' });
-        else if (state === 'expired') setPhase({ name: 'expired' });
-      } catch {
-        // Offline for a moment: keep waiting, the next check decides.
-        if (active) {
-          setNow(Date.now());
-          setPollFailed(true);
+      if (!active || cancellingRef.current) return;
+      if (inFlightPollRef.current) {
+        if (!manual) return inFlightPollRef.current;
+        manualWaiters++;
+        setCheckingNow(true);
+        try {
+          await inFlightPollRef.current;
+        } finally {
+          manualWaiters--;
+          if (active && manualWaiters === 0) setCheckingNow(false);
         }
+        return;
+      }
+      if (manual) {
+        manualWaiters++;
+        setCheckingNow(true);
+      }
+      const execute = async () => {
+        setNow(Date.now());
+        try {
+          const state = await Messenger.transferState(expiresAt);
+          if (!active) return;
+          setNow(Date.now());
+          setPollFailed(false);
+          if (state === 'moved') setPhase({ name: 'cleaning' });
+          else if (state === 'expired') setPhase({ name: 'expired' });
+        } catch {
+          // Offline for a moment: keep waiting, the next check decides.
+          if (active) {
+            setNow(Date.now());
+            setPollFailed(true);
+          }
+        }
+      };
+      const run = execute();
+      inFlightPollRef.current = run;
+      try {
+        await run;
       } finally {
-        checking = false;
-        if (active && manual) setCheckingNow(false);
+        if (inFlightPollRef.current === run) inFlightPollRef.current = null;
+        if (manual) {
+          manualWaiters--;
+          if (active && manualWaiters === 0) setCheckingNow(false);
+        }
       }
     };
     checkWaitingRef.current = check;
@@ -106,6 +136,7 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
     void check();
     return () => {
       active = false;
+      inFlightPollRef.current = null;
       checkWaitingRef.current = null;
       clearInterval(timer);
     };
@@ -193,21 +224,27 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
     if (cancellingRef.current) return;
     cancellingRef.current = true;
     setCancelling(true);
+    setCancelNotice('');
+    let failed = false;
     try {
       await Messenger.cancelTransfer();
       setPhase(current => current.name === 'waiting'
         ? { name: 'intro', notice: 'Move cancelled. Your account still works on this phone.' }
         : current);
-    } catch (e) {
-      setPhase(current => current.name === 'waiting' ? { name: 'error', message: errorText(e) } : current);
+    } catch {
+      failed = true;
+      setCancelNotice('Could not cancel. Checking whether your account has already moved.');
     } finally {
       cancellingRef.current = false;
       setCancelling(false);
     }
+    if (failed) await checkWaitingRef.current?.(false);
   };
 
-  const secondsLeft = phase.name === 'waiting' ? Math.max(0, Math.round((phase.expiresAt - now) / 1000)) : 0;
-  const expiredUnreachable = phase.name === 'waiting' && secondsLeft === 0 && pollFailed;
+  const remainingMs = phase.name === 'waiting' ? Math.max(0, phase.expiresAt - now) : 0;
+  const secondsLeft = Math.ceil(remainingMs / 1000);
+  const isExpired = phase.name === 'waiting' && remainingMs === 0;
+  const expiredUnreachable = isExpired && pollFailed;
 
   return (
     <TransferScreen title="Move to a new phone" onBack={onBack} disabled={busy}>
@@ -315,9 +352,18 @@ export default function TransferSendView({ account, onBack, onMoved }: Props) {
             <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.waitingAlert}>
               Approval time ended. Check your connection to confirm whether your account moved.
             </Text>
+          ) : isExpired ? (
+            <Text style={styles.hint}>
+              Checking whether the move finished…
+            </Text>
           ) : (
             <Text style={styles.hint}>
               Approval expires in {Math.floor(secondsLeft / 60)}:{String(secondsLeft % 60).padStart(2, '0')}.
+            </Text>
+          )}
+          {!!cancelNotice && (
+            <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.waitingAlert}>
+              {cancelNotice}
             </Text>
           )}
           <View style={styles.actions}>
