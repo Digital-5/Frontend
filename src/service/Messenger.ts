@@ -537,9 +537,14 @@ export const acceptDeliveryRequest = (senderId: string, requestId: string) =>
 export const blockDeliveryRequest = (senderId: string) => {
   bumpGrantEpoch(senderId);
   clearAutoGrant(senderId);
+  const generation = accountGeneration;
   return orderGrantWrite(senderId, async () => {
     await api.blockDeliveryRequest(await authToken(), senderId);
     clearAutoGrant(senderId);
+    await exclusive(async () => {
+      const account = await getAccount();
+      if (account) await cancelOfflineQueue(account.userId, senderId, 'blocked');
+    }, generation);
   });
 };
 export const declineDeliveryRequest = (senderId: string) => {
@@ -686,7 +691,7 @@ async function forgetPeerSessions(peer: string) {
   await deleteSession(peer);
 }
 
-async function cancelOfflineQueue(self: string, peer: string) {
+async function cancelOfflineQueue(self: string, peer: string, reason: 'trust' | 'blocked' = 'trust') {
   const queued = (await OfflineQueue.readQueue(self)).filter(item => item.peer === peer);
   if (!queued.length) return;
   const textIds = new Set(queued.filter(item => item.kind === 'text').map(item => item.id));
@@ -702,8 +707,9 @@ async function cancelOfflineQueue(self: string, peer: string) {
           retryExact: undefined,
           prekeyDenied: undefined,
           failureReason: undefined,
-          textOutcome: undefined,
-          held: true,
+          ...(reason === 'blocked'
+            ? { held: undefined, textOutcome: 'not sent' }
+            : { textOutcome: undefined, held: true }),
         };
       } else if (photoIds.has(m.id) && m.photo && m.photo.state !== 'delivered') {
         messages[i] = { ...m, photo: { state: 'cancelled', transfer: '' } };
@@ -1067,17 +1073,22 @@ export async function sendText(
           return;
         }
         const sender = identityTag(await getIdentity());
-        await OfflineQueue.enqueueItem(account.userId, {
-          kind: 'text',
-          id: entry.id,
-          peer,
-          text,
-          ...(safeReply ? { replyTo: safeReply } : {}),
-          queuedAt: entry.timestamp,
-          relay: getApiUrl(),
-          sender,
-          ...(currentContact?.fingerprint ? { expectedFingerprint: currentContact.fingerprint } : {}),
-        });
+        try {
+          await OfflineQueue.enqueueItem(account.userId, {
+            kind: 'text',
+            id: entry.id,
+            peer,
+            text,
+            ...(safeReply ? { replyTo: safeReply } : {}),
+            queuedAt: entry.timestamp,
+            relay: getApiUrl(),
+            sender,
+            ...(currentContact?.fingerprint ? { expectedFingerprint: currentContact.fingerprint } : {}),
+          });
+        } catch (error) {
+          await showText(peer, entry.id, { textOutcome: 'not sent' });
+          throw error;
+        }
         notifyQueueChange();
         return;
       }
@@ -1289,7 +1300,7 @@ const isTransientQueueError = (error: unknown) =>
   error.code !== 'INBOX_FULL' &&
   ([0, 408, 423].includes(error.status) || error.status >= 500);
 
-async function flushOutbox() {
+async function flushPendingOutbox() {
   // Pre-journal transfer holds have neither an identity pin nor exact bytes.
   // Retire them as uncertain instead of encrypting against today's bundle.
   const legacy = await Local.read<HeldText[]>(K.outbox, []);
@@ -1297,7 +1308,9 @@ async function flushOutbox() {
   if (legacy.length) await Local.write(K.outbox, []);
   const self = await selfId();
   await texts.flush(self);
+}
 
+async function flushOfflineQueue(self: string) {
   const queued = await OfflineQueue.readQueue(self);
   if (!queued.length) return;
 
@@ -1349,7 +1362,10 @@ async function flushOutbox() {
     }
 
     const contact = await loadContact(item.peer);
-    const fingerprintMismatch = !!item.expectedFingerprint && !!contact?.fingerprint && contact.fingerprint !== item.expectedFingerprint;
+    const fingerprintMismatch = !!item.expectedFingerprint && (
+      contact?.fingerprint !== item.expectedFingerprint ||
+      contact?.rejectedFingerprint === item.expectedFingerprint
+    );
     if (contact?.trustRequired || fingerprintMismatch) {
       if (item.kind === 'text') {
         await showText(item.peer, item.id, { held: true });
@@ -1708,10 +1724,10 @@ export function sendPhoto(peer: string, jpegBase64: string, options?: SendOption
     if (contact?.trustRequired) {
       throw new Error('Verify this contact’s security code before sending.');
     }
+    Protocol.validatePhotoBase64(jpegBase64);
     const id = Protocol.newPhotoId();
     const timestamp = Date.now();
     const sender = identityTag(await getIdentity());
-    await writeMedia(mediaKey(self, peer, id), jpegBase64);
     await OfflineQueue.enqueueItem(self, {
       kind: 'photo',
       id,
@@ -1721,6 +1737,12 @@ export function sendPhoto(peer: string, jpegBase64: string, options?: SendOption
       sender,
       ...(contact?.fingerprint ? { expectedFingerprint: contact.fingerprint } : {}),
     });
+    try {
+      await writeMedia(mediaKey(self, peer, id), jpegBase64);
+    } catch (error) {
+      await OfflineQueue.removeItem(self, peer, id).catch(() => undefined);
+      throw error;
+    }
     await editMessages(peer, msgs => {
       msgs.push({ id, isSent: true, timestamp, text: 'Photo', photo: { state: 'queuedOffline', transfer: '' } });
     });
@@ -2003,7 +2025,7 @@ export async function pollMessages(): Promise<number> {
   if (!account) return 0;
   const self = account.userId;
   // Replay local write-ahead records even when the relay is unreachable.
-  await exclusive(flushOutbox, generation);
+  await exclusive(flushPendingOutbox, generation);
   const token = await authToken();
   await advertise(self, token);
   const envelopes = (await api.pendingEnvelopes(token)).sort((a, b) => a.id - b.id);
@@ -2019,6 +2041,7 @@ export async function pollMessages(): Promise<number> {
       try { await api.acknowledge(token, envelope.id); }
       catch { ackFailed = true; } // Redelivery uses the durable processed marker.
     }
+    await flushOfflineQueue(self);
     await scheduleDownloads(self, token);
     for (const job of (await jobs(self)).out) {
       if ((job.phase === 'idle' && job.previous.length === 0) || !due(job.descriptor.transfer)) continue;
@@ -2278,6 +2301,9 @@ export async function approveTransfer(
     const history = await exclusive(async () => {
       if ((await jobs(account.userId)).incoming.some(job => !job.saved)) {
         throw new Error('Waiting for incoming photos. Let them finish downloading, then try again.');
+      }
+      if (await OfflineQueue.hasQueuedItems(account.userId)) {
+        throw new Error('You have unsent queued messages. Wait for them to send or cancel them before moving to a new phone.');
       }
       return exportHistory(account.userId);
     }, generation);

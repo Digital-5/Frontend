@@ -30,6 +30,9 @@ export type QueuedPhotoItem = QueuedBinding & {
 
 export type QueuedItem = QueuedTextItem | QueuedPhotoItem;
 
+export const MAX_OFFLINE_QUEUE_ITEMS = 100;
+export const MAX_OFFLINE_QUEUE_PHOTOS = 20;
+
 const key = (self: string) => `offline_queue_v1_${scope(self)}`;
 
 export async function readQueue(self: string): Promise<QueuedItem[]> {
@@ -37,11 +40,18 @@ export async function readQueue(self: string): Promise<QueuedItem[]> {
 }
 
 export async function enqueueItem(self: string, item: QueuedItem): Promise<void> {
-  await updateFile<QueuedItem[]>(key(self), [], (old) =>
-    old.some((existing) => existing.peer === item.peer && existing.id === item.id)
-      ? old.map((existing) => (existing.peer === item.peer && existing.id === item.id ? item : existing))
-      : [...old, item],
-  );
+  await updateFile<QueuedItem[]>(key(self), [], (old) => {
+    if (old.some((existing) => existing.peer === item.peer && existing.id === item.id)) {
+      return old.map((existing) => (existing.peer === item.peer && existing.id === item.id ? item : existing));
+    }
+    if (old.length >= MAX_OFFLINE_QUEUE_ITEMS) {
+      throw new Error('Offline queue is full. Reconnect to send waiting messages.');
+    }
+    if (item.kind === 'photo' && old.filter((e) => e.kind === 'photo').length >= MAX_OFFLINE_QUEUE_PHOTOS) {
+      throw new Error('Offline photo queue is full. Reconnect to send waiting photos.');
+    }
+    return [...old, item];
+  });
 }
 
 export async function removeItem(self: string, peer: string, id: string): Promise<boolean> {

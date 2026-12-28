@@ -35,6 +35,9 @@ const mockRelay = {
   pendingSenderIdentity: jest.fn(),
   getInboxProtection: jest.fn(async () => false),
   setDeliveryGrant: jest.fn(async () => undefined),
+  blockDeliveryRequest: jest.fn(async () => undefined),
+  transferChallenge: jest.fn(),
+  cancelTransfer: jest.fn(async () => undefined),
 };
 const mockCrypto = jest.fn();
 
@@ -42,6 +45,7 @@ let mockSeq = 0;
 const mockProtocol = {
   PHOTO_PREFIX: 'control:',
   newPhotoId: () => `id-${++mockSeq}`,
+  validatePhotoBase64: jest.fn(),
   sealPhoto: jest.fn(),
   openPhoto: jest.fn(),
   encodePhoto: (d: PhotoDescriptor) => 'control:' + JSON.stringify(d),
@@ -107,9 +111,17 @@ beforeEach(() => {
     identityKey: `${peer}-key`,
   }));
   mockRelay.pendingSenderIdentity.mockReset().mockResolvedValue({ identityKey: 'peer-key' });
+  mockRelay.blockDeliveryRequest.mockReset().mockResolvedValue(undefined);
+  mockRelay.transferChallenge.mockReset().mockResolvedValue({
+    transferId: 'tr-move-1',
+    nonce: 'nonce-1',
+    expiresAt: 1900000000000,
+  });
+  mockRelay.cancelTransfer.mockReset().mockResolvedValue(undefined);
   mockPhotoApi.enablePhotos.mockResolvedValue(undefined);
   mockPhotoApi.uploadPhoto.mockResolvedValue(serverQueued);
   mockPhotoApi.photoStatus.mockResolvedValue(serverQueued);
+  mockProtocol.validatePhotoBase64.mockReset();
   mockProtocol.sealPhoto.mockImplementation((_jpeg: string, _id: string, transfer: string) => ({
     ciphertext: new Uint8Array([42, mockSeq]),
     key: 'key-' + transfer,
@@ -636,5 +648,223 @@ describe('OfflineQueue — security hardenings', () => {
     expect(mockRelay.sendEnvelope).not.toHaveBeenCalled();
     expect(mockProtocol.sealPhoto).not.toHaveBeenCalled();
     expect(mockPhotoApi.uploadPhoto).not.toHaveBeenCalled();
+  });
+
+  test('Point 1: sendPhoto offline validates canonical JPEG base64 before writing media or enqueueing', async () => {
+    const actualValidate = jest.requireActual<typeof import('../src/service/PhotoProtocol')>(
+      '../src/service/PhotoProtocol',
+    ).validatePhotoBase64;
+    const validJpeg = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP7//2Q==';
+    const nonCanonicalJpeg = validJpeg.replace(/\//g, '_').replace(/\+/g, '-');
+    const notJpeg = Buffer.from('not-a-jpeg-file-at-all').toString('base64');
+
+    mockProtocol.validatePhotoBase64.mockImplementation(actualValidate);
+
+    for (const bad of ['', 'abc', notJpeg, nonCanonicalJpeg, 'AAAA'.repeat(2_000_000)]) {
+      mockWrite.mockClear();
+      await expect(messenger.sendPhoto('peer', bad, { queueOffline: true })).rejects.toThrow();
+      expect(mockWrite).not.toHaveBeenCalled();
+      expect(await offlineQueue.readQueue('self')).toHaveLength(0);
+    }
+
+    // Valid canonical JPEG passes and enqueues cleanly
+    await messenger.sendPhoto('peer', validJpeg, { queueOffline: true });
+    expect(await offlineQueue.readQueue('self')).toHaveLength(1);
+  });
+
+  test('Point 2a: missing contact or missing contact.fingerprint fails closed when expectedFingerprint is set', async () => {
+    await messenger.sendText('peer', 'pinned text', undefined, { queueOffline: true });
+    await messenger.sendPhoto('peer', jpeg, { queueOffline: true });
+    const [, pic] = await messenger.getMessages('peer');
+
+    // Contact record removed completely
+    mockDisk.set('contacts', []);
+    ({ messenger, offlineQueue } = launch());
+    await messenger.pollMessages();
+
+    expect(mockRelay.sendEnvelope).not.toHaveBeenCalled();
+    expect(mockPhotoApi.uploadPhoto).not.toHaveBeenCalled();
+    expect(await messenger.hasPendingQueue()).toBe(false);
+    expect((await messenger.getMessages('peer'))[0]).toMatchObject({ text: 'pinned text', held: true, pending: undefined, queued: undefined });
+    expect((await messenger.getMessages('peer'))[1]).toMatchObject({ photo: { state: 'cancelled', transfer: '' } });
+    expect(await messenger.getPhotoData('peer', pic.id)).toBeNull();
+
+    // Contact present but fingerprint missing
+    mockDisk.delete('chat_peer');
+    mockDisk.set('contacts', [
+      { userId: 'peer', name: 'Bob', username: 'bob', fingerprint: 'fp-peer', lastMessage: '', updatedAt: 1, unread: 0 },
+    ]);
+    ({ messenger, offlineQueue } = launch());
+    await messenger.sendText('peer', 'pinned text 2', undefined, { queueOffline: true });
+    await messenger.sendPhoto('peer', jpeg, { queueOffline: true });
+    const [, pic2] = await messenger.getMessages('peer');
+
+    mockDisk.set('contacts', [
+      { userId: 'peer', name: 'Bob', username: 'bob', lastMessage: '', updatedAt: 2, unread: 0 },
+    ]);
+    ({ messenger, offlineQueue } = launch());
+    await messenger.pollMessages();
+
+    expect(mockRelay.sendEnvelope).not.toHaveBeenCalled();
+    expect(mockPhotoApi.uploadPhoto).not.toHaveBeenCalled();
+    expect(await messenger.hasPendingQueue()).toBe(false);
+    expect((await messenger.getMessages('peer'))[0]).toMatchObject({ text: 'pinned text 2', held: true, pending: undefined, queued: undefined });
+    expect((await messenger.getMessages('peer'))[1]).toMatchObject({ photo: { state: 'cancelled', transfer: '' } });
+    expect(await messenger.getPhotoData('peer', pic2.id)).toBeNull();
+  });
+
+  test('Point 2b: rejectedFingerprint matching expectedFingerprint fails closed even when trustRequired is false', async () => {
+    await messenger.sendText('peer', 'rejected pin text', undefined, { queueOffline: true });
+    await messenger.sendPhoto('peer', jpeg, { queueOffline: true });
+    const [, pic] = await messenger.getMessages('peer');
+
+    mockDisk.set('contacts', [
+      {
+        userId: 'peer',
+        name: 'Bob',
+        username: 'bob',
+        fingerprint: 'fp-peer',
+        rejectedFingerprint: 'fp-peer',
+        trustRequired: false,
+        lastMessage: 'Photo',
+        updatedAt: 2,
+        unread: 0,
+      },
+    ]);
+    ({ messenger, offlineQueue } = launch());
+    await messenger.pollMessages();
+
+    expect(mockRelay.sendEnvelope).not.toHaveBeenCalled();
+    expect(mockPhotoApi.uploadPhoto).not.toHaveBeenCalled();
+    expect(mockCrypto.mock.calls.filter(([op]) => op === 'encrypt' || op === 'initiate')).toHaveLength(0);
+    expect(await messenger.hasPendingQueue()).toBe(false);
+    expect((await messenger.getMessages('peer'))[0]).toMatchObject({ text: 'rejected pin text', held: true, pending: undefined, queued: undefined });
+    expect((await messenger.getMessages('peer'))[1]).toMatchObject({ photo: { state: 'cancelled', transfer: '' } });
+    expect(await messenger.getPhotoData('peer', pic.id)).toBeNull();
+  });
+
+  test('Point 3: incoming identity-change envelope is processed BEFORE flushing OfflineQueue in pollMessages', async () => {
+    await messenger.sendText('peer', 'must not encrypt', undefined, { queueOffline: true });
+    await messenger.sendPhoto('peer', jpeg, { queueOffline: true });
+    const [, pic] = await messenger.getMessages('peer');
+
+    mockSecure.set('spk_1', 'spk-key');
+    mockSecure.set('kem_1', 'kem-key');
+    mockSecure.set('opk_1', 'otk-key');
+
+    const baseImpl = mockCrypto.getMockImplementation()!;
+    mockCrypto.mockImplementation(async (op: string, args: Record<string, unknown>) => {
+      if (op === 'decrypt') return null;
+      if (op === 'inspect') return { initial: true, signedPreKeyId: 1, kemPreKeyId: 1, oneTimePreKeyId: 1 };
+      if (op === 'respond') {
+        return {
+          session: 'session-peer-new',
+          text: 'hello from new phone',
+          fingerprint: 'fp-peer-new',
+          remoteIdentityKey: 'peer-new-key',
+          usedOneTimePreKeyId: 1,
+        };
+      }
+      return baseImpl(op, args);
+    });
+
+    mockRelay.pendingEnvelopes.mockResolvedValueOnce([
+      { id: 55, senderUserId: 'peer', senderUsername: 'bob', type: 'INITIAL', content: 'init-new-phone' },
+    ]);
+    mockRelay.pendingSenderIdentity.mockResolvedValueOnce({ identityKey: 'peer-new-key' });
+
+    await messenger.pollMessages();
+
+    expect(mockCrypto.mock.calls.filter(([op]) => op === 'encrypt' || op === 'initiate')).toHaveLength(0);
+    expect(mockRelay.sendEnvelope).not.toHaveBeenCalled();
+    expect(mockPhotoApi.uploadPhoto).not.toHaveBeenCalled();
+    expect(await messenger.hasPendingQueue()).toBe(false);
+
+    const msgs = await messenger.getMessages('peer');
+    expect(msgs[0]).toMatchObject({ text: 'must not encrypt', held: true, pending: undefined, queued: undefined });
+    expect(msgs[1]).toMatchObject({ text: 'Photo', photo: { state: 'cancelled', transfer: '' } });
+    expect(await messenger.getPhotoData('peer', pic.id)).toBeNull();
+  });
+
+  test('Point 4a: enforces MAX_OFFLINE_QUEUE_PHOTOS and MAX_OFFLINE_QUEUE_ITEMS limits', async () => {
+    for (let i = 0; i < offlineQueue.MAX_OFFLINE_QUEUE_PHOTOS; i++) {
+      await messenger.sendPhoto('peer', jpeg, { queueOffline: true });
+    }
+    mockWrite.mockClear();
+    await expect(messenger.sendPhoto('peer', jpeg, { queueOffline: true })).rejects.toThrow(
+      'Offline photo queue is full. Reconnect to send waiting photos.',
+    );
+    expect(mockWrite).not.toHaveBeenCalled();
+    expect(await offlineQueue.readQueue('self')).toHaveLength(offlineQueue.MAX_OFFLINE_QUEUE_PHOTOS);
+
+    const remaining = offlineQueue.MAX_OFFLINE_QUEUE_ITEMS - offlineQueue.MAX_OFFLINE_QUEUE_PHOTOS;
+    for (let i = 0; i < remaining; i++) {
+      await messenger.sendText('peer', `text-${i}`, undefined, { queueOffline: true });
+    }
+    expect(await offlineQueue.readQueue('self')).toHaveLength(offlineQueue.MAX_OFFLINE_QUEUE_ITEMS);
+    await expect(messenger.sendText('peer', 'overflow', undefined, { queueOffline: true })).rejects.toThrow(
+      'Offline queue is full. Reconnect to send waiting messages.',
+    );
+    expect(await offlineQueue.readQueue('self')).toHaveLength(offlineQueue.MAX_OFFLINE_QUEUE_ITEMS);
+    const overflowRow = (await messenger.getMessages('peer')).at(-1);
+    expect(overflowRow).toMatchObject({
+      text: 'overflow',
+      textOutcome: 'not sent',
+      pending: undefined,
+      queued: undefined,
+    });
+  });
+
+  test('Point 4b: sendPhoto offline rolls back queue entry and adds no chat message when writeMedia fails', async () => {
+    mockWrite.mockImplementationOnce(async (name: string, value: unknown) => {
+      // Allow OfflineQueue.enqueueItem write to succeed
+      mockCache.set(name, value);
+      mockDisk.set(name, JSON.parse(JSON.stringify(value)));
+    }).mockRejectedValueOnce(new Error('disk full'));
+
+    await expect(messenger.sendPhoto('peer', jpeg, { queueOffline: true })).rejects.toThrow('disk full');
+
+    expect(await offlineQueue.readQueue('self')).toHaveLength(0);
+    expect(await messenger.getMessages('peer')).toHaveLength(0);
+  });
+
+  test('Point 6a: blockDeliveryRequest cancels queued text as not sent (not held) and cancels/wipes queued photo only for that peer', async () => {
+    await messenger.sendText('peer', 'blocked text', undefined, { queueOffline: true });
+    await messenger.sendPhoto('peer', jpeg, { queueOffline: true });
+    await messenger.sendText('other', 'untouched text', undefined, { queueOffline: true });
+    const [, pic] = await messenger.getMessages('peer');
+
+    await messenger.blockDeliveryRequest('peer');
+
+    expect(mockRelay.blockDeliveryRequest).toHaveBeenCalledWith('auth', 'peer');
+    const peerMsgs = await messenger.getMessages('peer');
+    expect(peerMsgs[0]).toMatchObject({
+      text: 'blocked text',
+      textOutcome: 'not sent',
+      held: undefined,
+      pending: undefined,
+      queued: undefined,
+    });
+    expect(peerMsgs[1]).toMatchObject({ text: 'Photo', photo: { state: 'cancelled', transfer: '' } });
+    expect(await messenger.getPhotoData('peer', pic.id)).toBeNull();
+
+    const remaining = await offlineQueue.readQueue('self');
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0].peer).toBe('other');
+  });
+
+  test('Point 6b: approveTransfer refuses when OfflineQueue has queued items', async () => {
+    await messenger.sendText('peer', 'unsent before move', undefined, { queueOffline: true });
+
+    await expect(
+      messenger.approveTransfer({
+        transferId: 'tr-move-1',
+        identityKey: 'new-phone-key',
+        encryptionKey: 'enc-key',
+      } as never),
+    ).rejects.toThrow(
+      'You have unsent queued messages. Wait for them to send or cancel them before moving to a new phone.',
+    );
+    expect(mockRelay.cancelTransfer).toHaveBeenCalledWith('auth');
   });
 });

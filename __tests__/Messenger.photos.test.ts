@@ -15,6 +15,7 @@ const mockCrypto = jest.fn();
 let mockSeq = 0;
 const mockProtocol = {
   PHOTO_PREFIX: 'control:', newPhotoId: () => `fixture-${++mockSeq}`,
+  validatePhotoBase64: jest.fn(),
   sealPhoto: jest.fn(), openPhoto: jest.fn(), encodePhoto: (d: PhotoDescriptor) => 'control:' + JSON.stringify(d),
   decodePhoto: (text: string) => text.startsWith('control:') ? JSON.parse(text.slice(8)) : null,
   escapePhotoText: (text: string) => text.startsWith('control:') ? 'escaped:' + text : text,

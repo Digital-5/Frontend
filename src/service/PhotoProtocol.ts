@@ -81,13 +81,18 @@ function aad(id: string, transfer: string, sender: string, recipient: string, pr
   return utf8ToBytes(JSON.stringify(['D5:photo', 1, sender, recipient, id, transfer, proof]));
 }
 
-export function sealPhoto(jpeg: string, id: string, transfer: string, sender: string, recipient: string) {
+export function validatePhotoBase64(jpeg: string): Uint8Array {
   if (typeof jpeg !== 'string' || jpeg.length === 0 || jpeg.length % 4 !== 0 ||
       jpeg.length > 4 * Math.ceil(MAX_JPEG / 3)) throw new Error('Invalid photo base64');
   const plaintext = toByteArray(jpeg);
   // base64-js accepts URL-safe aliases and nonzero pad bits: require a canonical round trip.
   checkPhotoJpeg(plaintext);
   if (fromByteArray(plaintext) !== jpeg) throw new Error('Invalid photo base64');
+  return plaintext;
+}
+
+export function sealPhoto(jpeg: string, id: string, transfer: string, sender: string, recipient: string) {
+  const plaintext = validatePhotoBase64(jpeg);
   const key = randomBytes(32);
   const nonce = randomBytes(24);
   const rawProof = randomBytes(32);
