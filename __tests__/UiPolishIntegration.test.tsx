@@ -303,6 +303,7 @@ test('Audit-02/03: disconnecting while photo picker is open keeps error feedback
   jest.mocked(Messenger.refreshAccess).mockRejectedValueOnce(new ApiError(0, 'offline'));
   await emitAppState('active');
   await act(async () => { resolvePick('/9j/'); });
+  await tap(screen.getByLabelText('Send photo'));
   expect(Messenger.sendPhoto).toHaveBeenCalledWith('peer', '/9j/', { queueOffline: true });
   expect(alert).not.toHaveBeenCalled();
 });

@@ -193,6 +193,7 @@ test('denied sends explain the recipient action in chat and in the photo retry a
   expect(screen.getAllByText(/ask .*allow delivery/i)).toHaveLength(2);
   await tap(screen.getByLabelText(/^Sent photo, .*Delivery not allowed$/));
   await tap(screen.getByLabelText('Choose a photo'));
+  await tap(screen.getByLabelText('Send photo'));
   expect(Alert.alert).toHaveBeenCalledTimes(2);
   expect(jest.mocked(Alert.alert).mock.calls.every(([, message]) => /ask .*allow delivery/i.test(message ?? ''))).toBe(true);
 });

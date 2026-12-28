@@ -301,14 +301,45 @@ test('web startup keeps signed-out settings accessible without trying native key
   }
 });
 
-test('gallery sends the compressed JPEG once to the open peer, without the text draft', async () => {
+test('gallery sends the compressed JPEG once to the open peer after preview confirmation, without the text draft', async () => {
   jest.mocked(pickChatPhoto).mockResolvedValue('/9j/');
   await openChat();
   fireEvent.changeText(screen.getByPlaceholderText('Type a message...'), 'not a caption');
   await tap(choose());
+  expect(Messenger.sendPhoto).not.toHaveBeenCalled();
+  expect(screen.getByLabelText('Selected photo preview').props.source.uri).toBe('data:image/jpeg;base64,/9j/');
+  await tap(screen.getByLabelText('Send photo'));
   expect(Messenger.sendPhoto).toHaveBeenCalledWith('peer', '/9j/');
   expect(Messenger.sendText).not.toHaveBeenCalled();
   expect(screen.getByDisplayValue('not a caption')).toBeTruthy();
+});
+
+test('cancelling photo preview discards selection without sending or clearing draft or reply', async () => {
+  jest.mocked(Messenger.getMessages).mockResolvedValue([{ id: 'm1', text: 'Quote me', isSent: false, timestamp: 1 }]);
+  jest.mocked(pickChatPhoto).mockResolvedValue('/9j/');
+  await openChat();
+  fireEvent.changeText(screen.getByPlaceholderText('Type a message...'), 'keep draft');
+  await act(async () => { fireEvent(screen.getByText('Quote me'), 'longPress'); });
+  await tap(screen.getByText('Reply'));
+  expect(screen.getByText('Replying to Friend')).toBeTruthy();
+
+  await tap(choose());
+  fireEvent.changeText(screen.getByLabelText('Photo caption'), 'discarded caption');
+  await tap(screen.getByLabelText('Cancel photo'));
+  expect(screen.queryByLabelText('Selected photo preview')).toBeNull();
+  expect(Messenger.sendPhoto).not.toHaveBeenCalled();
+  expect(screen.getByDisplayValue('keep draft')).toBeTruthy();
+  expect(screen.getByText('Replying to Friend')).toBeTruthy();
+});
+
+test('sending a photo with a caption passes the trimmed caption to Messenger.sendPhoto', async () => {
+  jest.mocked(pickChatPhoto).mockResolvedValue('/9j/');
+  await openChat();
+  await tap(choose());
+  fireEvent.changeText(screen.getByLabelText('Photo caption'), '  Sunset over ridge  ');
+  await tap(screen.getByLabelText('Send photo'));
+  expect(Messenger.sendPhoto).toHaveBeenCalledWith('peer', '/9j/', 'Sunset over ridge');
+  expect(screen.queryByLabelText('Selected photo preview')).toBeNull();
 });
 
 test('cancellation is silent; denial and failure give actionable feedback without native details', async () => {
@@ -365,6 +396,8 @@ test('cold start opens local text and photos before access resolves; a timeout k
   jest.mocked(pickChatPhoto).mockResolvedValueOnce('/9j/');
   await tap(screen.getByLabelText('Send message'));
   await tap(choose());
+  expect(Messenger.sendPhoto).not.toHaveBeenCalled();
+  await tap(screen.getByLabelText('Send photo'));
   expect(Messenger.sendText).toHaveBeenCalledWith('peer', 'draft', undefined, { queueOffline: true });
   expect(pickChatPhoto).toHaveBeenCalledTimes(1);
   expect(Messenger.sendPhoto).toHaveBeenCalledWith('peer', '/9j/', { queueOffline: true });
@@ -480,8 +513,10 @@ test('web also reports send errors (React Native Web Alert is a no-op)', async (
     jest.mocked(pickChatPhoto).mockResolvedValue('/9j/');
     jest.mocked(Messenger.sendPhoto).mockRejectedValue(new Error('private/path.jpg'));
     await tap(choose());
+    await tap(screen.getByLabelText('Send photo'));
     expect(alert).toHaveBeenCalledWith(expect.stringMatching(/could not send/i));
     expect(alert.mock.calls.flat().join(' ')).not.toContain('private/path.jpg');
+    expect(screen.getByLabelText('Selected photo preview')).toBeTruthy();
   } finally {
     Platform.OS = original;
     Reflect.deleteProperty(globalThis, 'window');
@@ -552,6 +587,8 @@ test('sending a photo clears any active replyingTo preview bar', async () => {
   expect(screen.getByText('Replying to Friend')).toBeTruthy();
 
   await tap(choose());
+  expect(screen.getByText('Replying to Friend', { includeHiddenElements: true })).toBeTruthy();
+  await tap(screen.getByLabelText('Send photo'));
   expect(Messenger.sendPhoto).toHaveBeenCalledWith('peer', '/9j/');
   expect(screen.queryByText('Replying to Friend')).toBeNull();
 });

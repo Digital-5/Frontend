@@ -11,7 +11,7 @@ type PhotoBubbleProps = {
   peer: string;
   onLoad: (_peer: string, _id: string) => Promise<string | null>;
   onRetry: (_peer: string, _id: string) => Promise<unknown>;
-  onOpen?: (_photo: { base64: string; label: string; timestamp: number }) => void;
+  onOpen?: (_photo: { base64: string; label: string; timestamp: number; caption?: string }) => void;
   onLongPress?: () => void;
   verboseStatus?: boolean;
 };
@@ -88,11 +88,12 @@ export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPres
     }
   };
   const label = isSent ? 'Sent photo' : 'Received photo';
+  const caption = message.caption?.trim() || undefined;
   const handlePress = () => {
     if (retryable) {
       void retry();
     } else if (rawBase64 && onOpen) {
-      onOpen({ base64: rawBase64, label, timestamp: message.timestamp });
+      onOpen({ base64: rawBase64, label, timestamp: message.timestamp, ...(caption ? { caption } : {}) });
     }
   };
   // Without an image there is nothing else to see, so say why (only after load resolves missing).
@@ -134,6 +135,7 @@ export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPres
           {placeholder}
         </Text>
       )}
+      {caption ? <Text style={[styles.caption, textStyle]}>{caption}</Text> : null}
       {effectiveState === 'permissionRequired' && <Text style={textStyle}>{DELIVERY_DENIED_HINT}</Text>}
       {hint ? <Text style={textStyle} accessibilityLiveRegion="polite">{hint}</Text> : null}
       {verboseCaption ? <Text style={[styles.statusCaption, textStyle]}>{verboseCaption}</Text> : null}
@@ -185,6 +187,7 @@ const useStyles = themedStyles(colors => StyleSheet.create({
   failed: { backgroundColor: colors.outline },
   pending: { backgroundColor: colors.pendingSentBubble },
   image: { width: 196, height: 148, maxWidth: '100%', borderRadius: 8 },
+  caption: { fontSize: 15, lineHeight: 20, maxWidth: 196, flexShrink: 1 },
   sentText: { color: colors.onAction },
   receivedText: { color: colors.onReceivedBubble },
   statusCaption: { fontSize: 11 },

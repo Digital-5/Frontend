@@ -217,6 +217,17 @@ describe.each(['dark', 'light'] as const)('%s chat bubble contrast', mode => {
     }
   });
 
+  it.each([
+    ['sent', { isSent: true, photo: { state: 'delivered', transfer: 'p' } }],
+    ['pending', { isSent: true, photo: { state: 'uploading', transfer: 'p' } }],
+    ['failed', { isSent: true, photo: { state: 'failed', transfer: 'p' } }],
+    ['received', { isSent: false, photo: { state: 'delivered', transfer: 'p' } }],
+  ] satisfies [string, Partial<ChatMessage>][])('keeps %s PhotoBubble caption text readable (>= 4.5:1)', async (_label, message) => {
+    const caption = 'Photo caption text';
+    const rendered = await renderPhotoBubble(mode, { ...message, caption });
+    expectBubbleTextContrast(screen.getByText(caption), rendered);
+  });
+
   it('does not show outgoing verbose captions on received photos', async () => {
     await renderPhotoBubble(mode, { isSent: false, photo: { state: 'delivered', transfer: 'p' } }, true);
     expect(screen.queryByText('Saved on recipient’s device')).toBeNull();
