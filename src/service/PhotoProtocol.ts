@@ -45,7 +45,7 @@ function checked(d: unknown): PhotoDescriptor {
       typeof key !== 'string' || key.length !== 44 || !KEY.test(key) ||
       typeof proof !== 'string' || proof.length !== 64 || !/^[0-9a-f]+$/.test(proof) ||
       typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt <= 0 ||
-      (hasCaption && (typeof caption !== 'string' || caption.length === 0 || caption.length > MAX_PHOTO_CAPTION_LENGTH))) {
+      (hasCaption && (typeof caption !== 'string' || caption.length === 0 || caption.length > MAX_PHOTO_CAPTION_LENGTH || caption !== caption.trim()))) {
     throw new Error('Invalid photo descriptor');
   }
   return { v, kind, id, transfer, key, proof, expiresAt, ...(hasCaption ? { caption } : {}) };

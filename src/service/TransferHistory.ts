@@ -83,7 +83,7 @@ function validate(value: unknown, userId: string): asserts value is Snapshot {
       check(row.cancelled === undefined || (row.cancelled === true && row.isSent && row.textOutcome === undefined));
       check(row.textOutcome === undefined || (row.isSent && (row.textOutcome === 'not sent' || row.textOutcome === 'delivery uncertain')));
       check(row.caption === undefined || (row.jpeg !== undefined && typeof row.caption === 'string' &&
-        row.caption.length > 0 && row.caption.length <= MAX_PHOTO_CAPTION_LENGTH));
+        row.caption.length > 0 && row.caption.length <= MAX_PHOTO_CAPTION_LENGTH && row.caption === row.caption.trim()));
       if (row.replyTo !== undefined) {
         fields(row.replyTo, ['id', 'owner', 'author', 'snippet']);
         const { id, owner, author, snippet } = row.replyTo;

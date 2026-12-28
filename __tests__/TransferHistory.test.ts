@@ -187,6 +187,10 @@ test('rejects invalid photo captions and captions on non-photo rows', async () =
   for (const bytes of [
     badChat([{ ...received, caption: 'Not a photo' }]),
     badChat([{ ...photo, photo: undefined, jpeg, caption: '' }]),
+    badChat([{ ...photo, photo: undefined, jpeg, caption: '   ' }]),
+    badChat([{ ...photo, photo: undefined, jpeg, caption: '\n\t ' }]),
+    badChat([{ ...photo, photo: undefined, jpeg, caption: ' hi' }]),
+    badChat([{ ...photo, photo: undefined, jpeg, caption: 'hi ' }]),
     badChat([{ ...photo, photo: undefined, jpeg, caption: 123 }]),
     badChat([{ ...photo, photo: undefined, jpeg, caption: 'x'.repeat(501) }]),
   ]) {

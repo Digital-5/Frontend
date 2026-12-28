@@ -1928,7 +1928,12 @@ async function finishReceive(self: string, record: InboxRecord) {
   await editMessages(peer, msgs => {
     const i = msgs.findIndex(m => m.id === localId);
     if (i < 0) msgs.push({ id: localId, ...(wireId && { wireId }), isSent: false, timestamp, text, ...(caption && { caption }), ...(replyTo && { replyTo }), ...(photo && { photo }) });
-    else if (!stale && photo && msgs[i].photo?.state !== 'delivered') msgs[i] = { ...msgs[i], photo, ...(caption ? { caption } : {}) };
+    else if (!stale && photo && msgs[i].photo?.state !== 'delivered') {
+      const next: ChatMessage = { ...msgs[i], photo };
+      if (caption) next.caption = caption;
+      else delete next.caption;
+      msgs[i] = next;
+    }
   });
   if (descriptor) {
     if (!stale) await editJobs(self, old => ({ ...old, incoming: [

@@ -812,4 +812,35 @@ describe('photo captions', () => {
     await messenger.deleteMessage('peer', firstPhoto.id);
     expect((await messenger.getContacts())[0].lastMessage).toBe('');
   });
+
+  test('captionless replacement attempt clears stale undelivered caption', async () => {
+    const first = { ...descriptor('replace-1'), id: 'replace-id', expiresAt, caption: 'Old caption' };
+    mockApi.downloadPhoto.mockRejectedValueOnce(new Error('offline'));
+    mockRelay.pendingEnvelopes.mockResolvedValueOnce([envelope(1, mockProtocol.encodePhoto(first))]);
+    await messenger.pollMessages();
+    await turn();
+    const [initial] = await messenger.getMessages('peer');
+    expect(initial).toMatchObject({ id: 'replace-id', caption: 'Old caption', photo: { state: 'waiting', transfer: 'replace-1' } });
+
+    const replacement = { ...descriptor('replace-2'), id: 'replace-id', expiresAt: expiresAt + 1000 };
+    mockRelay.pendingEnvelopes.mockResolvedValueOnce([envelope(2, mockProtocol.encodePhoto(replacement))]);
+    await messenger.pollMessages();
+    await turn();
+    const [updated] = await messenger.getMessages('peer');
+    expect(updated).toMatchObject({ id: 'replace-id', photo: { state: 'delivered', transfer: 'replace-2' } });
+    expect('caption' in updated).toBe(false);
+    expect(updated.caption).toBeUndefined();
+  });
+
+  test('ChatFiles.matches compares caption strictly including undefined', () => {
+    const { matches } = require('../src/service/ChatFiles') as typeof import('../src/service/ChatFiles');
+    const base = { ...descriptor('match-1'), id: 'match-id', expiresAt };
+    const withCaption = { ...base, caption: 'Hello' };
+    const otherCaption = { ...base, caption: 'World' };
+    expect(matches({ jpeg, attempt: base }, base)).toBe(true);
+    expect(matches({ jpeg, attempt: withCaption }, withCaption)).toBe(true);
+    expect(matches({ jpeg, attempt: withCaption }, otherCaption)).toBe(false);
+    expect(matches({ jpeg, attempt: withCaption }, base)).toBe(false);
+    expect(matches({ jpeg, attempt: base }, withCaption)).toBe(false);
+  });
 });

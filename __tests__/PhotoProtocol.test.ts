@@ -92,7 +92,7 @@ describe('photo descriptor captions', () => {
     expect(decodePhoto(PHOTO_PREFIX + JSON.stringify(reordered))).toBeNull();
   });
 
-  test('rejects duplicate caption keys and empty, null, undefined, non-string or oversize captions', () => {
+  test('rejects duplicate caption keys and empty, whitespace-only, untrimmed, null, undefined, non-string or oversize captions', () => {
     const wire = encodePhoto({ ...fields, caption: 'Sunset' });
     const json = wire.slice(PHOTO_PREFIX.length);
     const duplicate = '{"caption":"Sunset",' + json.slice(1);
@@ -100,7 +100,7 @@ describe('photo descriptor captions', () => {
     expect(decodePhoto(PHOTO_PREFIX + duplicate)).toBeNull();
 
     expect(() => encodePhoto({ ...fields, caption: undefined } as unknown as PhotoDescriptor)).toThrow();
-    for (const badCaption of ['', null, 123, true, {}, [], 'x'.repeat(MAX_PHOTO_CAPTION_LENGTH + 1)]) {
+    for (const badCaption of ['', '   ', '\n\t ', ' hi', 'hi ', null, 123, true, {}, [], 'x'.repeat(MAX_PHOTO_CAPTION_LENGTH + 1)]) {
       const bad = { ...fields, caption: badCaption };
       expect(() => encodePhoto(bad as unknown as PhotoDescriptor)).toThrow();
       expect(decodePhoto(PHOTO_PREFIX + JSON.stringify(bad))).toBeNull();
