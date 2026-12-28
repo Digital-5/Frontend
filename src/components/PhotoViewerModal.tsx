@@ -28,6 +28,7 @@ export type PhotoViewerModalProps = {
   base64: string | null;
   label: string;
   timestamp?: number;
+  caption?: string;
   onClose: () => void;
 };
 
@@ -35,6 +36,7 @@ type ViewerContentProps = {
   base64: string;
   label: string;
   timestamp?: number;
+  caption?: string;
   onClose: () => void;
 };
 
@@ -48,13 +50,14 @@ export function PhotoViewerModal({
   base64,
   label,
   timestamp,
+  caption,
   onClose,
 }: PhotoViewerModalProps) {
   if (!visible || !base64) return null;
-  return <ViewerContent base64={base64} label={label} timestamp={timestamp} onClose={onClose} />;
+  return <ViewerContent base64={base64} label={label} timestamp={timestamp} caption={caption} onClose={onClose} />;
 }
 
-function ViewerContent({ base64, label, timestamp, onClose }: ViewerContentProps) {
+function ViewerContent({ base64, label, timestamp, caption, onClose }: ViewerContentProps) {
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const styles = useStyles();
@@ -136,6 +139,7 @@ function ViewerContent({ base64, label, timestamp, onClose }: ViewerContentProps
 
   const activeBusy = activeRequestRef.current?.base64 === base64 ? busy : null;
   const closingDisabled = activeBusy === 'save';
+  const trimmedCaption = caption?.trim();
   const fallbackHeight = Math.max(height - insets.top - insets.bottom - 140, 200);
   const imageWidth = viewportSize && viewportSize.width > 0 ? viewportSize.width : width;
   const imageHeight = viewportSize && viewportSize.height > 0 ? viewportSize.height : fallbackHeight;
@@ -194,6 +198,17 @@ function ViewerContent({ base64, label, timestamp, onClose }: ViewerContentProps
             accessibilityLabel={label}
           />
         </ScrollView>
+
+        {trimmedCaption ? (
+          <ScrollView
+            style={styles.captionScroll}
+            contentContainerStyle={styles.captionContent}
+            bounces={false}
+            showsVerticalScrollIndicator
+          >
+            <Text selectable style={styles.captionText}>{trimmedCaption}</Text>
+          </ScrollView>
+        ) : null}
 
         <Text accessibilityLiveRegion="polite" style={styles.liveRegion}>
           {saved ? 'Photo saved' : ''}
@@ -290,6 +305,22 @@ const useStyles = themedStyles(() => StyleSheet.create({
     flexGrow: 1,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  captionScroll: {
+    maxHeight: 120,
+    flexGrow: 0,
+    paddingHorizontal: 20,
+    paddingTop: 10,
+  },
+  captionContent: {
+    alignItems: 'center',
+  },
+  captionText: {
+    fontSize: 15,
+    lineHeight: 21,
+    fontFamily: LucidFonts.interRegular,
+    color: '#FFFFFF',
+    textAlign: 'center',
   },
   liveRegion: {
     position: 'absolute',

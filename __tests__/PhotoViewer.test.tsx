@@ -119,6 +119,39 @@ describe('PhotoBubble tap handling', () => {
     expect(onRetry).not.toHaveBeenCalled();
   });
 
+  test('renders caption and passes it to onOpen without ever rendering message.text', async () => {
+    const onLoad = jest.fn().mockResolvedValue(SAMPLE_BASE64);
+    const onOpen = jest.fn();
+    const captioned: ChatMessage = {
+      ...makePhotoMessage('delivered', true),
+      text: 'secret wire descriptor',
+      caption: '  Mountain trail  ',
+    };
+
+    render(
+      <PhotoBubble
+        message={captioned}
+        peer="peer-1"
+        onLoad={onLoad}
+        onRetry={jest.fn()}
+        onOpen={onOpen}
+      />,
+    );
+
+    expect(await screen.findByText('Mountain trail')).toBeTruthy();
+    expect(screen.queryByText('secret wire descriptor')).toBeNull();
+
+    await act(async () => {
+      fireEvent.press(screen.getByHintText('Double tap to view photo'));
+    });
+    expect(onOpen).toHaveBeenCalledWith({
+      base64: SAMPLE_BASE64,
+      label: 'Sent photo',
+      timestamp: SAMPLE_TIMESTAMP,
+      caption: 'Mountain trail',
+    });
+  });
+
   test.each(['failed', 'expired'] as const)(
     '%s photo calls onRetry and not onOpen, with retry hint',
     async state => {
@@ -822,5 +855,38 @@ describe('PhotoViewerModal', () => {
     } finally {
       Object.defineProperty(Platform, 'OS', { value: prevOS, configurable: true });
     }
+  });
+
+  test('renders selectable bounded caption in fullscreen when provided and omits caption ScrollView otherwise', () => {
+    const { rerender } = render(
+      <PhotoViewerModal
+        visible
+        base64={SAMPLE_BASE64}
+        label="Sent photo"
+        timestamp={SAMPLE_TIMESTAMP}
+        caption="  View from the ridge  "
+        onClose={jest.fn()}
+      />,
+    );
+
+    const captionNode = screen.getByText('View from the ridge');
+    expect(captionNode.props.selectable).toBe(true);
+    expect(StyleSheet.flatten(captionNode.props.style).color).toBe('#FFFFFF');
+    const scrollViews = screen.UNSAFE_getAllByType('ScrollView' as any);
+    expect(scrollViews).toHaveLength(2);
+    expect(StyleSheet.flatten(scrollViews[1].props.style).maxHeight).toBe(120);
+
+    rerender(
+      <PhotoViewerModal
+        visible
+        base64={SAMPLE_BASE64}
+        label="Sent photo"
+        timestamp={SAMPLE_TIMESTAMP}
+        caption="   "
+        onClose={jest.fn()}
+      />,
+    );
+    expect(screen.UNSAFE_getAllByType('ScrollView' as any)).toHaveLength(1);
+    expect(screen.queryByText('View from the ridge')).toBeNull();
   });
 });

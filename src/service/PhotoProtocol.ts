@@ -13,28 +13,42 @@ export type PhotoDescriptor = {
   key: string;
   proof: string;
   expiresAt: number;
+  caption?: string;
 };
 
 export const PHOTO_PREFIX = 'D5:photo:';
+export const MAX_PHOTO_CAPTION_LENGTH = 500;
 const TEXT_PREFIX = 'D5:text:';
 const UUID4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 // 32 bytes: 42 full sextets, then four significant bits and two zero pad bits.
 const KEY = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
+const ALLOWED_KEYS = new Set(['v', 'kind', 'id', 'transfer', 'key', 'proof', 'expiresAt', 'caption']);
+
+export function normalizePhotoCaption(caption?: string): string | undefined {
+  const trimmed = caption?.trim();
+  return trimmed ? trimmed : undefined;
+}
 
 function uuid4(id: unknown): id is string {
   return typeof id === 'string' && id.length === 36 && UUID4.test(id);
 }
 
 function checked(d: unknown): PhotoDescriptor {
-  if (d === null || typeof d !== 'object' || Object.keys(d).length !== 7) throw new Error('Invalid photo descriptor');
-  const { v, kind, id, transfer, key, proof, expiresAt } = d as Partial<PhotoDescriptor>;
+  if (d === null || typeof d !== 'object' || Array.isArray(d)) throw new Error('Invalid photo descriptor');
+  const keys = Object.keys(d);
+  const hasCaption = Object.prototype.hasOwnProperty.call(d, 'caption');
+  if (keys.length !== (hasCaption ? 8 : 7) || !keys.every(k => ALLOWED_KEYS.has(k))) {
+    throw new Error('Invalid photo descriptor');
+  }
+  const { v, kind, id, transfer, key, proof, expiresAt, caption } = d as Partial<PhotoDescriptor>;
   if (v !== 1 || kind !== 'photo' || !uuid4(id) || !uuid4(transfer) ||
       typeof key !== 'string' || key.length !== 44 || !KEY.test(key) ||
       typeof proof !== 'string' || proof.length !== 64 || !/^[0-9a-f]+$/.test(proof) ||
-      typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt <= 0) {
+      typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt <= 0 ||
+      (hasCaption && (typeof caption !== 'string' || caption.length === 0 || caption.length > MAX_PHOTO_CAPTION_LENGTH || caption !== caption.trim()))) {
     throw new Error('Invalid photo descriptor');
   }
-  return { v, kind, id, transfer, key, proof, expiresAt };
+  return { v, kind, id, transfer, key, proof, expiresAt, ...(hasCaption ? { caption } : {}) };
 }
 
 /** Secret-bearing plaintext for the E2EE message channel only. Never log, preview or notify with it. */
@@ -43,7 +57,7 @@ export function encodePhoto(d: PhotoDescriptor): string {
 }
 
 export function decodePhoto(text: string): PhotoDescriptor | null {
-  if (typeof text !== 'string' || text.length > 512 || !text.startsWith(PHOTO_PREFIX)) return null;
+  if (typeof text !== 'string' || text.length > 512 + MAX_PHOTO_CAPTION_LENGTH * 6 || !text.startsWith(PHOTO_PREFIX)) return null;
   try {
     const d = checked(JSON.parse(text.slice(PHOTO_PREFIX.length)));
     // A single wire spelling also rejects duplicate keys (lost during JSON.parse).

@@ -49,5 +49,5 @@ export const writeMedia = (name: string, file: MediaFile) => updateFile<MediaFil
 export function matches(file: MediaFile, d: PhotoDescriptor): file is { jpeg: string; attempt: PhotoDescriptor } {
   if (!file || typeof file === 'string') return false;
   const a = file.attempt;
-  return a.id === d.id && a.transfer === d.transfer && a.proof === d.proof && a.key === d.key && a.expiresAt === d.expiresAt;
+  return a.id === d.id && a.transfer === d.transfer && a.proof === d.proof && a.key === d.key && a.expiresAt === d.expiresAt && a.caption === d.caption;
 }

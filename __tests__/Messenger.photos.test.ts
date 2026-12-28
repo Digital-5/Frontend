@@ -14,7 +14,12 @@ const mockRelay = { ...jest.requireActual<typeof import('../src/service/api')>('
 const mockCrypto = jest.fn();
 let mockSeq = 0;
 const mockProtocol = {
-  PHOTO_PREFIX: 'control:', newPhotoId: () => `fixture-${++mockSeq}`,
+  PHOTO_PREFIX: 'control:', MAX_PHOTO_CAPTION_LENGTH: 500,
+  normalizePhotoCaption: (caption?: string) => {
+    const trimmed = caption?.trim();
+    return trimmed ? trimmed : undefined;
+  },
+  newPhotoId: () => `fixture-${++mockSeq}`,
   validatePhotoBase64: jest.fn(),
   sealPhoto: jest.fn(), openPhoto: jest.fn(), encodePhoto: (d: PhotoDescriptor) => 'control:' + JSON.stringify(d),
   decodePhoto: (text: string) => text.startsWith('control:') ? JSON.parse(text.slice(8)) : null,
@@ -728,5 +733,114 @@ describe('photo delivery denied', () => {
     mockRelay.fetchBundle.mockRejectedValueOnce(denied());
     await expect(messenger.sendPhoto('peer', jpeg)).rejects.toThrow(guidance);
     expect(mockApi.uploadPhoto).not.toHaveBeenCalled(); expect(mockRelay.sendEnvelope).not.toHaveBeenCalled();
+  });
+});
+
+describe('photo captions', () => {
+  test('sends and receives a captioned photo with Photo text, caption field, and Photo: preview', async () => {
+    await messenger.sendPhoto('peer', jpeg, '  Sunset  ');
+    const [sent] = await messenger.getMessages('peer');
+    expect(sent).toMatchObject({ isSent: true, text: 'Photo', caption: 'Sunset', photo: { state: 'queued' } });
+    expect((await messenger.getContacts())[0].lastMessage).toBe('Photo: Sunset');
+    const sentDesc = mockProtocol.decodePhoto(mockCrypto.mock.calls.find(([op]) => op === 'encrypt')![1].text);
+    expect(sentDesc.caption).toBe('Sunset');
+
+    const incoming = { ...descriptor('captioned-in'), id: 'captioned-in-id', caption: 'From peer' };
+    mockRelay.pendingEnvelopes.mockResolvedValueOnce([envelope(1, mockProtocol.encodePhoto(incoming))]);
+    await messenger.pollMessages();
+    await turn();
+    const received = (await messenger.getMessages('peer')).find(m => m.id === 'captioned-in-id')!;
+    expect(received).toMatchObject({ isSent: false, text: 'Photo', caption: 'From peer', photo: { state: 'delivered' } });
+    expect((await messenger.getContacts())[0].lastMessage).toBe('Photo: From peer');
+  });
+
+  test('omits empty/whitespace captions and rejects oversize captions before uploading', async () => {
+    await messenger.sendPhoto('peer', jpeg, '   ');
+    const [m] = await messenger.getMessages('peer');
+    expect(m.text).toBe('Photo');
+    expect(m.caption).toBeUndefined();
+    expect((await messenger.getContacts())[0].lastMessage).toBe('Photo');
+    const d = mockProtocol.decodePhoto(mockCrypto.mock.calls.find(([op]) => op === 'encrypt')![1].text);
+    expect('caption' in d).toBe(false);
+
+    mockApi.uploadPhoto.mockClear();
+    await expect(messenger.sendPhoto('peer', jpeg, 'a'.repeat(501))).rejects.toThrow(/500/);
+    expect(mockApi.uploadPhoto).not.toHaveBeenCalled();
+  });
+
+  test('retry preserves caption on a fresh transfer', async () => {
+    mockApi.uploadPhoto.mockResolvedValueOnce({ ...queued, state: 'EXPIRED' });
+    await messenger.sendPhoto('peer', jpeg, 'Keep me');
+    const [first] = await messenger.getMessages('peer');
+    expect(first.photo?.state).toBe('expired');
+    await messenger.retryPhoto('peer', first.id);
+    const [retried] = await messenger.getMessages('peer');
+    expect(retried).toMatchObject({ id: first.id, text: 'Photo', caption: 'Keep me', photo: { state: 'queued' } });
+    const encryptCalls = mockCrypto.mock.calls.filter(([op]) => op === 'encrypt');
+    expect(mockProtocol.decodePhoto(encryptCalls.at(-1)![1].text).caption).toBe('Keep me');
+  });
+
+  test('offline photo queue preserves caption across cold restart and flush', async () => {
+    await messenger.sendPhoto('peer', jpeg, 'Queued sunset', { queueOffline: true });
+    const [before] = await messenger.getMessages('peer');
+    expect(before).toMatchObject({ isSent: true, text: 'Photo', caption: 'Queued sunset', photo: { state: 'queuedOffline' } });
+    expect((await messenger.getContacts())[0].lastMessage).toBe('Photo: Queued sunset');
+    expect(mockApi.uploadPhoto).not.toHaveBeenCalled();
+
+    messenger = launch();
+    await messenger.pollMessages();
+    const [after] = await messenger.getMessages('peer');
+    expect(after).toMatchObject({ id: before.id, text: 'Photo', caption: 'Queued sunset', photo: { state: 'queued' } });
+    expect((await messenger.getContacts())[0].lastMessage).toBe('Photo: Queued sunset');
+    const d = mockProtocol.decodePhoto(mockCrypto.mock.calls.find(([op]) => op === 'encrypt')![1].text);
+    expect(d.caption).toBe('Queued sunset');
+  });
+
+  test('deleteMessage recomputes contact lastMessage with photoPreview', async () => {
+    await messenger.sendPhoto('peer', jpeg, 'First caption');
+    await messenger.sendPhoto('peer', jpeg);
+    await messenger.sendText('peer', 'Latest');
+    const [firstPhoto, secondPhoto, latestText] = await messenger.getMessages('peer');
+    expect((await messenger.getContacts())[0].lastMessage).toBe('Latest');
+
+    await messenger.deleteMessage('peer', latestText.id);
+    expect((await messenger.getContacts())[0].lastMessage).toBe('Photo');
+
+    await messenger.deleteMessage('peer', secondPhoto.id);
+    expect((await messenger.getContacts())[0].lastMessage).toBe('Photo: First caption');
+
+    await messenger.deleteMessage('peer', firstPhoto.id);
+    expect((await messenger.getContacts())[0].lastMessage).toBe('');
+  });
+
+  test('captionless replacement attempt clears stale undelivered caption', async () => {
+    const first = { ...descriptor('replace-1'), id: 'replace-id', expiresAt, caption: 'Old caption' };
+    mockApi.downloadPhoto.mockRejectedValueOnce(new Error('offline'));
+    mockRelay.pendingEnvelopes.mockResolvedValueOnce([envelope(1, mockProtocol.encodePhoto(first))]);
+    await messenger.pollMessages();
+    await turn();
+    const [initial] = await messenger.getMessages('peer');
+    expect(initial).toMatchObject({ id: 'replace-id', caption: 'Old caption', photo: { state: 'waiting', transfer: 'replace-1' } });
+
+    const replacement = { ...descriptor('replace-2'), id: 'replace-id', expiresAt: expiresAt + 1000 };
+    mockRelay.pendingEnvelopes.mockResolvedValueOnce([envelope(2, mockProtocol.encodePhoto(replacement))]);
+    await messenger.pollMessages();
+    await turn();
+    const [updated] = await messenger.getMessages('peer');
+    expect(updated).toMatchObject({ id: 'replace-id', photo: { state: 'delivered', transfer: 'replace-2' } });
+    expect('caption' in updated).toBe(false);
+    expect(updated.caption).toBeUndefined();
+  });
+
+  test('ChatFiles.matches compares caption strictly including undefined', () => {
+    const { matches } = require('../src/service/ChatFiles') as typeof import('../src/service/ChatFiles');
+    const base = { ...descriptor('match-1'), id: 'match-id', expiresAt };
+    const withCaption = { ...base, caption: 'Hello' };
+    const otherCaption = { ...base, caption: 'World' };
+    expect(matches({ jpeg, attempt: base }, base)).toBe(true);
+    expect(matches({ jpeg, attempt: withCaption }, withCaption)).toBe(true);
+    expect(matches({ jpeg, attempt: withCaption }, otherCaption)).toBe(false);
+    expect(matches({ jpeg, attempt: withCaption }, base)).toBe(false);
+    expect(matches({ jpeg, attempt: base }, withCaption)).toBe(false);
   });
 });

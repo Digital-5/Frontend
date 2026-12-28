@@ -461,6 +461,7 @@ describe('AppShell offline queue integration', () => {
 
     // Send photo offline
     await tap(screen.getByLabelText('Choose a photo'));
+    await tap(screen.getByLabelText('Send photo'));
     expect(Messenger.sendPhoto).toHaveBeenCalledWith('peer', '/9j/', { queueOffline: true });
     expect(Alert.alert).not.toHaveBeenCalled();
 
@@ -494,8 +495,11 @@ describe('AppShell offline queue integration', () => {
     expect(screen.queryByText('Offline · Retry')).toBeNull();
 
     // Online sendPhoto calls 2 args (no 3rd arg) and transitions to Offline · Retry on 503
+    // PhotoPreviewModal stays open on send error (accessibilityViewIsModal hides siblings behind it).
     await tap(screen.getByLabelText('Choose a photo'));
+    await tap(screen.getByLabelText('Send photo'));
     expect(Messenger.sendPhoto).toHaveBeenCalledWith('peer', '/9j/');
+    await tap(screen.getByLabelText('Cancel photo'));
     expect(await screen.findByText('Offline · Retry')).toBeTruthy();
   });
 });

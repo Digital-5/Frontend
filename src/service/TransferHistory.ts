@@ -3,9 +3,10 @@ import * as Local from './LocalStore';
 import type { ChatMessage, Contact } from './Messenger';
 import { mediaKey, pack, scope, unpack } from './PhotoJobs';
 import { checkPhotoJpeg, MAX_JPEG } from './PhotoJpeg';
+import { MAX_PHOTO_CAPTION_LENGTH } from './PhotoProtocol';
 import * as Store from './StoreKeys';
 
-type Row = Pick<ChatMessage, 'id' | 'wireId' | 'text' | 'timestamp' | 'isSent' | 'replyTo' | 'textOutcome' | 'cancelled'> & { jpeg?: string };
+type Row = Pick<ChatMessage, 'id' | 'wireId' | 'text' | 'timestamp' | 'isSent' | 'replyTo' | 'textOutcome' | 'cancelled' | 'caption'> & { jpeg?: string };
 type StoredContact = Contact & { sessionOnly?: true };
 type Chat = Pick<StoredContact, 'userId' | 'name' | 'username' | 'updatedAt' | 'sessionOnly' |
   'fingerprint' | 'rejectedFingerprint' | 'trustRequired'> & { messages: Row[] };
@@ -74,13 +75,15 @@ function validate(value: unknown, userId: string): asserts value is Snapshot {
     check(chat.username === undefined || (typeof chat.username === 'string' && chat.username.length <= 60));
     const ids = new Set<string>();
     for (const row of chat.messages) {
-      fields(row, ['id', 'wireId', 'text', 'timestamp', 'isSent', 'replyTo', 'textOutcome', 'cancelled', 'jpeg']);
+      fields(row, ['id', 'wireId', 'text', 'timestamp', 'isSent', 'replyTo', 'textOutcome', 'cancelled', 'jpeg', 'caption']);
       checkId(row.id);
       check(row.wireId === undefined || (typeof row.wireId === 'string' && row.wireId.length > 0 && row.wireId.length <= 128));
       check(!ids.has(row.id) && timestamp(row.timestamp) && typeof row.text === 'string' && typeof row.isSent === 'boolean');
       ids.add(row.id);
       check(row.cancelled === undefined || (row.cancelled === true && row.isSent && row.textOutcome === undefined));
       check(row.textOutcome === undefined || (row.isSent && (row.textOutcome === 'not sent' || row.textOutcome === 'delivery uncertain')));
+      check(row.caption === undefined || (row.jpeg !== undefined && typeof row.caption === 'string' &&
+        row.caption.length > 0 && row.caption.length <= MAX_PHOTO_CAPTION_LENGTH && row.caption === row.caption.trim()));
       if (row.replyTo !== undefined) {
         fields(row.replyTo, ['id', 'owner', 'author', 'snippet']);
         const { id, owner, author, snippet } = row.replyTo;
@@ -129,7 +132,7 @@ export async function exportHistory(userId: string): Promise<Uint8Array> {
     snapshot.chats.push({ userId: peer, name, username, updatedAt, ...pins, messages });
     for (const message of await committed<ChatMessage[]>(chatKey(peer), [])) {
       if (message.kind === 'identity-changed') continue;
-      const { id, wireId, text, timestamp, isSent, replyTo, photo } = message;
+      const { id, wireId, text, timestamp, isSent, replyTo, photo, caption } = message;
       const row: Row = { id, ...(wireId !== undefined ? { wireId } : {}), text, timestamp, isSent, ...archiveStatus(message) };
       if (replyTo) {
         row.replyTo = {
@@ -145,8 +148,9 @@ export async function exportHistory(userId: string): Promise<Uint8Array> {
         if (file === null) continue;
         row.jpeg = typeof file === 'string' ? file : file.jpeg;
         check(typeof row.jpeg === 'string');
+        if (caption !== undefined) row.caption = caption;
       }
-      contentLength += text.length + (row.jpeg?.length ?? 0);
+      contentLength += text.length + (row.caption?.length ?? 0) + (row.jpeg?.length ?? 0);
       checkSize(contentLength); // Stop loading large JPEGs before constructing the full JSON.
       messages.push(row);
     }
@@ -180,7 +184,7 @@ async function restoreChat(userId: string, chat: Chat) {
   for (const { jpeg, ...message } of chat.messages) {
     const current = existing.get(message.id);
     if (current && (current.kind || current.text !== message.text || current.timestamp !== message.timestamp ||
-        current.isSent !== message.isSent || !!current.photo !== !!jpeg)) {
+        current.isSent !== message.isSent || current.caption !== message.caption || !!current.photo !== !!jpeg)) {
       throw new Error('Conflicting local chat history.');
     }
     if (jpeg) {
@@ -214,7 +218,9 @@ export async function importHistory(userId: string, bytes: Uint8Array): Promise<
           (contact.trustRequired && !current.trustRequired)) throw new Error('Conflicting local identity pin.');
       continue;
     }
-    additions.push({ ...contact, lastMessage: messages.at(-1)?.text ?? '', unread: 0 });
+    const last = messages.at(-1);
+    const lastMessage = last ? (last.jpeg !== undefined ? (last.caption ? `Photo: ${last.caption}` : 'Photo') : last.text) : '';
+    additions.push({ ...contact, lastMessage, unread: 0 });
   }
   if (additions.length) await Local.write('contacts', [...local, ...additions]);
 }

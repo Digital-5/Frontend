@@ -154,3 +154,47 @@ test('rejects oversize UTF-8 plaintext on both phones instead of truncating text
   await expect(importHistory(self, new Uint8Array(8 * 1024 * 1024 + 1))).rejects.toThrow('8 MiB');
   expect(Local.write).not.toHaveBeenCalled();
 });
+
+test('export, import and restore preserve photo captions and Photo: lastMessage preview', async () => {
+  account = self;
+  const captioned = { ...photo, id: 'captioned-pic', caption: 'Golden hour 🌅' };
+  const captionedKey = mediaKey(self, 'peer', 'captioned-pic');
+  files.set('contacts', [contact]);
+  files.set('chat_peer', [received, captioned]);
+  files.set(captionedKey, { jpeg, attempt: { key: 'private', proof: 'private' } });
+
+  const bytes = await exportHistory(self);
+  await wipeChatFiles();
+  account = null;
+  await importHistory(self, bytes);
+  expect(files.get('contacts')).toEqual([{ ...contact, lastMessage: 'Photo: Golden hour 🌅', unread: 0 }]);
+  expect(await committed('chat_peer', [])).toEqual([
+    received,
+    { ...captioned, photo: { state: 'delivered', transfer: expect.any(String) } },
+  ]);
+
+  account = self;
+  expect(await exportHistory(self)).toEqual(bytes);
+
+  // Conflicting local caption must be rejected on restore.
+  await wipeChatFiles();
+  files.set('chat_peer', [received, { ...captioned, caption: 'Different caption' }]);
+  await expect(importHistory(self, bytes)).rejects.toThrow(/conflicting/i);
+});
+
+test('rejects invalid photo captions and captions on non-photo rows', async () => {
+  const badChat = (messages: object[]) => encode({ ...archive, chats: [{ ...contact, userId: 'next', messages }] });
+  for (const bytes of [
+    badChat([{ ...received, caption: 'Not a photo' }]),
+    badChat([{ ...photo, photo: undefined, jpeg, caption: '' }]),
+    badChat([{ ...photo, photo: undefined, jpeg, caption: '   ' }]),
+    badChat([{ ...photo, photo: undefined, jpeg, caption: '\n\t ' }]),
+    badChat([{ ...photo, photo: undefined, jpeg, caption: ' hi' }]),
+    badChat([{ ...photo, photo: undefined, jpeg, caption: 'hi ' }]),
+    badChat([{ ...photo, photo: undefined, jpeg, caption: 123 }]),
+    badChat([{ ...photo, photo: undefined, jpeg, caption: 'x'.repeat(501) }]),
+  ]) {
+    await expect(importHistory(self, bytes)).rejects.toThrow();
+  }
+  expect(Local.write).not.toHaveBeenCalled();
+});

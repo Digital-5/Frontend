@@ -161,4 +161,20 @@ describe('message bubble meta', () => {
       'Reply to Ada: Original message, Received photo, 09:05, Saved on this device',
     );
   });
+
+  it('includes non-empty photo caption in the accessibility label and leaves captionless output unchanged', () => {
+    const replyTo = { id: 'orig-1', author: 'Ada', snippet: 'Original message' };
+    expect(messageAccessibilityLabel(photoMsg('delivered', { caption: 'Sunset' }))).toBe(
+      'Sent photo, Sunset, 09:05, Saved on recipient’s device',
+    );
+    expect(messageAccessibilityLabel(photoMsg('delivered', { isSent: false, caption: '  Lake view  ', replyTo }))).toBe(
+      'Reply to Ada: Original message, Received photo, Lake view, 09:05, Saved on this device',
+    );
+    expect(messageAccessibilityLabel(photoMsg('delivered', { caption: '' }))).toBe(
+      'Sent photo, 09:05, Saved on recipient’s device',
+    );
+    expect(messageAccessibilityLabel(photoMsg('delivered', { caption: '   ' }))).toBe(
+      'Sent photo, 09:05, Saved on recipient’s device',
+    );
+  });
 });

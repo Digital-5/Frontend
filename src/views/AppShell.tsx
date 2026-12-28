@@ -991,22 +991,36 @@ function AppContent({
             requireRelayAccess();
             await Messenger.retryMessage(peer, id);
           }}
-          onChoosePhoto={async () => {
+          onPickPhoto={async () => {
             const session = chatSession.current;
             const jpeg = await pickChatPhoto();
             if (jpeg && chatSession.current === session && selectedChatRef.current?.userId === selectedChat.userId) {
-              if (localRef.current) {
-                await Messenger.sendPhoto(selectedChat.userId, jpeg, { queueOffline: true });
+              return jpeg;
+            }
+            return null;
+          }}
+          onSendPhoto={async (jpeg, caption) => {
+            if (selectedChatRef.current?.userId !== selectedChat.userId) return;
+            const trimmed = caption?.trim() || undefined;
+            if (localRef.current) {
+              if (trimmed) {
+                await Messenger.sendPhoto(selectedChat.userId, jpeg, trimmed, { queueOffline: true });
               } else {
-                requireRelayAccess();
-                try {
+                await Messenger.sendPhoto(selectedChat.userId, jpeg, { queueOffline: true });
+              }
+            } else {
+              requireRelayAccess();
+              try {
+                if (trimmed) {
+                  await Messenger.sendPhoto(selectedChat.userId, jpeg, trimmed);
+                } else {
                   await Messenger.sendPhoto(selectedChat.userId, jpeg);
-                } catch (e) {
-                  if (e instanceof ApiError && (e.status === 0 || e.status === 408 || e.status >= 500)) {
-                    onRelayError(e);
-                  }
-                  throw e;
                 }
+              } catch (e) {
+                if (e instanceof ApiError && (e.status === 0 || e.status === 408 || e.status >= 500)) {
+                  onRelayError(e);
+                }
+                throw e;
               }
             }
           }}

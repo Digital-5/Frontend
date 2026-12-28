@@ -130,3 +130,37 @@ test('an in-flight download finishing after supersession cannot save or receipt 
   expect(await messenger.getPhotoData(peer, id)).toBe(jpeg.toString('base64'));
   expect(mockReceipt.mock.calls).toEqual([['fixture', retry, fresh.d.proof]]);
 });
+
+test('malformed descriptor with a secret caption never leaks the caption or descriptor', async () => {
+  const secretCaption = 'private meeting code 4829';
+  const malformed = PHOTO_PREFIX + JSON.stringify({ ...photo().d, caption: secretCaption, extra: true });
+  await receive(malformed);
+  const [row] = await messenger.getMessages(peer);
+  expect(row.text).toBe('[Photo]');
+  expect(row.caption).toBeUndefined();
+  expect(row.photo).toBeUndefined();
+  const [contact] = await messenger.getContacts();
+  expect(contact.lastMessage).toBe('[Photo]');
+  expect(JSON.stringify([row, contact])).not.toContain(secretCaption);
+  expect(JSON.stringify([row, contact])).not.toContain(PHOTO_PREFIX);
+  expect(mockDownload).not.toHaveBeenCalled();
+});
+
+test('caption rides inside the E2EE descriptor only; blob AAD and metadata stay clean', async () => {
+  const { d, ciphertext } = photo();
+  const withCaption: PhotoDescriptor = { ...d, caption: 'Beach sunrise' };
+  mockDownload.mockResolvedValueOnce(ciphertext);
+  await receive(encodePhoto(withCaption));
+  await nextTurn();
+  const [row] = await messenger.getMessages(peer);
+  const [contact] = await messenger.getContacts();
+  expect(row.text).toBe('Photo');
+  expect(row.caption).toBe('Beach sunrise');
+  expect(row.photo?.state).toBe('delivered');
+  expect(contact.lastMessage).toBe('Photo: Beach sunrise');
+  expect(await messenger.getPhotoData(peer, id)).toBe(jpeg.toString('base64'));
+  expect(mockReceipt).toHaveBeenCalledWith('fixture', d.transfer, d.proof);
+  for (const secret of [d.key, d.proof, PHOTO_PREFIX]) {
+    expect(JSON.stringify([row, contact])).not.toContain(secret);
+  }
+});

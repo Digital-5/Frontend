@@ -69,6 +69,7 @@ export type ChatMessage = {
   isSent: boolean;
   timestamp: number;
   photo?: PhotoView;
+  caption?: string;
   replyTo?: Reply.ReplyRef;
   pending?: boolean;
   queued?: boolean;
@@ -1208,7 +1209,7 @@ export function deleteMessage(peer: string, id: string): Promise<void> {
       if (index >= 0) messages.splice(index, 1);
     });
     const latest = (await chatRows(peer)).findLast(m => m.kind !== 'identity-changed');
-    await editContact(peer, c => c && { ...c, lastMessage: latest?.photo ? 'Photo' : latest?.text ?? '',
+    await editContact(peer, c => c && { ...c, lastMessage: latest?.photo ? photoPreview(latest.caption) : latest?.text ?? '',
       updatedAt: latest?.timestamp ?? c.updatedAt });
   });
 }
@@ -1417,7 +1418,14 @@ async function flushOfflineQueue(self: string) {
         continue;
       }
       try {
-        await stagePhoto(self, item.peer, item.id, jpeg);
+        await stagePhoto(self, item.peer, item.id, jpeg, undefined, item.caption);
+        if (item.caption) {
+          const preview = photoPreview(item.caption);
+          const latest = (await chatRows(item.peer)).findLast(m => m.kind !== 'identity-changed');
+          if (latest?.id === item.id) {
+            await editContact(item.peer, c => (c && c.lastMessage !== preview ? { ...c, lastMessage: preview } : undefined));
+          }
+        }
         if (await OfflineQueue.removeItem(self, item.peer, item.id)) notifyQueueChange();
       } catch (error) {
         const hasJob = (await jobs(self)).out.some(j => j.peer === item.peer && j.descriptor.id === item.id);
@@ -1669,7 +1677,9 @@ async function driveOutgoing(self: string, token: string, job: Outgoing, recipie
   }
 }
 
-async function stagePhoto(self: string, peer: string, id: string, jpeg: string, previous?: Outgoing) {
+const photoPreview = (caption?: string) => (caption ? `Photo: ${caption}` : 'Photo');
+
+async function stagePhoto(self: string, peer: string, id: string, jpeg: string, previous?: Outgoing, caption?: string) {
   const token = await authToken();
   const identity = await photoRecipient(token, peer).catch(error => {
     if (error instanceof api.ApiError && error.status === 403 && error.code !== 'ACCOUNT_INACTIVE') throw new DeliveryDeniedError();
@@ -1684,8 +1694,9 @@ async function stagePhoto(self: string, peer: string, id: string, jpeg: string, 
   const sealed = await Protocol.sealPhoto(jpeg, id, transfer, self, peer);
   const existing = previous ? undefined : await chatRow(peer, id);
   const timestamp = previous?.timestamp ?? existing?.timestamp ?? Date.now();
+  const resolvedCaption = caption !== undefined ? caption : (previous?.descriptor.caption ?? existing?.caption);
   const job: Outgoing = { peer, recipientIdentityKey: identity.remoteIdentityKey, timestamp, receiptHash: sealed.receiptHash, phase: 'upload',
-    descriptor: { v: 1, kind: 'photo', id, transfer, key: sealed.key, proof: sealed.proof, expiresAt: 0 },
+    descriptor: { v: 1, kind: 'photo', id, transfer, key: sealed.key, proof: sealed.proof, expiresAt: 0, ...(resolvedCaption ? { caption: resolvedCaption } : {}) },
     previous: previous ? [...previous.previous, { transfer: previous.descriptor.transfer, proof: previous.descriptor.proof }] : [],
   };
   if (!previous) await writeMedia(mediaKey(self, peer, id), jpeg);
@@ -1697,24 +1708,47 @@ async function stagePhoto(self: string, peer: string, id: string, jpeg: string, 
 }
 
 async function showOutgoing(job: Outgoing) {
-  const { peer, timestamp, descriptor: { id, transfer } } = job;
+  const { peer, timestamp, descriptor: { id, transfer, caption } } = job;
   const photo: PhotoView = job.permissionDenied
     ? { state: 'permissionRequired', transfer, expiresAt: job.descriptor.expiresAt || undefined }
     : { state: 'uploading', transfer };
   const existing = (await getMessages(peer)).find(m => m.id === id);
   if (existing) {
     if (existing.photo?.transfer !== transfer || existing.photo?.state === 'queuedOffline' || (job.permissionDenied && existing.photo?.state !== photo.state)) {
-      await photoView(peer, id, photo);
+      await editMessages(peer, (messages) => {
+        const i = messages.findIndex((m) => m.id === id);
+        if (i >= 0) messages[i] = { ...messages[i], photo, ...(caption ? { caption } : {}) };
+      });
     }
   } else {
-    await editMessages(peer, msgs => { msgs.push({ id, isSent: true, timestamp, text: 'Photo', photo }); });
-    await upsertContact(peer, { lastMessage: 'Photo', updatedAt: timestamp });
+    await editMessages(peer, msgs => { msgs.push({ id, isSent: true, timestamp, text: 'Photo', ...(caption ? { caption } : {}), photo }); });
+    await upsertContact(peer, { lastMessage: photoPreview(caption), updatedAt: timestamp });
   }
 }
 
-export function sendPhoto(peer: string, jpegBase64: string, options?: SendOptions): Promise<void> {
+export function sendPhoto(
+  peer: string,
+  jpegBase64: string,
+  captionOrOptions?: string | SendOptions,
+  maybeOptions?: SendOptions,
+): Promise<void> {
+  let rawCaption: string | undefined;
+  let options: SendOptions | undefined;
+  if (typeof captionOrOptions === 'string') {
+    rawCaption = captionOrOptions;
+    options = maybeOptions;
+  } else {
+    options = captionOrOptions;
+  }
+  let caption: string | undefined;
+  if (rawCaption !== undefined) {
+    caption = Protocol.normalizePhotoCaption(rawCaption);
+    if (caption !== undefined && caption.length > Protocol.MAX_PHOTO_CAPTION_LENGTH) {
+      return Promise.reject(new Error(`Photo caption must be ${Protocol.MAX_PHOTO_CAPTION_LENGTH} characters or less.`));
+    }
+  }
   if (!options?.queueOffline) {
-    return exclusive(async () => stagePhoto(await selfId(), peer, Protocol.newPhotoId(), jpegBase64));
+    return exclusive(async () => stagePhoto(await selfId(), peer, Protocol.newPhotoId(), jpegBase64, undefined, caption));
   }
   const generation = accountGeneration;
   return exclusive(async () => {
@@ -1732,6 +1766,7 @@ export function sendPhoto(peer: string, jpegBase64: string, options?: SendOption
       kind: 'photo',
       id,
       peer,
+      ...(caption ? { caption } : {}),
       queuedAt: timestamp,
       relay: getApiUrl(),
       sender,
@@ -1744,9 +1779,9 @@ export function sendPhoto(peer: string, jpegBase64: string, options?: SendOption
       throw error;
     }
     await editMessages(peer, msgs => {
-      msgs.push({ id, isSent: true, timestamp, text: 'Photo', photo: { state: 'queuedOffline', transfer: '' } });
+      msgs.push({ id, isSent: true, timestamp, text: 'Photo', ...(caption ? { caption } : {}), photo: { state: 'queuedOffline', transfer: '' } });
     });
-    await upsertContact(peer, { lastMessage: 'Photo', updatedAt: timestamp });
+    await upsertContact(peer, { lastMessage: photoPreview(caption), updatedAt: timestamp });
     notifyQueueChange();
   }, generation);
 }
@@ -1873,6 +1908,8 @@ async function finishReceive(self: string, record: InboxRecord) {
   if (result.usedOneTimeKemPreKeyId !== undefined) await Store.deleteValue(K.kem(result.usedOneTimeKemPreKeyId));
   const decoded = descriptor ? null : Reply.decodeReply(Protocol.unescapePhotoText(result.text));
   const text = descriptor ? 'Photo' : decoded!.text;
+  const caption = descriptor?.caption;
+  const lastMessage = descriptor ? photoPreview(caption) : text;
   const replyTo = decoded?.replyTo;
   const photo: PhotoView | undefined = descriptor ? { state: 'waiting', transfer: descriptor.transfer, expiresAt: descriptor.expiresAt } : undefined;
   // A replacement may arrive before the old download job has run after a
@@ -1890,8 +1927,13 @@ async function finishReceive(self: string, record: InboxRecord) {
   const wireId = !descriptor && Number.isSafeInteger(envelopeId) && envelopeId > 0 ? String(envelopeId) : undefined;
   await editMessages(peer, msgs => {
     const i = msgs.findIndex(m => m.id === localId);
-    if (i < 0) msgs.push({ id: localId, ...(wireId && { wireId }), isSent: false, timestamp, text, ...(replyTo && { replyTo }), ...(photo && { photo }) });
-    else if (!stale && photo && msgs[i].photo?.state !== 'delivered') msgs[i] = { ...msgs[i], photo };
+    if (i < 0) msgs.push({ id: localId, ...(wireId && { wireId }), isSent: false, timestamp, text, ...(caption && { caption }), ...(replyTo && { replyTo }), ...(photo && { photo }) });
+    else if (!stale && photo && msgs[i].photo?.state !== 'delivered') {
+      const next: ChatMessage = { ...msgs[i], photo };
+      if (caption) next.caption = caption;
+      else delete next.caption;
+      msgs[i] = next;
+    }
   });
   if (descriptor) {
     if (!stale) await editJobs(self, old => ({ ...old, incoming: [
@@ -1911,7 +1953,7 @@ async function finishReceive(self: string, record: InboxRecord) {
       // Recording a first pin can create an empty contact after the journal timestamp.
       return { ...c, username: record.username || c.username, lastInboxId: envelopeId,
         unread: c.lastInboxId === envelopeId ? c.unread : c.unread + 1,
-        lastMessage: !c.lastMessage || timestamp >= c.updatedAt ? text : c.lastMessage,
+        lastMessage: !c.lastMessage || timestamp >= c.updatedAt ? lastMessage : c.lastMessage,
         updatedAt: Math.max(c.updatedAt, timestamp) };
     });
   }

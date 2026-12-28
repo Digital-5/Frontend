@@ -33,6 +33,7 @@ import { DELIVERY_DENIED_HINT, DeliveryDeniedError } from '../service/DeliveryDe
 import { DeliveryGrantControl, type DeliveryGrantProps } from '../components/DeliveryGrantControl';
 import { PhotoAction } from '../components/PhotoAction';
 import { PhotoBubble } from '../components/PhotoBubble';
+import { PhotoPreviewModal } from '../components/PhotoPreviewModal';
 import { PhotoViewerModal } from '../components/PhotoViewerModal';
 import { PrivacyModal } from '../components/ScreenPrivacy';
 import { SwipeToReplyRow } from '../components/SwipeToReplyRow';
@@ -115,7 +116,9 @@ type ChatViewProps = DeliveryGrantProps & {
   loadError?: string;
   onRetryLoad?: () => void;
   onSend: (_text: string, _replyTo?: ReplyRef) => void;
-  onChoosePhoto: () => Promise<void>;
+  onChoosePhoto?: () => Promise<void>;
+  onPickPhoto?: () => Promise<string | null>;
+  onSendPhoto?: (_jpeg: string, _caption?: string) => Promise<void>;
   onLoadPhoto: (_peer: string, _id: string) => Promise<string | null>;
   /** Retries a failed sent message (text or photo). */
   onRetry: (_peer: string, _id: string) => Promise<unknown>;
@@ -153,6 +156,8 @@ export default function ChatView({
   onReadGrant,
   onSetGrant,
   onChoosePhoto,
+  onPickPhoto,
+  onSendPhoto,
   onLoadPhoto,
   onRetry,
   onDeleteMessage,
@@ -242,7 +247,8 @@ export default function ChatView({
     showAtPercent: 75,
   });
   const renameSaveDisabled = saving || !alias.trim() || renameLimit.isOverLimit;
-  const [viewerPhoto, setViewerPhoto] = useState<{ base64: string; label: string; timestamp: number } | null>(null);
+  const [viewerPhoto, setViewerPhoto] = useState<{ base64: string; label: string; timestamp: number; caption?: string } | null>(null);
+  const [previewPhoto, setPreviewPhoto] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState(false);
   const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [jumpNotice, setJumpNotice] = useState<string | null>(null);
@@ -331,6 +337,7 @@ export default function ChatView({
     setReplyingTo(null);
     setActionMessage(null);
     setViewerPhoto(null);
+    setPreviewPhoto(null);
     setJumpNotice(null);
     return () => {
       clearJumpTimers();
@@ -606,8 +613,28 @@ export default function ChatView({
   }, [heldDraft]);
 
   const handleChoosePhoto = async () => {
+    if (onPickPhoto) {
+      const jpeg = await onPickPhoto();
+      if (jpeg && mountedRef.current) {
+        setPreviewPhoto(jpeg);
+      }
+      return;
+    }
+    if (!onChoosePhoto) return;
     setReplyingTo(null);
     await onChoosePhoto();
+    if (mountedRef.current) setReplyingTo(null);
+  };
+  const handleSendPhoto = async (caption?: string) => {
+    if (!previewPhoto || !onSendPhoto) return;
+    const jpeg = previewPhoto;
+    setReplyingTo(null);
+    const trimmed = caption?.trim() || undefined;
+    if (trimmed) {
+      await onSendPhoto(jpeg, trimmed);
+    } else {
+      await onSendPhoto(jpeg);
+    }
     if (mountedRef.current) setReplyingTo(null);
   };
   const handleSend = () => {
@@ -658,11 +685,14 @@ export default function ChatView({
     if (heldDraft) return;
     setActionMessage(null);
     const owner: ReplyOwner = item.isSent ? 'self' : 'peer';
+    const captionSnippet = item.caption?.trim();
     setReplyingTo({
       id: item.wireId ?? item.id,
       owner,
       author: formatReplyFallbackAuthor(item.isSent ? ownUsername : username),
-      snippet: item.photo ? 'Photo' : item.text.replace(/\s+/g, ' ').trim().slice(0, 140),
+      snippet: item.photo
+        ? (captionSnippet ? `Photo: ${captionSnippet.replace(/\s+/g, ' ')}`.slice(0, 140) : 'Photo')
+        : item.text.replace(/\s+/g, ' ').trim().slice(0, 140),
     });
     inputRef.current?.focus?.();
   };
@@ -1739,7 +1769,7 @@ export default function ChatView({
             <PhotoAction
               label="Choose a photo"
               busyColor={LucidColors.primary}
-              disabled={photoDisabled}
+              disabled={photoDisabled || previewPhoto !== null}
               onPress={handleChoosePhoto}
               onError={(error) => error instanceof PhotoAccessError
                 ? 'Access to the selected photo was denied. Choose a photo you can open.'
@@ -1749,7 +1779,7 @@ export default function ChatView({
                 <Icon
                   name="image"
                   size={24}
-                  color={photoDisabled ? LucidColors.outline : LucidColors.primary}
+                  color={photoDisabled || previewPhoto !== null ? LucidColors.outline : LucidColors.primary}
                 />
               </View>
             </PhotoAction>
@@ -1797,7 +1827,15 @@ export default function ChatView({
         base64={viewerPhoto?.base64 ?? null}
         label={viewerPhoto?.label ?? 'Photo'}
         timestamp={viewerPhoto?.timestamp}
+        caption={viewerPhoto?.caption}
         onClose={() => setViewerPhoto(null)}
+      />
+      <PhotoPreviewModal
+        visible={previewPhoto !== null}
+        base64={previewPhoto}
+        disabled={photoDisabled}
+        onClose={() => setPreviewPhoto(null)}
+        onSend={handleSendPhoto}
       />
     </KeyboardAvoidingView>
   );

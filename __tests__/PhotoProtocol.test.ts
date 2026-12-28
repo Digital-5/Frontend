@@ -2,7 +2,8 @@ import { createHash, webcrypto } from 'node:crypto';
 import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
 import {
   decodePhoto, encodePhoto, escapePhotoText, unescapePhotoText, newPhotoId,
-  openPhoto, PHOTO_PREFIX, sealPhoto, type PhotoDescriptor,
+  openPhoto, PHOTO_PREFIX, MAX_PHOTO_CAPTION_LENGTH, normalizePhotoCaption,
+  sealPhoto, type PhotoDescriptor,
 } from '../src/service/PhotoProtocol';
 
 // The app installs an RN getRandomValues polyfill at entry; use a real CSPRNG in Jest.
@@ -52,6 +53,61 @@ test('rejects unknown, ambiguous, noncanonical or out-of-range descriptor fields
   expect(encodePhoto({ ...rest, id })).toBe(PHOTO_PREFIX + json);
 });
 
+describe('photo descriptor captions', () => {
+  test('omitting caption stays byte-for-byte identical to 7-key v1 wire format', () => {
+    const wire = encodePhoto(fields);
+    expect(Object.keys(JSON.parse(wire.slice(PHOTO_PREFIX.length)))).toHaveLength(7);
+    expect(decodePhoto(wire)).toEqual(fields);
+    expect('caption' in decodePhoto(wire)!).toBe(false);
+  });
+
+  test('normalizePhotoCaption trims and maps empty/whitespace-only to undefined', () => {
+    expect(MAX_PHOTO_CAPTION_LENGTH).toBe(500);
+    expect(normalizePhotoCaption(undefined)).toBeUndefined();
+    expect(normalizePhotoCaption('')).toBeUndefined();
+    expect(normalizePhotoCaption('   \n\t  ')).toBeUndefined();
+    expect(normalizePhotoCaption('  Sunset over the lake  ')).toBe('Sunset over the lake');
+  });
+
+  test('round-trips captions including reserved prefixes and canonical key order', () => {
+    for (const caption of [
+      'Sunset',
+      'Grüße 🌍',
+      'D5:photo:{"v":1}',
+      'D5:text:literal',
+      'D5:reply:{"t":"hi"}',
+      'a'.repeat(MAX_PHOTO_CAPTION_LENGTH),
+      '\u0000'.repeat(MAX_PHOTO_CAPTION_LENGTH),
+    ]) {
+      const withCaption: PhotoDescriptor = { ...fields, caption };
+      const wire = encodePhoto(withCaption);
+      expect(decodePhoto(wire)).toEqual(withCaption);
+      expect(Object.keys(JSON.parse(wire.slice(PHOTO_PREFIX.length)))).toEqual([
+        'v', 'kind', 'id', 'transfer', 'key', 'proof', 'expiresAt', 'caption',
+      ]);
+    }
+    const { caption: _c, ...base } = { ...fields, caption: 'First' };
+    const reordered = { caption: 'First', ...base };
+    expect(encodePhoto(reordered)).toBe(encodePhoto({ ...fields, caption: 'First' }));
+    expect(decodePhoto(PHOTO_PREFIX + JSON.stringify(reordered))).toBeNull();
+  });
+
+  test('rejects duplicate caption keys and empty, whitespace-only, untrimmed, null, undefined, non-string or oversize captions', () => {
+    const wire = encodePhoto({ ...fields, caption: 'Sunset' });
+    const json = wire.slice(PHOTO_PREFIX.length);
+    const duplicate = '{"caption":"Sunset",' + json.slice(1);
+    expect(JSON.parse(duplicate)).toEqual(JSON.parse(json));
+    expect(decodePhoto(PHOTO_PREFIX + duplicate)).toBeNull();
+
+    expect(() => encodePhoto({ ...fields, caption: undefined } as unknown as PhotoDescriptor)).toThrow();
+    for (const badCaption of ['', '   ', '\n\t ', ' hi', 'hi ', null, 123, true, {}, [], 'x'.repeat(MAX_PHOTO_CAPTION_LENGTH + 1)]) {
+      const bad = { ...fields, caption: badCaption };
+      expect(() => encodePhoto(bad as unknown as PhotoDescriptor)).toThrow();
+      expect(decodePhoto(PHOTO_PREFIX + JSON.stringify(bad))).toBeNull();
+    }
+  });
+});
+
 test('user text is reversible and never dispatched as a record, including nested escapes', () => {
   const wire = encodePhoto(fields);
   for (const text of ['hello', '', PHOTO_PREFIX, wire, escapePhotoText(wire), escapePhotoText(escapePhotoText(wire))]) {
@@ -95,6 +151,7 @@ test('seals raw JPEG bytes and commits to the raw proof, not its hex spelling', 
   expect(d.proof).toMatch(/^[0-9a-f]{64}$/);
   expect(receiptHash).toBe(createHash('sha256').update(Buffer.from(d.proof, 'hex')).digest('hex'));
   expect(openPhoto(ciphertext, d, sender, recipient)).toBe(jpeg);
+  expect(openPhoto(ciphertext, { ...d, caption: 'Sunset' }, sender, recipient)).toBe(jpeg);
 });
 
 test('authenticates nonce, body, tag and the unambiguous ordered context', () => {

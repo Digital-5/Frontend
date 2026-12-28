@@ -69,13 +69,14 @@ export function messageAccessibilityLabel(message: ChatMessage, resolvedReplyAut
     : undefined;
   if (message.photo) {
     const state = message.photo.state;
+    const caption = message.caption?.trim();
     const photoStatus = state === 'delivered' ? (message.isSent ? 'Saved on recipient’s device' : 'Saved on this device')
       : state === 'permissionRequired' ? 'Delivery not allowed' : state === 'expired' ? 'Delivery unconfirmed'
       : state === 'cancelled' ? 'Transfer stopped'
       : state === 'queuedOffline' ? 'Waiting for connection'
       : state === 'queued' || (state === 'waiting' && message.isSent) ? 'Sent to server'
       : sendStatus(message);
-    return [reply, message.isSent ? 'Sent photo' : 'Received photo', formatMessageTime(message.timestamp), photoStatus].filter(Boolean).join(', ');
+    return [reply, message.isSent ? 'Sent photo' : 'Received photo', caption, formatMessageTime(message.timestamp), photoStatus].filter(Boolean).join(', ');
   }
   const status = message.failureReason === 'inboxFull' ? 'Inbox full, retry later' : textStatusLabel(message);
   return [reply, message.text, formatMessageTime(message.timestamp), status].filter(Boolean).join(', ');
