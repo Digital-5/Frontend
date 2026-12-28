@@ -17,18 +17,18 @@ export function sendStatus(message: ChatMessage): SendStatus | undefined {
   if (photo) {
     if (photo === 'delivered') return 'delivered';
     if (photo === 'queued' || photo === 'waiting') return 'sent';
-    if (photo === 'uploading') return 'sending';
+    if (photo === 'uploading' || photo === 'queuedOffline') return 'sending';
     return 'failed';
   }
   if (message.held || message.cancelled || message.textOutcome || message.failed || message.failureReason) return 'failed';
-  if (message.pending) return 'sending';
+  if (message.pending || message.queued) return 'sending';
   return 'sent';
 }
 
 function isFailedSend(message: ChatMessage): boolean {
   if (!message.isSent) return false;
   if (message.photo) return sendStatus(message) === 'failed';
-  return !message.held && !message.cancelled && !message.textOutcome && Boolean(message.failed || message.failureReason);
+  return !message.queued && !message.held && !message.cancelled && !message.textOutcome && Boolean(message.failed || message.failureReason);
 }
 
 /** Photos stopped by a contact's phone change cannot be resent. */
@@ -50,6 +50,7 @@ export function textStatusLabel(message: ChatMessage): string | undefined {
   if (message.cancelled) return 'Not sent — cancelled';
   if (message.textOutcome) return message.textOutcome;
   if (message.failed || message.failureReason) return 'failed';
+  if (message.queued) return 'Waiting for connection';
   if (message.pending) return 'sending';
   return 'Sent to server';
 }
@@ -71,6 +72,7 @@ export function messageAccessibilityLabel(message: ChatMessage, resolvedReplyAut
     const photoStatus = state === 'delivered' ? (message.isSent ? 'Saved on recipient’s device' : 'Saved on this device')
       : state === 'permissionRequired' ? 'Delivery not allowed' : state === 'expired' ? 'Delivery unconfirmed'
       : state === 'cancelled' ? 'Transfer stopped'
+      : state === 'queuedOffline' ? 'Waiting for connection'
       : state === 'queued' || (state === 'waiting' && message.isSent) ? 'Sent to server'
       : sendStatus(message);
     return [reply, message.isSent ? 'Sent photo' : 'Received photo', formatMessageTime(message.timestamp), photoStatus].filter(Boolean).join(', ');

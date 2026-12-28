@@ -15,6 +15,7 @@ import { exportHistory, importHistory } from './TransferHistory';
 import { newTransferSecret, openHistory, safetyCode, sealHistory, transferQr, type TransferTarget } from './TransferProtocol';
 import { committed, updateFile, readMedia, writeMedia, matches, wipeChatFiles } from './ChatFiles';
 import { jobs, editJobs, putOut, mediaKey, uploadKey, pack, unpack, scope, type Incoming, type Outgoing, type PhotoView } from './PhotoJobs';
+import * as OfflineQueue from './OfflineQueue';
 
 export type { ReplyOwner, ReplyRef } from './ReplyProtocol';
 export type { SafetyNumberQrResult } from 'signal-protocol-react-lib';
@@ -70,6 +71,7 @@ export type ChatMessage = {
   photo?: PhotoView;
   replyTo?: Reply.ReplyRef;
   pending?: boolean;
+  queued?: boolean;
   failed?: boolean;
   textOutcome?: Exclude<Outcome, 'held' | 'sent'>;
   held?: boolean;
@@ -156,6 +158,20 @@ const listeners = new Set<Listener>();
 export function subscribe(listener: Listener): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
+}
+const queueListeners = new Set<Listener>();
+export function onQueueChange(listener: Listener): () => void {
+  queueListeners.add(listener);
+  return () => { queueListeners.delete(listener); };
+}
+const notifyQueueChange = () => {
+  queueListeners.forEach((l) => l());
+};
+export async function hasPendingQueue(): Promise<boolean> {
+  if (await erasurePending()) return false;
+  const account = await getAccount();
+  if (!account) return false;
+  return OfflineQueue.hasQueuedItems(account.userId);
 }
 // Coalesce bursts of changes into a single UI refresh.
 let notifyScheduled = false;
@@ -385,12 +401,15 @@ const needsBundle = (row: ChatMessage) => row.prekeyDenied || row.failureReason 
 
 async function failInterruptedSends(peer: string, self: string, generation: number) {
   const held = new Set((await textEntries(self)).map(o => o.id));
-  const interrupted = (m: ChatMessage) => m.isSent && (m.pending || m.failed) && !m.photo && !needsBundle(m) && !held.has(m.id) && !sending.has(m.id);
+  const queuedIds = new Set((await OfflineQueue.readQueue(self)).map(i => i.id));
+  const interrupted = (m: ChatMessage) =>
+    m.isSent && (m.pending || m.failed) && !m.photo && !needsBundle(m) &&
+    !held.has(m.id) && !queuedIds.has(m.id) && !sending.has(m.id);
   if (!(await chatRows(peer)).some(interrupted)) return;
   checkAccount(generation);
   await editMessages(peer, (messages) => {
     for (const [i, m] of messages.entries()) {
-      if (interrupted(m)) messages[i] = { ...m, pending: undefined, failed: undefined, textOutcome: 'delivery uncertain' };
+      if (interrupted(m)) messages[i] = { ...m, pending: undefined, queued: undefined, failed: undefined, textOutcome: 'delivery uncertain' };
     }
   });
 }
@@ -518,9 +537,14 @@ export const acceptDeliveryRequest = (senderId: string, requestId: string) =>
 export const blockDeliveryRequest = (senderId: string) => {
   bumpGrantEpoch(senderId);
   clearAutoGrant(senderId);
+  const generation = accountGeneration;
   return orderGrantWrite(senderId, async () => {
     await api.blockDeliveryRequest(await authToken(), senderId);
     clearAutoGrant(senderId);
+    await exclusive(async () => {
+      const account = await getAccount();
+      if (account) await cancelOfflineQueue(account.userId, senderId, 'blocked');
+    }, generation);
   });
 };
 export const declineDeliveryRequest = (senderId: string) => {
@@ -667,6 +691,36 @@ async function forgetPeerSessions(peer: string) {
   await deleteSession(peer);
 }
 
+async function cancelOfflineQueue(self: string, peer: string, reason: 'trust' | 'blocked' = 'trust') {
+  const queued = (await OfflineQueue.readQueue(self)).filter(item => item.peer === peer);
+  if (!queued.length) return;
+  const textIds = new Set(queued.filter(item => item.kind === 'text').map(item => item.id));
+  const photoIds = new Set(queued.filter(item => item.kind === 'photo').map(item => item.id));
+  await editMessages(peer, messages => {
+    for (const [i, m] of messages.entries()) {
+      if (textIds.has(m.id)) {
+        messages[i] = {
+          ...m,
+          pending: undefined,
+          queued: undefined,
+          failed: undefined,
+          retryExact: undefined,
+          prekeyDenied: undefined,
+          failureReason: undefined,
+          ...(reason === 'blocked'
+            ? { held: undefined, textOutcome: 'not sent' }
+            : { textOutcome: undefined, held: true }),
+        };
+      } else if (photoIds.has(m.id) && m.photo && m.photo.state !== 'delivered') {
+        messages[i] = { ...m, photo: { state: 'cancelled', transfer: '' } };
+      }
+    }
+  });
+  for (const id of photoIds) await writeMedia(mediaKey(self, peer, id), null);
+  await OfflineQueue.removePeer(self, peer);
+  notifyQueueChange();
+}
+
 // Persist the barrier first: recovery must stop queued sends even if cancellation is interrupted.
 async function pauseDelivery(peer: string, rejectedFingerprint?: string, definitelyRejectedId?: string) {
   await editContact(peer, current => {
@@ -684,6 +738,7 @@ async function pauseDelivery(peer: string, rejectedFingerprint?: string, definit
   const self = await selfId();
   await texts.invalidate(self, peer, definitelyRejectedId);
   await cancelPhotos(self, peer);
+  await cancelOfflineQueue(self, peer);
 }
 
 async function retireIdentity(peer: string, fingerprint: string | undefined, definitelyRejectedId?: string) {
@@ -974,9 +1029,16 @@ function sanitizeReply(
   };
 }
 
+export type SendOptions = { queueOffline?: boolean };
+
 // Shows the message immediately, then encrypts and sends it in the background.
 // The first message to a peer runs the PQXDH handshake against its prekey bundle.
-export async function sendText(peer: string, text: string, replyTo?: Reply.ReplyRef): Promise<void> {
+export async function sendText(
+  peer: string,
+  text: string,
+  replyTo?: Reply.ReplyRef,
+  options?: SendOptions,
+): Promise<void> {
   const generation = accountGeneration;
   const account = await getAccount();
   if (!account) throw new Error('Not registered');
@@ -984,7 +1046,16 @@ export async function sendText(peer: string, text: string, replyTo?: Reply.Reply
   const contact = replyTo?.owner ? await loadContact(peer) : undefined;
   checkAccount(generation);
   const safeReply = replyTo ? sanitizeReply(replyTo, account.username, contact?.username) : undefined;
-  const entry: ChatMessage = { id: Protocol.newPhotoId(), text, replyTo: safeReply, isSent: true, timestamp: Date.now(), pending: true };
+  const queueOffline = options?.queueOffline === true;
+  const entry: ChatMessage = {
+    id: Protocol.newPhotoId(),
+    text,
+    replyTo: safeReply,
+    isSent: true,
+    timestamp: Date.now(),
+    pending: true,
+    ...(queueOffline ? { queued: true } : {}),
+  };
   sending.add(entry.id);
   try {
     // A durable visible bubble precedes the journal. A crash in that gap never
@@ -994,7 +1065,34 @@ export async function sendText(peer: string, text: string, replyTo?: Reply.Reply
     await upsertContact(peer, { lastMessage: text, updatedAt: entry.timestamp });
     await exclusive(async () => {
       // A local delete may have won the queue while the preview was being saved.
-      if (await chatRow(peer, entry.id)) await stageText(peer, entry);
+      if (!(await chatRow(peer, entry.id))) return;
+      if (queueOffline) {
+        const currentContact = await loadContact(peer);
+        if (currentContact?.trustRequired) {
+          await showText(peer, entry.id, { held: true });
+          return;
+        }
+        const sender = identityTag(await getIdentity());
+        try {
+          await OfflineQueue.enqueueItem(account.userId, {
+            kind: 'text',
+            id: entry.id,
+            peer,
+            text,
+            ...(safeReply ? { replyTo: safeReply } : {}),
+            queuedAt: entry.timestamp,
+            relay: getApiUrl(),
+            sender,
+            ...(currentContact?.fingerprint ? { expectedFingerprint: currentContact.fingerprint } : {}),
+          });
+        } catch (error) {
+          await showText(peer, entry.id, { textOutcome: 'not sent' });
+          throw error;
+        }
+        notifyQueueChange();
+        return;
+      }
+      await stageText(peer, entry);
     }, generation);
   } finally {
     sending.delete(entry.id);
@@ -1009,7 +1107,7 @@ export async function retryMessage(peer: string, id: string): Promise<void> {
   if (message?.photo) return retryPhoto(peer, id);
   if (message?.isSent) await exclusive(async () => {
     const row = await chatRow(peer, id);
-    if (!row || row.held || row.cancelled) return;
+    if (!row || row.held || row.cancelled || row.queued) return;
     if (needsBundle(row)) {
       await showText(peer, id, { pending: true }); // claim before allocating any bytes
       return stageText(peer, row);
@@ -1021,7 +1119,7 @@ export async function retryMessage(peer: string, id: string): Promise<void> {
 function showText(peer: string, id: string, status: Partial<ChatMessage>) {
   return editMessages(peer, messages => {
     const i = messages.findIndex(m => m.id === id);
-    if (i >= 0) messages[i] = { ...messages[i], pending: undefined, failed: undefined, held: undefined,
+    if (i >= 0) messages[i] = { ...messages[i], pending: undefined, queued: undefined, failed: undefined, held: undefined,
       retryExact: undefined, prekeyDenied: undefined, failureReason: undefined, textOutcome: undefined, ...status };
   });
 }
@@ -1068,6 +1166,11 @@ async function discardTexts(self: string, peer: string, id?: string) {
 async function wipeChatData(peer: string): Promise<void> {
   const self = await selfId();
   await discardTexts(self, peer);
+  const removedQueued = await OfflineQueue.removePeer(self, peer);
+  for (const item of removedQueued) {
+    if (item.kind === 'photo') await writeMedia(mediaKey(self, peer, item.id), null);
+  }
+  if (removedQueued.length) notifyQueueChange();
   const existing = await chatRows(peer);
   for (const m of existing) {
     if (m.photo) await writeMedia(mediaKey(self, peer, m.id), null);
@@ -1083,8 +1186,8 @@ export function deleteMessage(peer: string, id: string): Promise<void> {
   return exclusive(async () => {
     const target = await chatRow(peer, id);
     if (!target) return;
+    const self = await selfId();
     if (target.photo) {
-      const self = await selfId();
       await writeMedia(mediaKey(self, peer, id), null);
       const index = await jobs(self);
       const droppedOut = index.out.filter((j) => j.peer === peer && j.descriptor.id === id);
@@ -1098,7 +1201,8 @@ export function deleteMessage(peer: string, id: string): Promise<void> {
         pendingPosts: old.pendingPosts.filter((p) => !droppedTransfers.has(p.transfer)),
       }));
     }
-    if (target.isSent && !target.photo) await discardTexts(await selfId(), peer, id);
+    if (target.isSent && !target.photo) await discardTexts(self, peer, id);
+    if (target.isSent && await OfflineQueue.removeItem(self, peer, id)) notifyQueueChange();
     await editMessages(peer, (messages) => {
       const index = messages.findIndex((m) => m.id === id);
       if (index >= 0) messages.splice(index, 1);
@@ -1131,7 +1235,7 @@ export function deleteChat(peer: string): Promise<void> {
   });
 }
 
-async function stageText(peer: string, entry: ChatMessage, matchedFingerprint?: string) {
+async function stageText(peer: string, entry: ChatMessage, matchedFingerprint?: string, onStaged?: () => void) {
   const self = await selfId();
   const contact = await loadContact(peer);
   const hold = () => showText(peer, entry.id, { held: true });
@@ -1185,18 +1289,164 @@ async function stageText(peer: string, entry: ChatMessage, matchedFingerprint?: 
   }
   // Approval may take days. The replay deadline belongs to the allocated envelope, not the bubble.
   const metadata = { id: entry.id, createdAt: Date.now(), operationId: matchedFingerprint ? Protocol.newPhotoId() : undefined };
+  onStaged?.();
   await texts.stage(self, metadata, { relay, sender, fingerprint: out.fingerprint,
     envelope: { recipientUserId: peer, recipientDeviceId: DEVICE_ID, type: out.type,
       content: out.content, recipientIdentityKey: out.remoteIdentityKey } }, out.session, !!matchedFingerprint);
 }
 
-async function flushOutbox() {
+const isTransientQueueError = (error: unknown) =>
+  error instanceof api.ApiError &&
+  error.code !== 'INBOX_FULL' &&
+  ([0, 408, 423].includes(error.status) || error.status >= 500);
+
+async function flushPendingOutbox() {
   // Pre-journal transfer holds have neither an identity pin nor exact bytes.
   // Retire them as uncertain instead of encrypting against today's bundle.
   const legacy = await Local.read<HeldText[]>(K.outbox, []);
   for (const { peer, id } of legacy) await showText(peer, id, { textOutcome: 'delivery uncertain' });
   if (legacy.length) await Local.write(K.outbox, []);
-  await texts.flush(await selfId());
+  const self = await selfId();
+  await texts.flush(self);
+}
+
+async function flushOfflineQueue(self: string) {
+  const queued = await OfflineQueue.readQueue(self);
+  if (!queued.length) return;
+
+  const blockedPeers = new Set<string>();
+  for (const entry of await textEntries(self)) {
+    if (entry.state.phase !== 'finished') blockedPeers.add(entry.envelope.recipientUserId);
+  }
+  const activePhotoPhases = new Set<Outgoing['phase']>(['upload', 'encrypt', 'commit', 'post']);
+  for (const job of (await jobs(self)).out) {
+    if (activePhotoPhases.has(job.phase) && !job.permissionDenied) blockedPeers.add(job.peer);
+  }
+
+  const currentRelay = getApiUrl();
+  const currentSender = identityTag(await getIdentity());
+
+  for (const item of queued) {
+    if (item.relay !== currentRelay || item.sender !== currentSender) {
+      if (item.kind === 'text') {
+        await showText(item.peer, item.id, { textOutcome: 'not sent' });
+      } else {
+        await photoView(item.peer, item.id, { state: 'cancelled', transfer: '' });
+        await writeMedia(mediaKey(self, item.peer, item.id), null);
+      }
+      if (await OfflineQueue.removeItem(self, item.peer, item.id)) notifyQueueChange();
+      continue;
+    }
+
+    const row = await chatRow(item.peer, item.id);
+    if (!row) {
+      if (item.kind === 'photo') await writeMedia(mediaKey(self, item.peer, item.id), null);
+      if (await OfflineQueue.removeItem(self, item.peer, item.id)) notifyQueueChange();
+      continue;
+    }
+
+    if (item.kind === 'text') {
+      const alreadyStaged = (await textEntries(self)).some(e => e.id === item.id);
+      if (alreadyStaged || row.wireId !== undefined || (!row.queued && !row.pending)) {
+        if (await OfflineQueue.removeItem(self, item.peer, item.id)) notifyQueueChange();
+        if (alreadyStaged) blockedPeers.add(item.peer);
+        continue;
+      }
+    } else {
+      const alreadyJob = (await jobs(self)).out.some(j => j.peer === item.peer && j.descriptor.id === item.id);
+      if (alreadyJob || row.photo?.state !== 'queuedOffline') {
+        if (await OfflineQueue.removeItem(self, item.peer, item.id)) notifyQueueChange();
+        if (alreadyJob) blockedPeers.add(item.peer);
+        continue;
+      }
+    }
+
+    const contact = await loadContact(item.peer);
+    const fingerprintMismatch = !!item.expectedFingerprint && (
+      contact?.fingerprint !== item.expectedFingerprint ||
+      contact?.rejectedFingerprint === item.expectedFingerprint
+    );
+    if (contact?.trustRequired || fingerprintMismatch) {
+      if (item.kind === 'text') {
+        await showText(item.peer, item.id, { held: true });
+      } else {
+        await photoView(item.peer, item.id, { state: 'cancelled', transfer: '' });
+        await writeMedia(mediaKey(self, item.peer, item.id), null);
+      }
+      if (await OfflineQueue.removeItem(self, item.peer, item.id)) notifyQueueChange();
+      blockedPeers.add(item.peer);
+      continue;
+    }
+
+    if (blockedPeers.has(item.peer)) continue;
+
+    if (item.kind === 'text') {
+      await showText(item.peer, item.id, { pending: true });
+      let enteredStage = false;
+      try {
+        await stageText(item.peer, row, undefined, () => { enteredStage = true; });
+        if (await OfflineQueue.removeItem(self, item.peer, item.id)) notifyQueueChange();
+        const peerHasUnfinished = (await textEntries(self)).some(
+          e => e.envelope.recipientUserId === item.peer && e.state.phase !== 'finished',
+        );
+        if (peerHasUnfinished || (await loadContact(item.peer))?.trustRequired) {
+          blockedPeers.add(item.peer);
+        }
+      } catch (error) {
+        const stagedInOutbox = enteredStage || (await textEntries(self)).some(e => e.id === item.id);
+        if (stagedInOutbox) {
+          if (await OfflineQueue.removeItem(self, item.peer, item.id)) notifyQueueChange();
+          blockedPeers.add(item.peer);
+          if (api.hasCode(error, 'ACCOUNT_INACTIVE')) throw error;
+        } else if (api.hasCode(error, 'ACCOUNT_INACTIVE')) {
+          await showText(item.peer, item.id, { pending: true, queued: true });
+          throw error;
+        } else if (isTransientQueueError(error)) {
+          await showText(item.peer, item.id, { pending: true, queued: true });
+          blockedPeers.add(item.peer);
+        } else {
+          if (await OfflineQueue.removeItem(self, item.peer, item.id)) notifyQueueChange();
+          blockedPeers.add(item.peer);
+        }
+      }
+    } else {
+      const jpeg = await getPhotoData(item.peer, item.id);
+      if (!jpeg) {
+        await photoView(item.peer, item.id, { state: 'failed', transfer: '' });
+        if (await OfflineQueue.removeItem(self, item.peer, item.id)) notifyQueueChange();
+        continue;
+      }
+      try {
+        await stagePhoto(self, item.peer, item.id, jpeg);
+        if (await OfflineQueue.removeItem(self, item.peer, item.id)) notifyQueueChange();
+      } catch (error) {
+        const hasJob = (await jobs(self)).out.some(j => j.peer === item.peer && j.descriptor.id === item.id);
+        if (hasJob) {
+          if (await OfflineQueue.removeItem(self, item.peer, item.id)) notifyQueueChange();
+          blockedPeers.add(item.peer);
+          if (api.hasCode(error, 'ACCOUNT_INACTIVE')) throw error;
+        } else if (api.hasCode(error, 'ACCOUNT_INACTIVE')) {
+          await photoView(item.peer, item.id, { state: 'queuedOffline', transfer: '' });
+          throw error;
+        } else if ((await loadContact(item.peer))?.trustRequired) {
+          await photoView(item.peer, item.id, { state: 'cancelled', transfer: '' });
+          await writeMedia(mediaKey(self, item.peer, item.id), null);
+          if (await OfflineQueue.removeItem(self, item.peer, item.id)) notifyQueueChange();
+          blockedPeers.add(item.peer);
+        } else if (isTransientQueueError(error)) {
+          blockedPeers.add(item.peer);
+        } else if (error instanceof DeliveryDeniedError) {
+          await photoView(item.peer, item.id, { state: 'permissionRequired', transfer: '' });
+          if (await OfflineQueue.removeItem(self, item.peer, item.id)) notifyQueueChange();
+          blockedPeers.add(item.peer);
+        } else {
+          await photoView(item.peer, item.id, { state: 'failed', transfer: '' });
+          if (await OfflineQueue.removeItem(self, item.peer, item.id)) notifyQueueChange();
+          blockedPeers.add(item.peer);
+        }
+      }
+    }
+  }
 }
 
 async function selfId(): Promise<string> {
@@ -1220,6 +1470,9 @@ async function photoView(peer: string, id: string, photo: PhotoView) {
 const nextCheck = new Map<string, number>();
 const defer = (transfer: string, ms = 30_000) => nextCheck.set(transfer, Date.now() + ms);
 const due = (transfer: string) => (nextCheck.get(transfer) ?? 0) <= Date.now();
+export function resetRetryBackoff(): void {
+  nextCheck.clear();
+}
 
 // Commit only outstanding write-ahead records, *before* any operation can use
 // a ratchet. A POST retry never writes the saved session a second time.
@@ -1242,6 +1495,13 @@ async function recoverCommits(self: string) {
       if (contact.trustRequired && peers.has(contact.userId)) await cancelPhotos(self, contact.userId);
     }
     index = await jobs(self);
+  }
+  const queuedOffline = await OfflineQueue.readQueue(self);
+  if (queuedOffline.length) {
+    const queuedPeers = new Set(queuedOffline.map(item => item.peer));
+    for (const contact of await loadContacts()) {
+      if (contact.trustRequired && queuedPeers.has(contact.userId)) await cancelOfflineQueue(self, contact.userId);
+    }
   }
   // Pre-identity versions persisted unbound work. Never fill in a missing pin
   // from today's session. In particular, don't install an unbound commit.
@@ -1422,7 +1682,8 @@ async function stagePhoto(self: string, peer: string, id: string, jpeg: string, 
   }
   const transfer = Protocol.newPhotoId();
   const sealed = await Protocol.sealPhoto(jpeg, id, transfer, self, peer);
-  const timestamp = previous?.timestamp ?? Date.now();
+  const existing = previous ? undefined : await chatRow(peer, id);
+  const timestamp = previous?.timestamp ?? existing?.timestamp ?? Date.now();
   const job: Outgoing = { peer, recipientIdentityKey: identity.remoteIdentityKey, timestamp, receiptHash: sealed.receiptHash, phase: 'upload',
     descriptor: { v: 1, kind: 'photo', id, transfer, key: sealed.key, proof: sealed.proof, expiresAt: 0 },
     previous: previous ? [...previous.previous, { transfer: previous.descriptor.transfer, proof: previous.descriptor.proof }] : [],
@@ -1442,7 +1703,7 @@ async function showOutgoing(job: Outgoing) {
     : { state: 'uploading', transfer };
   const existing = (await getMessages(peer)).find(m => m.id === id);
   if (existing) {
-    if (existing.photo?.transfer !== transfer || (job.permissionDenied && existing.photo?.state !== photo.state)) {
+    if (existing.photo?.transfer !== transfer || existing.photo?.state === 'queuedOffline' || (job.permissionDenied && existing.photo?.state !== photo.state)) {
       await photoView(peer, id, photo);
     }
   } else {
@@ -1451,8 +1712,43 @@ async function showOutgoing(job: Outgoing) {
   }
 }
 
-export function sendPhoto(peer: string, jpegBase64: string): Promise<void> {
-  return exclusive(async () => stagePhoto(await selfId(), peer, Protocol.newPhotoId(), jpegBase64));
+export function sendPhoto(peer: string, jpegBase64: string, options?: SendOptions): Promise<void> {
+  if (!options?.queueOffline) {
+    return exclusive(async () => stagePhoto(await selfId(), peer, Protocol.newPhotoId(), jpegBase64));
+  }
+  const generation = accountGeneration;
+  return exclusive(async () => {
+    const self = await selfId();
+    checkAccount(generation);
+    const contact = await loadContact(peer);
+    if (contact?.trustRequired) {
+      throw new Error('Verify this contact’s security code before sending.');
+    }
+    Protocol.validatePhotoBase64(jpegBase64);
+    const id = Protocol.newPhotoId();
+    const timestamp = Date.now();
+    const sender = identityTag(await getIdentity());
+    await OfflineQueue.enqueueItem(self, {
+      kind: 'photo',
+      id,
+      peer,
+      queuedAt: timestamp,
+      relay: getApiUrl(),
+      sender,
+      ...(contact?.fingerprint ? { expectedFingerprint: contact.fingerprint } : {}),
+    });
+    try {
+      await writeMedia(mediaKey(self, peer, id), jpegBase64);
+    } catch (error) {
+      await OfflineQueue.removeItem(self, peer, id).catch(() => undefined);
+      throw error;
+    }
+    await editMessages(peer, msgs => {
+      msgs.push({ id, isSent: true, timestamp, text: 'Photo', photo: { state: 'queuedOffline', transfer: '' } });
+    });
+    await upsertContact(peer, { lastMessage: 'Photo', updatedAt: timestamp });
+    notifyQueueChange();
+  }, generation);
 }
 
 export function retryPhoto(peer: string, id: string): Promise<void> {
@@ -1460,7 +1756,14 @@ export function retryPhoto(peer: string, id: string): Promise<void> {
     const self = await selfId();
     const old = (await jobs(self)).out.find(j => j.peer === peer && j.descriptor.id === id);
     const jpeg = await getPhotoData(peer, id);
-    if (!old || !jpeg) throw new Error('Photo no longer available for retry.');
+    if (!jpeg) throw new Error('Photo no longer available for retry.');
+    if (!old) {
+      const row = await chatRow(peer, id);
+      if (row?.photo && row.photo.transfer === '' && (row.photo.state === 'failed' || row.photo.state === 'permissionRequired')) {
+        return stagePhoto(self, peer, id, jpeg);
+      }
+      throw new Error('Photo no longer available for retry.');
+    }
     if (old.permissionDenied) {
       const token = await authToken();
       // Admission of the blob and admission of its descriptor are separate.
@@ -1722,7 +2025,7 @@ export async function pollMessages(): Promise<number> {
   if (!account) return 0;
   const self = account.userId;
   // Replay local write-ahead records even when the relay is unreachable.
-  await exclusive(flushOutbox, generation);
+  await exclusive(flushPendingOutbox, generation);
   const token = await authToken();
   await advertise(self, token);
   const envelopes = (await api.pendingEnvelopes(token)).sort((a, b) => a.id - b.id);
@@ -1738,6 +2041,7 @@ export async function pollMessages(): Promise<number> {
       try { await api.acknowledge(token, envelope.id); }
       catch { ackFailed = true; } // Redelivery uses the durable processed marker.
     }
+    await flushOfflineQueue(self);
     await scheduleDownloads(self, token);
     for (const job of (await jobs(self)).out) {
       if ((job.phase === 'idle' && job.previous.length === 0) || !due(job.descriptor.transfer)) continue;
@@ -1998,6 +2302,9 @@ export async function approveTransfer(
       if ((await jobs(account.userId)).incoming.some(job => !job.saved)) {
         throw new Error('Waiting for incoming photos. Let them finish downloading, then try again.');
       }
+      if (await OfflineQueue.hasQueuedItems(account.userId)) {
+        throw new Error('You have unsent queued messages. Wait for them to send or cancel them before moving to a new phone.');
+      }
       return exportHistory(account.userId);
     }, generation);
     const { ciphertext, digest, receipt, receiptHash } = sealHistory(target, { ...account, transferId }, history);
@@ -2118,11 +2425,13 @@ export function forgetMovedAccount(): Promise<void> {
     autoGrantPending.clear();
     grantEpoch.clear();
     sessionCache.clear();
+    nextCheck.clear();
     recovered.clear();
     sending.clear();
     accountGeneration++;
     erasingAccount = false;
     notify();
+    notifyQueueChange();
   }).finally(() => { erasure = undefined; });
   return erasure;
 }

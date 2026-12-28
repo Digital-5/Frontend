@@ -298,12 +298,13 @@ test('Audit-02/03: disconnecting while photo picker is open keeps error feedback
   await tap(screen.getByLabelText('Choose a photo'));
   expect(pickChatPhoto).toHaveBeenCalledTimes(1);
 
-  // Disconnecting again before resolving the selection must block send and still report the failure.
+  // Disconnecting again before resolving the selection queues the photo offline without an error alert.
+  jest.mocked(Messenger.sendPhoto).mockResolvedValueOnce(undefined);
   jest.mocked(Messenger.refreshAccess).mockRejectedValueOnce(new ApiError(0, 'offline'));
   await emitAppState('active');
   await act(async () => { resolvePick('/9j/'); });
-  expect(Messenger.sendPhoto).not.toHaveBeenCalled();
-  expect(alert).toHaveBeenCalledWith('Photo', expect.stringMatching(/could not send/i));
+  expect(Messenger.sendPhoto).toHaveBeenCalledWith('peer', '/9j/', { queueOffline: true });
+  expect(alert).not.toHaveBeenCalled();
 });
 
 test('Audit-04: failed history load renders Retry error state instead of "No messages yet" and disables Send', async () => {

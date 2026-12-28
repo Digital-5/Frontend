@@ -46,7 +46,8 @@ test('round-trips text, replies, local JPEGs and identity barriers, never verifi
   files.set('contacts', [{ ...contact, verifiedFingerprint: 'private', lastInboxId: 123, unread: 4, lastMessage: 'stale' }, tombstone]);
   files.set('chat_deleted', [{ ...received, text: 'deleted text' }]);
   files.set('chat_peer', [received, sent, { ...received, kind: 'identity-changed', fingerprint: 'private' }, photo,
-    { ...photo, id: 'queued', photo: { state: 'queued', transfer: 'private' } }]);
+    { ...photo, id: 'queued', photo: { state: 'queued', transfer: 'private' } },
+    { ...photo, id: 'queued-offline', isSent: true, photo: { state: 'queuedOffline', transfer: '' } }]);
   files.set(photoKey, { jpeg, attempt: { key: 'private', proof: 'private' } });
   files.set('outbox', ['private']);
   const bytes = await exportHistory(self);
@@ -70,7 +71,7 @@ test('unsent or uncertain text stays readable without any retry action or new su
   account = self;
   files.set('contacts', [contact]);
   files.set('chat_peer', [
-    {}, { pending: true }, { failed: true }, { failed: true, failureReason: 'inboxFull' },
+    {}, { pending: true }, { pending: true, queued: true }, { failed: true }, { failed: true, failureReason: 'inboxFull' },
     { held: true }, { cancelled: true }, { textOutcome: 'delivery uncertain', retryExact: true },
   ].map((state, i) => ({ ...sent, id: `m-${i}`, text: `message-${i}`, ...state })));
   const bytes = await exportHistory(self);
@@ -78,12 +79,12 @@ test('unsent or uncertain text stays readable without any retry action or new su
   account = null;
   await importHistory(self, bytes);
   const rows = await committed<ChatMessage[]>('chat_peer', []);
-  expect(rows.map(sendStatus)).toEqual(['sent', 'failed', 'failed', 'failed', 'failed', 'failed', 'failed']);
+  expect(rows.map(sendStatus)).toEqual(['sent', 'failed', 'failed', 'failed', 'failed', 'failed', 'failed', 'failed']);
   expect(rows.map(textStatusLabel)).toEqual([
-    'Sent to server', 'delivery uncertain', 'delivery uncertain', 'not sent', 'not sent', 'Not sent — cancelled', 'delivery uncertain',
+    'Sent to server', 'delivery uncertain', 'not sent', 'delivery uncertain', 'not sent', 'not sent', 'Not sent — cancelled', 'delivery uncertain',
   ]);
   expect(rows.some(canRetry)).toBe(false);
-  expect(rows.map(row => row.text)).toEqual(Array.from({ length: 7 }, (_, i) => `message-${i}`));
+  expect(rows.map(row => row.text)).toEqual(Array.from({ length: 8 }, (_, i) => `message-${i}`));
   expect(files.has('outbox')).toBe(false);
 });
 

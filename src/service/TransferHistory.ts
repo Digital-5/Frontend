@@ -106,7 +106,7 @@ function archiveStatus(message: ChatMessage): Pick<Row, 'cancelled' | 'textOutco
   if (!message.isSent) return {};
   if (message.cancelled) return { cancelled: true };
   if (message.textOutcome) return { textOutcome: message.textOutcome };
-  if (message.held || message.failureReason || message.prekeyDenied) return { textOutcome: 'not sent' };
+  if (message.held || message.queued || message.failureReason || message.prekeyDenied) return { textOutcome: 'not sent' };
   if (message.pending || message.failed || message.retryExact) return { textOutcome: 'delivery uncertain' };
   return {};
 }

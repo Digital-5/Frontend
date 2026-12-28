@@ -240,6 +240,8 @@ function AppContent({
   const [pushError, setPushError] = useState('');
   const [serverVersion, setServerVersion] = useState(0);
   const [deliveryRequestCount, setDeliveryRequestCount] = useState(0);
+  const [hasQueued, setHasQueued] = useState(false);
+  const [queueVersion, setQueueVersion] = useState(0);
   const pushSyncSeq = useRef(0);
   const nextPushSync = useCallback(() => ++pushSyncSeq.current, []);
   const enablingPushRef = useRef(false);
@@ -249,7 +251,9 @@ function AppContent({
   const {
     access, local, accessFailure, isChecking, checking, pollNow, refresh: checkAccess,
     claim, claimError, onClaimEdit, onClaimFormUnmount, restore, onRelayError,
-  } = useAccountAccess(account?.userId, recordError);
+  } = useAccountAccess(account?.userId, recordError, { hasQueued, queueVersion });
+  const localRef = useRef(local);
+  localRef.current = local;
   const accountUserId = !local && access?.canUseApp ? account?.userId : undefined;
   const localUserId = local ? account?.userId : accountUserId;
   const needsActivation = access?.canClaimInvite && (!access.canUseApp || (showActivation && currentView === 'chats'));
@@ -482,6 +486,34 @@ function AppContent({
   }, [startup, refresh, recordError]);
 
   useEffect(() => {
+    if (!localUserId) {
+      setHasQueued(false);
+      return;
+    }
+    let active = true;
+    const syncQueue = () => {
+      if (typeof Messenger.hasPendingQueue !== 'function') return;
+      void Promise.resolve(Messenger.hasPendingQueue())
+        .then((pending) => {
+          if (active) setHasQueued(Boolean(pending));
+        })
+        .catch(() => undefined);
+    };
+    syncQueue();
+    const stopQueue = typeof Messenger.onQueueChange === 'function'
+      ? Messenger.onQueueChange(() => {
+          if (!active) return;
+          setQueueVersion((v) => v + 1);
+          syncQueue();
+        })
+      : undefined;
+    return () => {
+      active = false;
+      if (typeof stopQueue === 'function') stopQueue();
+    };
+  }, [localUserId]);
+
+  useEffect(() => {
     if (!localUserId) return;
     let active = true;
     const unsubscribe = Messenger.subscribe(() => {
@@ -558,11 +590,17 @@ function AppContent({
         running = false;
       }
     };
+    if (typeof Messenger.resetRetryBackoff === 'function') {
+      Messenger.resetRetryBackoff();
+    }
     void run();
     const timer = setInterval(() => {
       if (AppState.currentState === 'active') void run();
     }, POLL_INTERVAL_MS);
     pollNow.current = () => {
+      if (typeof Messenger.resetRetryBackoff === 'function') {
+        Messenger.resetRetryBackoff();
+      }
       void run(true);
       void refreshDeliveryRequests('resume');
     };
@@ -957,12 +995,32 @@ function AppContent({
             const session = chatSession.current;
             const jpeg = await pickChatPhoto();
             if (jpeg && chatSession.current === session && selectedChatRef.current?.userId === selectedChat.userId) {
-              requireRelayAccess();
-              await Messenger.sendPhoto(selectedChat.userId, jpeg);
+              if (localRef.current) {
+                await Messenger.sendPhoto(selectedChat.userId, jpeg, { queueOffline: true });
+              } else {
+                requireRelayAccess();
+                try {
+                  await Messenger.sendPhoto(selectedChat.userId, jpeg);
+                } catch (e) {
+                  if (e instanceof ApiError && (e.status === 0 || e.status === 408 || e.status >= 500)) {
+                    onRelayError(e);
+                  }
+                  throw e;
+                }
+              }
             }
           }}
           onSend={(text, replyTo) => {
-            void Messenger.sendText(selectedChat.userId, text, replyTo).catch((e: unknown) => recordError('Send message', e));
+            if (localRef.current) {
+              void Messenger.sendText(selectedChat.userId, text, replyTo, { queueOffline: true })
+                .catch((e: unknown) => recordError('Send message', e));
+            } else {
+              void Messenger.sendText(selectedChat.userId, text, replyTo)
+                .catch((e: unknown) => {
+                  onRelayError(e);
+                  recordError('Send message', e);
+                });
+            }
           }}
           onDeleteMessage={async (peer, id) => {
             try {
