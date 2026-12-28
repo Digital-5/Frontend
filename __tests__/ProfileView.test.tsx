@@ -1,6 +1,7 @@
 import '../test/chatHost';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import * as RN from 'react-native';
+import * as Clipboard from 'expo-clipboard';
 import QRCode from 'react-native-qrcode-svg';
 import { encodeContactQr } from '../src/service/contactQr';
 import { PROFILE_LIMITS } from '../src/service/Messenger';
@@ -357,8 +358,8 @@ test.each(['dark', 'light'] as ThemeMode[])('counter muted, warning amber, error
 });
 
 test.each([
-  { mode: 'light', width: 320, fontScale: 2, inset: 8, tileSize: 240 },
-  { mode: 'dark', width: 768, fontScale: 1, inset: 0, tileSize: 320 },
+  { mode: 'light', width: 320, fontScale: 2, inset: 8, tileSize: 216 },
+  { mode: 'dark', width: 768, fontScale: 1, inset: 0, tileSize: 216 },
 ] as const)('keeps local details and safety numbers out of the profile and contact discovery QR ($mode)', ({ mode, width, fontScale, inset, tileSize }) => {
   const host = jest.requireMock<typeof import('react-native')>('react-native');
   jest.spyOn(host, 'useWindowDimensions').mockReturnValue({ width, height: 640, fontScale, scale: 2 });
@@ -439,4 +440,50 @@ test('does not render any standalone safety number card or personal key fingerpr
   expect(screen.queryByTestId('safety-number-grid')).toBeNull();
   expect(screen.getByRole('header', { name: 'Share your account' })).toBeTruthy();
   expect(screen.getByRole('header', { name: 'Device' })).toBeTruthy();
+});
+
+test('copies the username without @, shows temporary Copied feedback, and uses uppercase Settings-style section headings', async () => {
+  jest.useFakeTimers();
+  jest.mocked(Clipboard.setStringAsync).mockResolvedValue(true);
+  const clearSpy = jest.spyOn(globalThis, 'clearTimeout');
+  try {
+    const { unmountAsync } = render(<ProfileView {...props} />);
+
+    for (const heading of ['Profile', 'Share your account', 'Device']) {
+      const style = flatStyle(screen.getByRole('header', { name: heading }).props.style);
+      expect(style.textTransform).toBe('uppercase');
+      expect(style.fontSize).toBe(12);
+    }
+
+    const copyBtn = button('Copy username fixture');
+    const copyStyle = typeof copyBtn.props.style === 'function'
+      ? flatStyle(copyBtn.props.style({ pressed: false }))
+      : flatStyle(copyBtn.props.style);
+    expect(copyStyle.width).toBeGreaterThanOrEqual(48);
+    expect(copyStyle.height).toBeGreaterThanOrEqual(48);
+
+    await act(async () => {
+      fireEvent.press(copyBtn);
+    });
+    expect(Clipboard.setStringAsync).toHaveBeenCalledWith('fixture');
+    expect(button('Username copied')).toBeOnTheScreen();
+
+    act(() => {
+      jest.advanceTimersByTime(2000);
+    });
+    expect(button('Copy username fixture')).toBeOnTheScreen();
+
+    await act(async () => {
+      fireEvent.press(button('Copy username fixture'));
+    });
+    expect(button('Username copied')).toBeOnTheScreen();
+    clearSpy.mockClear();
+    await unmountAsync();
+    expect(clearSpy).toHaveBeenCalled();
+    act(() => {
+      jest.advanceTimersByTime(2000);
+    });
+  } finally {
+    jest.useRealTimers();
+  }
 });

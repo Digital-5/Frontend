@@ -1036,6 +1036,68 @@ describe('SettingsView account access', () => {
     }
   });
 
+  it('uses an accessible Pressable custom switch on iOS without mounting native Switch', async () => {
+    const platformMock = jest.replaceProperty(Platform, 'OS', 'ios');
+    try {
+      const { props } = invitationSettings();
+      const onChangeSec = jest.fn(async (_enabled: boolean) => {});
+      const onChangeVerbose = jest.fn(async (_enabled: boolean) => {});
+
+      const { rerender } = render(
+        <SettingsView
+          {...props}
+          screenSecurity={{ enabled: true, busy: false, onChange: onChangeSec }}
+          onChangeVerboseDeliveryLabels={onChangeVerbose}
+        />,
+      );
+      await screen.findByText('Reachable');
+
+      expect(screen.UNSAFE_queryAllByType(Switch)).toHaveLength(0);
+
+      const secToggle = () => screen.getByRole('switch', { name: 'Screen security' });
+      const verboseToggle = () => screen.getByRole('switch', { name: 'Show verbose delivery status labels' });
+
+      for (const sw of [secToggle(), verboseToggle()]) {
+        const hitArea = StyleSheet.flatten(sw.props.style);
+        expect(hitArea.minWidth).toBeGreaterThanOrEqual(48);
+        expect(hitArea.minHeight).toBeGreaterThanOrEqual(48);
+        expect(hitArea.overflow).toBe('hidden');
+      }
+
+      expect(verboseToggle()).not.toBeChecked();
+      act(() => {
+        fireEvent.press(verboseToggle());
+      });
+      expect(verboseToggle()).toBeChecked();
+      expect(onChangeVerbose).toHaveBeenNthCalledWith(1, true);
+
+      await act(async () => {
+        fireEvent.press(verboseToggle());
+      });
+      expect(verboseToggle()).not.toBeChecked();
+      expect(onChangeVerbose).toHaveBeenNthCalledWith(2, false);
+
+      await act(async () => {
+        fireEvent.press(secToggle());
+      });
+      expect(onChangeSec).toHaveBeenCalledWith(false);
+
+      rerender(
+        <SettingsView
+          {...props}
+          screenSecurity={{ enabled: false, busy: false, onChange: onChangeSec }}
+        />,
+      );
+      expect(verboseToggle()).toBeDisabled();
+      const faceStyle = StyleSheet.flatten(
+        (verboseToggle().children[0] as { props: { style: ViewStyle } }).props.style,
+      );
+      expect(faceStyle.opacity).toBe(0.5);
+    } finally {
+      platformMock.restore();
+    }
+  });
+
   it('prevents same-tick rapid double-taps on enableNotifications and clearCrash, deduplicates same-option theme tap, and allows instant theme switching', async () => {
     const { props } = invitationSettings();
     let resolveEnable!: () => void;

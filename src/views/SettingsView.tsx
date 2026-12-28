@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AppState, KeyboardAvoidingView, Linking, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, useWindowDimensions, View } from 'react-native';
+import { AppState, KeyboardAvoidingView, Linking, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { palettes, type ThemePreference } from '../theme/lucidColors';
 import { themedStyles, useTheme } from '../theme/useTheme';
@@ -54,9 +54,85 @@ function SectionHeading({ children }: { children: string }) {
   return <Text accessibilityRole="header" {...webHeading} style={styles.sectionLabel}>{children}</Text>;
 }
 
-function ScreenSecurityCard({ enabled, onChange }: ScreenSecuritySetting) {
+type SettingsSwitchProps = {
+  value: boolean;
+  disabled?: boolean;
+  accessibilityLabel: string;
+  accessibilityHint?: string;
+  accessibilityState: { checked: boolean; disabled?: boolean };
+  onValueChange: (next: boolean) => void;
+  onToggle: () => void;
+  trackTestID?: string;
+  thumbTestID?: string;
+};
+
+function SettingsSwitch({
+  value,
+  disabled,
+  accessibilityLabel,
+  accessibilityHint,
+  accessibilityState,
+  onValueChange,
+  onToggle,
+  trackTestID,
+  thumbTestID,
+}: SettingsSwitchProps) {
   const styles = useStyles();
   const [isFocused, setFocused] = useState(false);
+
+  if (Platform.OS === 'ios') {
+    return (
+      <Pressable
+        accessible
+        accessibilityRole="switch"
+        accessibilityLabel={accessibilityLabel}
+        accessibilityHint={accessibilityHint}
+        accessibilityState={accessibilityState}
+        disabled={disabled}
+        onPress={onToggle}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+        style={[styles.switchFrame, styles.iosSwitchButton, isFocused && styles.switchFocused]}
+      >
+        <View pointerEvents="none" aria-hidden style={[styles.switchFace, disabled && styles.switchDisabled]}>
+          <View testID={trackTestID} style={[styles.switchTrack, value && styles.switchTrackOn]}>
+            <View testID={thumbTestID} style={[styles.switchThumb, value && styles.switchThumbOn]} />
+          </View>
+        </View>
+      </Pressable>
+    );
+  }
+
+  const nativeSwitchProps = Platform.OS === 'web'
+    ? undefined
+    : { accessible: true, focusable: true, accessibilityRole: 'switch' as const };
+
+  return (
+    <View style={[styles.switchFrame, isFocused && styles.switchFocused]}>
+      <Switch
+        {...nativeSwitchProps}
+        accessibilityLabel={accessibilityLabel}
+        accessibilityHint={accessibilityHint}
+        accessibilityState={accessibilityState}
+        value={value}
+        disabled={disabled}
+        onValueChange={onValueChange}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+        style={styles.securitySwitch}
+      />
+      {/* Keep native input and accessibility, but avoid Android's multiply tint and overhanging thumb. */}
+      <View pointerEvents="none" aria-hidden style={[styles.switchFace, disabled && styles.switchDisabled]}>
+        <View testID={trackTestID} style={[styles.switchTrack, value && styles.switchTrackOn]}>
+          <View testID={thumbTestID} style={[styles.switchThumb, value && styles.switchThumbOn]} />
+        </View>
+      </View>
+    </View>
+  );
+}
+
+function ScreenSecurityCard({ enabled, onChange }: ScreenSecuritySetting) {
+  const styles = useStyles();
   const [optimisticEnabled, setOptimisticEnabled] = useState<boolean | null>(null);
   const [failed, setFailed] = useState(false);
   const displayEnabled = optimisticEnabled ?? enabled;
@@ -94,35 +170,22 @@ function ScreenSecurityCard({ enabled, onChange }: ScreenSecuritySetting) {
     }
   };
 
-  const nativeSwitchProps = Platform.OS === 'web'
-    ? undefined
-    : { accessible: true, focusable: true, accessibilityRole: 'switch' as const };
-
   return (
     <>
       <SectionHeading>Privacy</SectionHeading>
       <View style={[styles.card, styles.privacyCard]}>
         <View style={styles.switchRow}>
           <Text accessible={false} style={[styles.rowValue, styles.switchLabel]}>Screen security</Text>
-          <View style={[styles.switchFrame, isFocused && styles.switchFocused]}>
-            <Switch
-              {...nativeSwitchProps}
-              accessibilityLabel="Screen security"
-              accessibilityHint="Controls screenshots, screen recordings, and app-switcher previews for the chat list and signed-out settings. Sensitive screens stay protected."
-              accessibilityState={{ checked: displayEnabled }}
-              value={displayEnabled}
-              onValueChange={(next) => void change(next)}
-              onFocus={() => setFocused(true)}
-              onBlur={() => setFocused(false)}
-              style={styles.securitySwitch}
-            />
-            {/* Keep native input and accessibility, but avoid Android's multiply tint and overhanging thumb. */}
-            <View pointerEvents="none" aria-hidden style={styles.switchFace}>
-              <View testID="security-track" style={[styles.switchTrack, displayEnabled && styles.switchTrackOn]}>
-                <View testID="security-thumb" style={[styles.switchThumb, displayEnabled && styles.switchThumbOn]} />
-              </View>
-            </View>
-          </View>
+          <SettingsSwitch
+            value={displayEnabled}
+            accessibilityLabel="Screen security"
+            accessibilityHint="Controls screenshots, screen recordings, and app-switcher previews for the chat list and signed-out settings. Sensitive screens stay protected."
+            accessibilityState={{ checked: displayEnabled }}
+            onValueChange={(next) => void change(next)}
+            onToggle={() => void change(!displayEnabledRef.current)}
+            trackTestID="security-track"
+            thumbTestID="security-thumb"
+          />
         </View>
         <Text
           testID="screen-security-status"
@@ -215,7 +278,6 @@ function VerboseDeliveryCard({
   onError: (operation: string, error: unknown) => void;
 }) {
   const styles = useStyles();
-  const [isFocused, setFocused] = useState(false);
   const [optimisticEnabled, setOptimisticEnabled] = useState<boolean | null>(null);
   const [failed, setFailed] = useState(false);
   const isDisabled = !onChange;
@@ -255,34 +317,20 @@ function VerboseDeliveryCard({
     }
   };
 
-  const nativeSwitchProps = Platform.OS === 'web'
-    ? undefined
-    : { accessible: true, focusable: true, accessibilityRole: 'switch' as const };
-
   return (
     <View style={[styles.card, styles.privacyCard]}>
       <View style={styles.switchRow}>
         <Text accessible={false} style={[styles.rowValue, styles.switchLabel]}>
           Show verbose delivery status labels
         </Text>
-        <View style={[styles.switchFrame, isFocused && styles.switchFocused]}>
-          <Switch
-            {...nativeSwitchProps}
-            accessibilityLabel="Show verbose delivery status labels"
-            accessibilityState={{ checked: displayEnabled, disabled: isDisabled }}
-            value={displayEnabled}
-            disabled={isDisabled}
-            onValueChange={(next) => void change(next)}
-            onFocus={() => setFocused(true)}
-            onBlur={() => setFocused(false)}
-            style={styles.securitySwitch}
-          />
-          <View pointerEvents="none" aria-hidden style={[styles.switchFace, isDisabled && styles.switchDisabled]}>
-            <View style={[styles.switchTrack, displayEnabled && styles.switchTrackOn]}>
-              <View style={[styles.switchThumb, displayEnabled && styles.switchThumbOn]} />
-            </View>
-          </View>
-        </View>
+        <SettingsSwitch
+          value={displayEnabled}
+          disabled={isDisabled}
+          accessibilityLabel="Show verbose delivery status labels"
+          accessibilityState={{ checked: displayEnabled, disabled: isDisabled }}
+          onValueChange={(next) => void change(next)}
+          onToggle={() => void change(!displayEnabledRef.current)}
+        />
       </View>
       <Text
         testID="verbose-delivery-status"
@@ -703,8 +751,9 @@ const useStyles = themedStyles((LucidColors) => StyleSheet.create({
   switchStatus: { ...LucidTypeScale.bodyMd, color: LucidColors.onSurfaceVariant },
   switchStatusIdle: { height: 0 },
   switchRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
-  switchLabel: { flexShrink: 1 },
-  switchFrame: { borderRadius: 14, borderWidth: 2, borderColor: LucidColors.surfaceContainerLow, paddingHorizontal: 4 },
+  switchLabel: { flexGrow: 1, flexShrink: 1, flexBasis: 160 },
+  switchFrame: { borderRadius: 14, borderWidth: 2, borderColor: LucidColors.surfaceContainerLow, paddingHorizontal: 4, overflow: 'hidden' },
+  iosSwitchButton: { minWidth: 60, minHeight: 48, alignItems: 'center', justifyContent: 'center' },
   switchFocused: { borderColor: LucidColors.primary },
   securitySwitch: { minWidth: 52, minHeight: 48 },
   switchFace: {

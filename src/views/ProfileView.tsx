@@ -1,9 +1,10 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Image,
   ImageSourcePropType,
   KeyboardAvoidingView,
   Platform,
+  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -11,6 +12,7 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
+import * as Clipboard from 'expo-clipboard';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import QRCode from 'react-native-qrcode-svg';
@@ -34,10 +36,10 @@ type Props = {
   onMoveToNewPhone: () => void;
 };
 
-const gutter = 16;
+const gutter = 20;
 const cardPadding = 16;
 const maxContentWidth = 600;
-const maxQrTileSize = 320;
+const maxQrTileSize = 216;
 const wrapLongWords = Platform.OS === 'web' ? { overflowWrap: 'anywhere' as const } : {};
 const HIDDEN_COUNTER_A11Y_PROPS = {
   accessible: false,
@@ -45,6 +47,16 @@ const HIDDEN_COUNTER_A11Y_PROPS = {
   importantForAccessibility: 'no' as const,
   'aria-hidden': true,
 };
+
+function SectionHeading({ children, first = false }: { children: string; first?: boolean }) {
+  const styles = useStyles();
+  const webHeading = Platform.OS === 'web' ? { 'aria-level': 2 } : undefined;
+  return (
+    <Text accessibilityRole="header" {...webHeading} style={[styles.sectionLabel, first && styles.firstSectionLabel]}>
+      {children}
+    </Text>
+  );
+}
 
 function FieldSupportingRow({
   testIdPrefix,
@@ -222,6 +234,9 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
   const { bottom, left = 0, right = 0 } = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const [editing, setEditing] = useState(false);
+  const [copyCount, setCopyCount] = useState(0);
+  const copied = copyCount > 0;
+  const mountedRef = useRef(true);
   const cardWidth = Math.min(width - left - right, maxContentWidth) - 2 * (gutter + cardPadding);
   const tileSize = Math.min(maxQrTileSize, Math.max(6, cardWidth));
   // Keep a white margin around the code, including at the rounded corners.
@@ -233,6 +248,26 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
     qrValue = null;
   }
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    if (copyCount === 0) return;
+    const timer = setTimeout(() => setCopyCount(0), 2000);
+    return () => clearTimeout(timer);
+  }, [copyCount]);
+
+  const copyUsername = async () => {
+    try {
+      if ((await Clipboard.setStringAsync(account.username)) === false) return;
+      if (mountedRef.current) setCopyCount((count) => count + 1);
+    } catch {
+      // Ignore clipboard failures on restricted hosts.
+    }
+  };
+
   return (
     <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       <ScreenHeader title="My profile" onBack={onBack} />
@@ -242,24 +277,50 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
         style={{ marginLeft: left, marginRight: right }}
         contentContainerStyle={[styles.content, { paddingBottom: bottom + 24 }]}
       >
+        <SectionHeading first>Profile</SectionHeading>
         <View style={[styles.card, styles.profileCard]}>
-          <View style={styles.identity}>
+          <View style={styles.identityRow}>
             <LinearGradient
               colors={[colors.primary, colors.tertiaryText]}
               start={{ x: 0, y: 0 }}
               end={{ x: 1, y: 1 }}
-              style={styles.avatarRing}
+              style={[styles.avatarRing, editing && styles.smallAvatarRing]}
             >
               <Image source={avatar} style={[styles.avatar, editing && styles.smallAvatar]} accessible={false} />
             </LinearGradient>
-            {!editing && !!profile.displayName && <Text style={styles.profileName}>{profile.displayName}</Text>}
-            <Text
-              selectable
-              accessibilityLabel={`Username @${account.username}`}
-              style={!editing && !profile.displayName ? styles.profileName : styles.username}
-            >
-              @{account.username}
-            </Text>
+            <View style={styles.identityText}>
+              {!editing && !!profile.displayName && <Text style={styles.profileName}>{profile.displayName}</Text>}
+              <Text
+                selectable
+                accessibilityLabel={`Username @${account.username}`}
+                style={!editing && !profile.displayName ? styles.profileName : styles.username}
+              >
+                @{account.username}
+              </Text>
+              {!editing && !!profile.status && <Text selectable style={styles.statusText}>{profile.status}</Text>}
+            </View>
+            {!editing && (
+              <Pressable
+                accessible
+                accessibilityRole="button"
+                accessibilityLabel={copied ? 'Username copied' : `Copy username ${account.username}`}
+                accessibilityHint="Copies your username to the clipboard"
+                onPress={() => void copyUsername()}
+                style={({ pressed }) => [
+                  styles.copyIconButton,
+                  copied && styles.copyIconButtonCopied,
+                  pressed && styles.copyIconButtonPressed,
+                ]}
+              >
+                <View accessible={false} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" aria-hidden>
+                  <Icon
+                    name={copied ? 'checkmark-single' : 'copy'}
+                    size={20}
+                    color={copied ? colors.primary : colors.onSurface}
+                  />
+                </View>
+              </Pressable>
+            )}
           </View>
           {editing ? (
             <>
@@ -275,15 +336,12 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
               </View>
             </>
           ) : (
-            <>
-              {!!profile.status && <Text selectable style={styles.statusText}>{profile.status}</Text>}
-              <ActionButton label="Edit profile" icon="edit" variant="secondary" onPress={() => setEditing(true)} />
-            </>
+            <ActionButton label="Edit profile" icon="edit" variant="secondary" onPress={() => setEditing(true)} />
           )}
         </View>
 
-        <Text accessibilityRole="header" style={styles.sectionLabel}>Share your account</Text>
-        <View style={styles.card}>
+        <SectionHeading>Share your account</SectionHeading>
+        <View style={[styles.card, styles.qrCard]}>
           {qrValue && (
             <View
               accessible
@@ -305,7 +363,7 @@ export default function ProfileView({ account, profile, avatar, onSave, onBack, 
           )}
         </View>
 
-        <Text accessibilityRole="header" style={styles.sectionLabel}>Device</Text>
+        <SectionHeading>Device</SectionHeading>
         <NavigationCard
           label="Move to a new phone"
           description="Scan the code on your new phone."
@@ -321,25 +379,51 @@ const useStyles = themedStyles((LucidColors) => {
   const warningColor = LucidColors === palettes.light ? INPUT_WARNING_COLORS.light : INPUT_WARNING_COLORS.dark;
   return StyleSheet.create({
     container: { flex: 1, backgroundColor: LucidColors.surface },
-    content: { width: '100%', maxWidth: maxContentWidth, alignSelf: 'center', paddingHorizontal: gutter, paddingTop: 8, gap: 10 },
+    content: { width: '100%', maxWidth: maxContentWidth, alignSelf: 'center', paddingHorizontal: gutter, paddingTop: 4, gap: 8 },
     card: { backgroundColor: LucidColors.surfaceContainerLow, borderRadius: 16, padding: cardPadding, gap: 12 },
-    profileCard: { borderRadius: 24, paddingTop: 22, gap: 16 },
-    identity: { gap: 4 },
-    avatarRing: { padding: 3, borderRadius: 54, alignSelf: 'center', marginBottom: 8 },
-    avatar: { width: 100, height: 100, borderRadius: 50, borderWidth: 4, borderColor: LucidColors.surfaceContainerLow },
-    smallAvatar: { width: 60, height: 60, borderRadius: 30 },
-    profileName: { ...LucidTypeScale.headlineSm, color: LucidColors.onSurface, textAlign: 'center', ...wrapLongWords },
-    username: { ...LucidTypeScale.bodyMdMedium, color: LucidColors.onSurfaceVariant, textAlign: 'center', ...wrapLongWords },
-    statusText: { fontSize: 16, lineHeight: 23, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurface, textAlign: 'center', ...wrapLongWords },
-    privacy: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
+    profileCard: { gap: 14 },
+    identityRow: { flexDirection: 'row', alignItems: 'center', gap: 14 },
+    identityText: { flex: 1, minWidth: 0, gap: 2 },
+    copyIconButton: {
+      width: 48,
+      height: 48,
+      borderRadius: 14,
+      borderWidth: 1,
+      borderColor: LucidColors.surfaceContainerHigh,
+      backgroundColor: LucidColors.surfaceContainerHigh,
+      alignItems: 'center',
+      justifyContent: 'center',
+      flexShrink: 0,
+    },
+    copyIconButtonCopied: { borderColor: LucidColors.primary },
+    copyIconButtonPressed: { backgroundColor: LucidColors.surfaceContainerHighest },
+    avatarRing: { padding: 2.5, borderRadius: 35, flexShrink: 0 },
+    smallAvatarRing: { borderRadius: 27 },
+    avatar: { width: 64, height: 64, borderRadius: 32, borderWidth: 3, borderColor: LucidColors.surfaceContainerLow },
+    smallAvatar: { width: 48, height: 48, borderRadius: 24 },
+    profileName: { fontSize: 18, lineHeight: 24, fontFamily: LucidFonts.manropeBold, color: LucidColors.onSurface, ...wrapLongWords },
+    username: { ...LucidTypeScale.bodyMdMedium, color: LucidColors.onSurfaceVariant, ...wrapLongWords },
+    statusText: { fontSize: 14, lineHeight: 20, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurface, marginTop: 4, ...wrapLongWords },
+    privacy: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start', gap: 8 },
     privacyText: { flexShrink: 1, fontSize: 13, lineHeight: 18, fontFamily: LucidFonts.interRegular, color: LucidColors.onSurfaceVariant },
-    sectionLabel: { ...LucidTypeScale.titleMd, color: LucidColors.onSurface, marginTop: 14, marginHorizontal: 4 },
-    qrWrapper: { alignSelf: 'center', borderRadius: 16, backgroundColor: LucidColors.qrBackground },
+    sectionLabel: {
+      fontSize: 12,
+      fontFamily: LucidFonts.interSemiBold,
+      color: LucidColors.onSurfaceVariant,
+      textTransform: 'uppercase',
+      letterSpacing: 1.1,
+      marginTop: 16,
+      marginBottom: 4,
+      paddingHorizontal: 4,
+    },
+    firstSectionLabel: { marginTop: 8 },
+    qrCard: { paddingVertical: 18, alignItems: 'center' },
+    qrWrapper: { alignSelf: 'center', borderRadius: 14, backgroundColor: LucidColors.qrBackground },
     qrHint: { textAlign: 'center' },
     hint: { ...LucidTypeScale.bodyMd, color: LucidColors.onSurfaceVariant },
     error: { ...LucidTypeScale.bodyMdMedium, color: LucidColors.errorText },
     field: { gap: 4 },
-    label: { ...LucidTypeScale.bodyMdMedium, color: LucidColors.primary, marginBottom: 4 },
+    label: { fontSize: 12, fontFamily: LucidFonts.interMedium, color: LucidColors.onSurfaceVariant, marginBottom: 4 },
     supportingRow: {
       flexDirection: 'row',
       alignItems: 'flex-start',
@@ -359,14 +443,14 @@ const useStyles = themedStyles((LucidColors) => {
     counterWarning: { fontFamily: LucidFonts.interMedium, color: warningColor },
     counterError: { fontFamily: LucidFonts.interSemiBold, color: LucidColors.errorText },
     input: {
-      backgroundColor: LucidColors.surface,
+      backgroundColor: LucidColors.surfaceContainerHigh,
       borderWidth: 1,
       borderColor: LucidColors.outline,
       borderRadius: 14,
       minHeight: 48,
       paddingHorizontal: 14,
       paddingVertical: 12,
-      fontSize: 16,
+      fontSize: 15,
       fontFamily: LucidFonts.interRegular,
       color: LucidColors.onSurface,
     },
