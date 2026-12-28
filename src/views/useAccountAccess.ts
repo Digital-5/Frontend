@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { ApiError, onAccountInactive, setRelayAccess, type AccountAccess } from '../service/api';
 import * as Local from '../service/LocalStore';
 import * as Messenger from '../service/Messenger';
@@ -12,6 +12,7 @@ type Decision = {
   failure?: AccessFailure;
 };
 const RETRY_MS = 15000;
+const QUEUED_RETRY_STEPS_MS = [4000, 6000, 10000, RETRY_MS] as const;
 const restriction = (userId: string) => `account_restricted.${userId}`;
 const unavailable = (error: unknown) => error instanceof ApiError &&
   (error.status === 0 || error.status === 408 || error.status >= 500);
@@ -76,7 +77,18 @@ export function useInviteResponseError(mode: InviteErrorMode = 'signup') {
   return { message: error?.message, begin, onEdit: clearValueBound, clearValueBound, clear };
 }
 
-export function useAccountAccess(userId: string | undefined, onError: (operation: string, error: unknown) => void) {
+export type AccountAccessOptions = {
+  hasQueued?: boolean;
+  queueVersion?: number;
+};
+
+export function useAccountAccess(
+  userId: string | undefined,
+  onError: (operation: string, error: unknown) => void,
+  options?: AccountAccessOptions,
+) {
+  const hasQueued = Boolean(options?.hasQueued);
+  const queueVersion = options?.queueVersion ?? 0;
   const [decision, setDecision] = useState<Decision>();
   const decisionRef = useRef<Decision | undefined>(undefined);
   decisionRef.current = decision;
@@ -91,6 +103,7 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
   } = useInviteResponseError('claim');
   const latest = useRef<symbol | null>(null);
   const pollNow = useRef<(() => void) | null>(null);
+  const resetAdaptivePollRef = useRef<(() => void) | null>(null);
   const checking = useRef(false);
   const claimingRef = useRef(false);
 
@@ -230,10 +243,27 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
       if (!claimingRef.current) void check(true);
     });
     const appState = AppState.addEventListener('change', state => {
-      if (state === 'active' && !checking.current) {
-        void check(false).then(access => { if (access?.canUseApp) pollNow.current?.(); });
+      if (state === 'active') {
+        resetAdaptivePollRef.current?.();
+        if (!checking.current) {
+          void check(false).then(access => { if (access?.canUseApp) pollNow.current?.(); });
+        }
       }
     });
+    let stopOnline: (() => void) | undefined;
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const handleOnline = () => {
+        const latestDecision = decisionRef.current?.userId === userId ? decisionRef.current : undefined;
+        if (latestDecision?.local === 'offline') {
+          resetAdaptivePollRef.current?.();
+          if (!checking.current) void check(false);
+        } else if (!latestDecision?.local && latestDecision?.access?.canUseApp && !checking.current) {
+          pollNow.current?.();
+        }
+      };
+      window.addEventListener('online', handleOnline);
+      stopOnline = () => window.removeEventListener?.('online', handleOnline);
+    }
     return () => {
       latest.current = null;
       claimingRef.current = false;
@@ -241,17 +271,46 @@ export function useAccountAccess(userId: string | undefined, onError: (operation
       setRelayAccess(false);
       stop();
       appState.remove();
+      stopOnline?.();
     };
   }, [check, pause, rememberRestriction, setCheckingState, userId]);
 
   const current = decision?.userId === userId ? decision : undefined;
   useEffect(() => {
-    if (current?.local !== 'offline') return;
-    const timer = setInterval(() => {
-      if (AppState.currentState === 'active' && !checking.current) void check(false);
-    }, RETRY_MS);
-    return () => clearInterval(timer);
-  }, [check, current?.local]);
+    if (current?.local !== 'offline') {
+      resetAdaptivePollRef.current = null;
+      return;
+    }
+    let active = true;
+    let step = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleNext = () => {
+      if (!active) return;
+      const delay = hasQueued ? QUEUED_RETRY_STEPS_MS[step] : RETRY_MS;
+      timer = setTimeout(() => {
+        if (!active) return;
+        if (AppState.currentState === 'active' && !checking.current) {
+          void check(false);
+          if (hasQueued && step < QUEUED_RETRY_STEPS_MS.length - 1) {
+            step += 1;
+          }
+        }
+        scheduleNext();
+      }, delay);
+    };
+    resetAdaptivePollRef.current = () => {
+      if (!active || !hasQueued) return;
+      step = 0;
+      if (timer !== undefined) clearTimeout(timer);
+      scheduleNext();
+    };
+    scheduleNext();
+    return () => {
+      active = false;
+      resetAdaptivePollRef.current = null;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [check, current?.local, hasQueued, queueVersion]);
 
   return {
     access: current?.access,

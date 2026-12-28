@@ -5,7 +5,7 @@ import type { sendEnvelope } from './api';
 type BoundEnvelope = Parameters<typeof sendEnvelope>[1];
 
 export type PhotoView = {
-  state: 'uploading' | 'queued' | 'expired' | 'delivered' | 'failed' | 'waiting' | 'cancelled' | 'permissionRequired';
+  state: 'uploading' | 'queued' | 'queuedOffline' | 'expired' | 'delivered' | 'failed' | 'waiting' | 'cancelled' | 'permissionRequired';
   transfer: string;
   expiresAt?: number;
 };

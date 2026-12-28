@@ -103,6 +103,7 @@ export function PhotoBubble({ message, peer, onLoad, onRetry, onOpen, onLongPres
       : (effectiveState === 'waiting' ? 'Waiting for photo' : 'Photo unavailable');
   const verboseCaption = verboseStatus && isSent
     ? effectiveState === 'uploading' ? 'Uploading'
+      : effectiveState === 'queuedOffline' ? 'Waiting for connection'
       : effectiveState === 'queued' || effectiveState === 'waiting' ? 'Queued'
       : effectiveState === 'delivered' ? 'Saved on recipient’s device'
       : undefined

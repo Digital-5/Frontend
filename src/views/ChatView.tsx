@@ -84,7 +84,7 @@ export function deleteActionLabel(message: ChatMessage, isRetrying = false): str
   if (!message.isSent) return 'Delete locally';
   if (message.photo) {
     const state = isRetrying ? 'uploading' : message.photo.state;
-    if (state === 'uploading' || state === 'queued') return 'Cancel sending';
+    if (state === 'uploading' || state === 'queued' || state === 'queuedOffline') return 'Cancel sending';
     if (state === 'failed' || state === 'cancelled' || state === 'permissionRequired') return 'Delete unsent message';
     return 'Delete locally';
   }
@@ -93,7 +93,7 @@ export function deleteActionLabel(message: ChatMessage, isRetrying = false): str
     return 'Delete unsent message';
   }
   if (message.textOutcome === 'delivery uncertain') return 'Delete locally';
-  if (message.pending) return 'Cancel sending';
+  if (message.pending || message.queued) return 'Cancel sending';
   return 'Delete locally';
 }
 
@@ -576,8 +576,8 @@ export default function ChatView({
     : 'Delete locally';
   const showBlockDanger = !connectionNotice && hasBlockControls;
   const hasDangerActions = Boolean(showBlockDanger || onClearChat || onDeleteChat);
-  const canSend = !connectionNotice && !!message.trim() && !heldDraft && !loadingMessages && !loadError;
-  const photoDisabled = !!connectionNotice || !!loadError || loadingMessages || !!heldDraft || !!trust?.isRequired;
+  const canSend = !!message.trim() && !heldDraft && !loadingMessages && !loadError;
+  const photoDisabled = !!loadError || loadingMessages || !!heldDraft || !!trust?.isRequired;
   const safetyNeedsReview = !!trust.isRequired || !!trust.hasHeld;
   const safetyVerified = !!trust.isVerified && !safetyNeedsReview;
   const safetyStatusText = safetyNeedsReview

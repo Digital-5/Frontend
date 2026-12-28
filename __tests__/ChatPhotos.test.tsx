@@ -360,21 +360,24 @@ test('cold start opens local text and photos before access resolves; a timeout k
   await act(async () => timeout(new ApiError(0, 'timeout')));
   expect(screen.getByText('Saved text')).toBeTruthy();
   expect(screen.getByLabelText('Received photo')).toBeTruthy();
+  jest.mocked(Messenger.sendText).mockResolvedValue(undefined);
+  jest.mocked(Messenger.sendPhoto).mockResolvedValue(undefined);
+  jest.mocked(pickChatPhoto).mockResolvedValueOnce('/9j/');
   await tap(screen.getByLabelText('Send message'));
   await tap(choose());
-  expect(Messenger.sendText).not.toHaveBeenCalled();
-  expect(pickChatPhoto).not.toHaveBeenCalled();
+  expect(Messenger.sendText).toHaveBeenCalledWith('peer', 'draft', undefined, { queueOffline: true });
+  expect(pickChatPhoto).toHaveBeenCalledTimes(1);
+  expect(Messenger.sendPhoto).toHaveBeenCalledWith('peer', '/9j/', { queueOffline: true });
   expect(Messenger.pollMessages).not.toHaveBeenCalled();
   expect(Messenger.replenishPreKeys).not.toHaveBeenCalled();
   expect(requireRelayAccess).toThrow();
   await tap(screen.getByText('Offline · Retry'));
-  expect(screen.getByDisplayValue('draft')).toBeTruthy();
   expect(Messenger.pollMessages).toHaveBeenCalledTimes(1);
   expect(Messenger.replenishPreKeys).toHaveBeenCalledTimes(1);
   expect(requireRelayAccess).not.toThrow();
-  jest.mocked(Messenger.sendText).mockResolvedValue(undefined);
+  fireEvent.changeText(screen.getByPlaceholderText('Type a message...'), 'online');
   await tap(screen.getByLabelText('Send message'));
-  expect(Messenger.sendText).toHaveBeenCalledWith('peer', 'draft', undefined);
+  expect(Messenger.sendText).toHaveBeenCalledWith('peer', 'online', undefined);
 });
 
 test('foreground outage preserves the open chat, local updates and draft through automatic recovery', async () => {
